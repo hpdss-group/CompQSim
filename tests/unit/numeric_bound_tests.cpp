@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"
 #include "compression/quality/moments.hpp"

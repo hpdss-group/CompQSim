@@ -409,12 +409,17 @@ TEST_CASE("R2d unchanged external registration does not disturb the cache", "[me
 
 TEST_CASE("R2e free cache expires after the 1s window and resamples", "[memory][contract]") {
   Fixture fx(kAutoTotal);
+  // 注入可控时钟:TTL 到期由假时钟推进触发,不再真实 sleep。
+  std::chrono::steady_clock::time_point fake_now = std::chrono::steady_clock::now();
+  fx.mgr.install_clock_for_test([&fake_now] { return fake_now; });
   (void)fx.mgr.device_budget_bytes(kDev, 0);
   const std::uint64_t samples = fx.fake->free_samples;
   REQUIRE(samples == 1);
-  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  fake_now += std::chrono::milliseconds(1100);
   (void)fx.mgr.device_budget_bytes(kDev, 0);
   CHECK(fx.fake->free_samples == samples + 1);
+  fx.mgr.install_clock_for_test([] { return std::chrono::steady_clock::now(); });
+  fx.mgr.note_external_device_usage(kDev, "ext", 0);
 }
 
 // ---- R3:OOM 恢复的失败语义 ----

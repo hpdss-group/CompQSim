@@ -35,11 +35,12 @@
 #include "planner/circuit_simplifier.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
+#include "runtime/memory_payload_port.hpp"
+#include "runtime/result_parts.hpp"
 #include "runtime/distribution.hpp"
 #include "core/errors.hpp"
 #include "core/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
-#include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "compression/compression_env.hpp"
@@ -272,8 +273,18 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         options.template_hints_path.empty() && !options.window_host_budget_mb &&
         !options.host_memory_budget_mb) {
       Options local = options;
-      local.device_id = resolve_device_id(options.device_id, available_device_count(),
-                                          info.local_rank);
+      try {
+        local.device_id = resolve_device_id(options.device_id, available_device_count(),
+                                            info.local_rank);
+      } catch (const std::runtime_error&) {
+        // Local device-state failure is execution-class (possibly
+        // single-rank), exactly as the execution-zone resolution below
+        // classifies it: fail the job instead of converting it into a
+        // coordinated UniformConfigError through startup_error. Pure
+        // parameter guards (UniformConfigError) still fall through to the
+        // startup coordination, where they are uniform by construction.
+        communication::session_abort(42);
+      }
       limits = native_plan_limits(local, runtime_switches.norm_audit);
       limits->topology = communication::session_topology();
       if (info.node_count > 1) {
@@ -444,7 +455,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.device_id = effective.device_id;
     exchange_cfg.device_memory_budget_mb = effective.device_memory_budget_mb;
     exchange_cfg.host_memory_budget_mb = effective.host_memory_budget_mb;
-    communication::MpiBlockExchange exchange(exchange_cfg);
+    runtime::MemoryPayloadPort payload_port;
+    communication::MpiBlockExchange exchange(exchange_cfg, payload_port);
 
     const WindowScheduler scheduler(R, executor_policy);
     std::complex<double> common_phase{1., 0.};
@@ -505,8 +517,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     const double output_phase = common_phase == std::complex<double>(1., 0.)
                                     ? circuit.global_phase
                                     : std::arg(std::polar(1., circuit.global_phase) * common_phase);
-    return make_simulation_result(std::move(state), std::move(final_distribution),
-                                  output_phase, merged, effective, run_id);
+    return make_simulation_result(SimulationResultParts{std::move(state),
+                                                        std::move(final_distribution),
+                                                        output_phase, merged, effective,
+                                                        run_id});
   } catch (const UniformConfigError&) {
     throw;  // 已协调、全体一致的配置失败:普通异常路径(CLI rc=2 不变)
   } catch (const std::exception& e) {

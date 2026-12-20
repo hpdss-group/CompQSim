@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,6 +20,7 @@ namespace {
 }  // namespace
 
 struct LoopbackNetwork::Impl {
+  PayloadTransferPort* port = nullptr;  // 非拥有;测试注入并存活至析构
   struct EndpointState {
     int rank = 0;
     bool submitted = false;   // 本轮已 begin 且未消费(= 操作在途)
@@ -67,7 +69,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
         for (const auto& packet : packets) {
           // 回环传输:逐包走完整线格式解析与校验(与 MPI 接收路径同源)。
           std::vector<compression::CompressedBlock> blocks =
-              decode_message(packet.data(), packet.size());
+              decode_message(packet.data(), packet.size(), *net->port);
           auto& dst_state = net->endpoints[static_cast<std::size_t>(dst)];
           dst_state.received.insert(dst_state.received.end(),
                                     std::make_move_iterator(blocks.begin()),
@@ -132,6 +134,9 @@ struct LoopbackOp : ExchangeOperation::Impl {
   void consume() {
     st->submitted = false;
     st->delivered = false;
+    // errored/error intentionally survive consume(): the readiness
+    // confirmation must stay visible to endpoints that complete later in
+    // this round. The next begin() overwrites both unconditionally.
     finished = true;
   }
 
@@ -151,6 +156,9 @@ class LoopbackExchange final : public BlockExchange {
   int size() const override { return static_cast<int>(net_.endpoints.size()); }
 
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override {
+    if (net_.port == nullptr) {
+      throw_loopback("no payload transfer port injected (test must construct an adapter)");
+    }
     if (st_.submitted && !st_.delivered) {
       throw_loopback("rank " + std::to_string(st_.rank) +
                      " began a second exchange while an operation is pending");
@@ -172,9 +180,12 @@ class LoopbackExchange final : public BlockExchange {
       }
     }
     // 打包先行,成功后才落实端点状态(失败路径不留半开槽位)。
+    // 与 MpiBlockExchange 对齐:重复 dst 条目按出现序合并后再打包
+    // (append 保序),使回环与生产路径的分包边界一致。
     bool errored = false;
     std::string error;
     std::vector<std::pair<int, std::vector<std::vector<std::byte>>>> packed;
+    std::map<int, std::vector<const compression::CompressedBlock*>> per_dst_blocks;
     for (OutboundBlocks& out : outbound) {
       if (out.dst < 0 || out.dst >= size()) {
         if constexpr (kContractChecks) {
@@ -186,9 +197,14 @@ class LoopbackExchange final : public BlockExchange {
           throw_loopback("outbound dst " + std::to_string(out.dst) + " out of range");
         }
       }
+      auto& dst_blocks = per_dst_blocks[out.dst];
+      dst_blocks.insert(dst_blocks.end(), out.blocks.begin(), out.blocks.end());
+    }
+    for (auto& [dst, blocks] : per_dst_blocks) {
       std::vector<std::vector<std::byte>> packets =
-          pack_blocks(out.blocks, net_.cfg.packing,
-                      {net_.cfg.device_memory_budget_mb, net_.cfg.host_memory_budget_mb});
+          pack_blocks(blocks, net_.cfg.packing,
+                      {net_.cfg.device_memory_budget_mb, net_.cfg.host_memory_budget_mb},
+                      *net_.port);
       if constexpr (kContractChecks) {
         if (net_.cfg.message_bound != 0) {
           for (const auto& packet : packets) {
@@ -200,7 +216,7 @@ class LoopbackExchange final : public BlockExchange {
           }
         }
       }
-      packed.emplace_back(out.dst, std::move(packets));
+      packed.emplace_back(dst, std::move(packets));
     }
     st_.submitted = true;
     st_.errored = errored;
@@ -219,11 +235,13 @@ class LoopbackExchange final : public BlockExchange {
   LoopbackNetwork::Impl::EndpointState& st_;
 };
 
-LoopbackNetwork::LoopbackNetwork(int endpoints, ExchangeConfig cfg)
+LoopbackNetwork::LoopbackNetwork(int endpoints, ExchangeConfig cfg,
+                                 PayloadTransferPort* port)
     : impl_(std::make_shared<Impl>()) {
   if (endpoints < 1) {
     throw_loopback("network needs at least 1 endpoint");
   }
+  impl_->port = port;
   impl_->cfg = std::move(cfg);
   impl_->endpoints.resize(static_cast<std::size_t>(endpoints));
   impl_->exchanges.resize(static_cast<std::size_t>(endpoints));
@@ -247,7 +265,10 @@ BlockExchange& LoopbackNetwork::endpoint(int rank) {
 int LoopbackNetwork::unsubmitted() const {
   int n = 0;
   for (const auto& ep : impl_->endpoints) {
-    if (!ep.submitted && !ep.errored) n++;
+    // "Not yet begun this round" is defined by submitted alone. The stale
+    // errored flag of a consumed failed round must not hide the endpoint:
+    // it has not begun the next round either way.
+    if (!ep.submitted) n++;
   }
   return n;
 }

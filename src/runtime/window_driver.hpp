@@ -22,7 +22,7 @@
 #include <string>
 
 #include "backend/execution_context.hpp"
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
@@ -63,15 +63,26 @@ struct LocalAdmission {
   bool prefetch_ok = true;
 };
 
+// 准入计算的共享输入包(阶段内恒定与逐准入需求统一):local_admission
+// 与 admit_window 共用同一事实束,杜绝两处参数序漂移。
+struct AdmissionInputs {
+  const StageDistribution& source;
+  CompressedState& state;
+  const Options& options;
+  std::uint64_t bpg = 0;
+  std::uint64_t capacity_bound = 0;
+  std::uint64_t window_budget = 0;
+  int me = 0;
+  std::uint64_t coexistence_bytes = 0;
+  bool transactional = false;
+  std::uint64_t pending_payload = 0;
+  std::uint64_t pending_meta = 0;
+  const OwnerRegistry* registry = nullptr;
+  const StageLocalIndex* local_index = nullptr;
+};
+
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
-                               const StageDistribution& source, CompressedState& state,
-                               const Options& options,
-                               std::uint64_t bpg, std::uint64_t capacity_bound,
-                               std::uint64_t window_budget, int me,
-                               std::uint64_t coexistence_bytes, bool transactional,
-                               std::uint64_t pending_payload, std::uint64_t pending_meta,
-                               const OwnerRegistry* registry = nullptr,
-                               const StageLocalIndex* local_index = nullptr);
+                               const AdmissionInputs& in);
 
 // 阶段起始跨卡 owner 计价(纯本地计算):别名表分类为本地引用(执行者
 // 本地读 owner 源态)与远程请求(定向取回),并核算远程取回的新租约+帧
@@ -102,14 +113,7 @@ struct AdmitResult {
 
 AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& schedule,
                          std::uint64_t cursor, const WindowScheduler& scheduler,
-                         const StageDistribution& source, CompressedState& state,
-                         const Options& options, std::uint64_t bpg,
-                         std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         int me, std::uint64_t coexistence_bytes,
-                         std::size_t stage_index, bool transactional,
-                         std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0,
-                         const char* trace_path = nullptr,
-                         const OwnerRegistry* registry = nullptr,
-                         const StageLocalIndex* local_index = nullptr);
+                         const AdmissionInputs& in, std::size_t stage_index,
+                         const char* trace_path = nullptr);
 
 }  // namespace compqsim

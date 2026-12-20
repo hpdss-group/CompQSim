@@ -29,7 +29,9 @@
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
-#include "runtime/result_factory.hpp"
+#include "runtime/result_parts.hpp"
+using compqsim::detail::SimulationResultParts;
+using compqsim::detail::make_simulation_result;
 
 namespace {
 using namespace compqsim;
@@ -102,8 +104,8 @@ SimulationResult retained_result(const StateLayout& layout,
   options.codec = native ? "native" : "raw";
   auto state = mixed_state(layout, values, options);
   state.set_reconstruction_gain(gain);
-  return make_simulation_result(std::move(state), StageDistribution::initial(layout, session.size),
-      phase, RunStats{}, options, communication::allocate_run_id());
+  return make_simulation_result(SimulationResultParts{std::move(state), StageDistribution::initial(layout, session.size),
+      phase, RunStats{}, options, communication::allocate_run_id()});
 }
 
 void check_queries(SimulationResult& result, const std::vector<StateAmplitude>& source,
@@ -230,9 +232,9 @@ TEST_CASE("host query cache and decode scratch are admitted and released",
   options.codec = "raw";
   options.host_memory_budget_mb = 64;
   auto state = mixed_state(layout, source, options);
-  auto result = make_simulation_result(
+  auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, session.size), 0.0,
-      RunStats{}, options, communication::allocate_run_id());
+      RunStats{}, options, communication::allocate_run_id()});
 
   auto& manager = memory::MemoryManager::instance();
   const std::uint64_t before = manager.external_host_bytes();
@@ -313,9 +315,9 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
   const std::uint64_t cache_bytes =
       layout.block_amplitudes() * sizeof(StateAmplitude);
   {
-    auto result = make_simulation_result(
+    auto result = make_simulation_result(SimulationResultParts{
         std::move(state), StageDistribution::initial(layout, session.size), 0.0,
-        RunStats{}, options, communication::allocate_run_id());
+        RunStats{}, options, communication::allocate_run_id()});
     // Construction charges only the remote-alias index (no cache yet);
     // the first alias query must add exactly the retained cache on top.
     const std::uint64_t before = manager.external_host_bytes();

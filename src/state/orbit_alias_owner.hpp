@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
+#include <variant>
+
 #include "core/layout.hpp"
 #include "state/compressed_state.hpp"
 

@@ -3,6 +3,7 @@
 // Explicit packing helpers only enqueue work on the supplied stream.
 #pragma once
 
+#include "compression/native_batch_limits.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -44,7 +45,8 @@ class PlanarCodec {
  public:
   // A native codec context bound to a device, block size and selected profile layout.
   PlanarCodec(std::size_t amplitude_count, hipStream_t stream, WorkspaceLayout workspace_layout,
-              compression::Representation codec = compqsim::compression::Representation::kQuantized, std::size_t batch_width = 0);
+              compression::Representation codec = compqsim::compression::Representation::kQuantized, std::size_t batch_width = 0,
+              bool dither_replay = false);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
@@ -59,8 +61,9 @@ class PlanarCodec {
   PlanarEncodeResult encode_raw(ConstComplexView input);
   static constexpr std::size_t kScanBatchBlocks = 16;
   // Plan the group layout at the base width. Double it only out of spare room.
-  static constexpr std::size_t kBaseBatchBlocks = 32;
-  static constexpr std::size_t kNativeBatchBlocks = 2 * kBaseBatchBlocks;
+  // (数值唯一定义在 compression/native_batch_limits.hpp,HIP-free。)
+  static constexpr std::size_t kBaseBatchBlocks = compression::kBaseBatchBlocks;
+  static constexpr std::size_t kNativeBatchBlocks = compression::kNativeBatchBlocks;
   // Start lazy HIP queues without preparing or consuming an input batch.
   void prime_batch_workers();
   // Order bandwidth-heavy clears after submitted work, without a host wait.

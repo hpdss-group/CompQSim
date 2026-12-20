@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <fcntl.h>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -14,7 +13,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <utility>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +26,7 @@
 #include "runtime/window_driver.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/source_retirement.hpp"
+#include "runtime/runtime_trace.hpp"
 #include "runtime/window_admission.hpp"
 
 namespace compqsim {
@@ -57,51 +56,6 @@ void verify_expected_block_set(const std::vector<compression::CompressedBlock>& 
 }
 
 
-// ---- 运行时观察点(仅测试/诊断消费;不进公开 API) ----
-// COMPQSIM_RUNTIME_TRACE=<file>:事件行追加(每次事件独立 open+单次
-// append write+close,行级原子;路径在 execute_distributed 入口解析一次
-// 并透传,同一进程内的多个用例可各自在 simulate 前启停)。
-// 未启用 trace 时(path == nullptr)零开销,且不再在窗口内重复调用 getenv:
-//   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 逻辑完成的组
-//   ZSKIP stage=<i> group=<g> rank=<r>     —— 全零组跳过设备执行
-//   ADMIT stage=<i> candidate=<c> admitted=<w> —— 窗口准入决策(仅 rank 0)
-void trace_line(const char* path, const char* line, std::size_t n) {
-  const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-  if (fd < 0) {
-    return;
-  }
-  const ssize_t ignored = ::write(fd, line, n);  // 诊断观察点:写失败不影响执行
-  (void)ignored;
-  (void)::close(fd);
-}
-
-void trace_group(const char* event, std::size_t stage_index, std::uint64_t group, int rank,
-                 const char* path) {
-  if (path == nullptr || *path == '\0') {
-    return;
-  }
-  char buf[96];
-  const int n = std::snprintf(buf, sizeof buf, "%s stage=%zu group=%llu rank=%d\n",
-                              event, stage_index, static_cast<unsigned long long>(group), rank);
-  if (n > 0) {
-    trace_line(path, buf, static_cast<std::size_t>(n));
-  }
-}
-
-void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted,
-                 const char* path) {
-  if (path == nullptr || *path == '\0') {
-    return;
-  }
-  char buf[112];
-  const int n = std::snprintf(buf, sizeof buf,
-                              "ADMIT stage=%zu candidate=%llu admitted=%llu\n", stage_index,
-                              static_cast<unsigned long long>(candidate),
-                              static_cast<unsigned long long>(admitted));
-  if (n > 0) {
-    trace_line(path, buf, static_cast<std::size_t>(n));
-  }
-}
 
 // ---- 组计算与本地发布(③:executor 即新持有者)----
 
@@ -146,6 +100,9 @@ bool all_zero_inputs(const std::vector<const compression::CompressedBlock*>& blo
 struct ComputedGroup {
   std::vector<compression::CompressedBlock> outputs;
   bool executed = false;
+  // 本地(非 prepared)组的操作对象:质量绑定由其所有者收口
+  // (begin/end 对称归 GroupOperation,见 group_operation.hpp)。
+  std::optional<GroupOperation> finished_op;
 };
 
 template<class PrepareNext, class PollNext>
@@ -198,8 +155,17 @@ ComputedGroup compute_window_group(
         trace_group("S3_GATE", stage_index, g, me, trace_path);
       op.start_gates();
       auto* successor = prepare_next(1u - op.workspace_bank());
-      while (!op.advance(successor, std::move(retire))) poll_next();
+      // The retire callback is consumed inside the first advance() call
+      // (its local guard clears it after firing); move it exactly once and
+      // pass an empty callback on poll retries instead of repeatedly
+      // moving from an already-empty std::function.
+      bool group_done = op.advance(successor, std::move(retire));
+      while (!group_done) {
+        poll_next();
+        group_done = op.advance(successor, std::function<void()>{});
+      }
       outputs = op.take_outputs();
+      if (!prepared) result.finished_op.emplace(std::move(*local));
       if constexpr (kProfiling) {
         stats.blocks_materialized += bpg;
         stats.blocks_encoded += bpg;
@@ -257,21 +223,73 @@ void publish_outputs(CompressedState& state, const Options& options,
 
 namespace window_detail {
 
+// 有界前瞻预取状态机(显式类型):submit(prepare_window)提交下一
+// 窗口交换 → kExchangeInFlight;prepare_next 完成交换并物化输入 →
+// kInputsReady(全零后继组止步于此,无 GroupOperation 合法);
+// 后继组已备 → kGroupPrepared。adopt_inflight 接管窗口/流/交换并沿
+// 原完成点收尾(poll 未就绪也合法,接管后交换归调用方、本对象回
+// kIdle 或仅保留已备数据),take_ready 只在输入已物化时取走已备
+// 输入与组并回 kIdle。其余路径(提交/轮询/预备)仍由驱动按原时序
+// 调用,不新增 poll 循环或同步;交换只 complete 一次(ExchangeOperation
+// 类型本身拒绝重复 complete),组只提交一次。
+struct PrefetchController {
+  enum class State { kIdle, kExchangeInFlight, kInputsReady, kGroupPrepared };
+  State state = State::kIdle;
+  WindowSchedule window;               // 下一窗口(已缩)
+  WindowFlow flow;                     // 其输入流(计数/撤销信息)
+  std::optional<communication::ExchangeOperation> op; // 在途交换(空 = 无)
+  std::optional<WindowInputs> ready_inputs;
+  std::optional<GroupOperation> ready_group;
+
+  bool adopt_inflight(WindowSchedule& out_window, WindowFlow& out_flow,
+                      std::optional<communication::ExchangeOperation>& out_op) {
+    if (state == State::kIdle) return false;
+    // 不变式:已提交状态蕴含交换对象存在;空 op 是驱动内部状态
+    // 错误,显式协议错优于解引用空 optional。
+    if (!op) throw_protocol("prefetch submitted without in-flight exchange");
+    out_window = window;
+    out_flow = std::move(flow);
+    out_op.emplace(std::move(*op));
+    op.reset();
+    if (state == State::kExchangeInFlight) state = State::kIdle;
+    // kInputsReady/kGroupPrepared 保留已备数据,由 take_ready 消费。
+    return true;
+  }
+  bool take_ready(WindowInputs& out_inputs,
+                  std::optional<GroupOperation>& out_prepared) {
+    if (state != State::kInputsReady && state != State::kGroupPrepared)
+      return false;
+    // 不变式:就绪状态蕴含输入已物化(全零组无 ready_group 除外)。
+    if (!ready_inputs)
+      throw_protocol("prefetch ready state without materialized inputs");
+    out_inputs = std::move(*ready_inputs);
+    if (ready_group) out_prepared.emplace(std::move(*ready_group));
+    ready_group.reset();
+    ready_inputs.reset();
+    state = State::kIdle;
+    return true;
+  }
+} prefetch;
+
 // Runs one stage's windows through admission, exchange, optional prefetch,
 // ordered publication and source retirement. Each group is re-certified once
 // from its saved incoming balance; an owner packet that is itself an alias
 // is rejected.
-StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const PreparedGateGroup& prep,
-                         const StageDistribution& current,
-                         CompressedState& state, CompressedState& destination,
-                         const Options& options, ExecutionContext& context,
-                         communication::BlockExchange& exchange,
-                         const WindowScheduler& scheduler, std::size_t si,
-                         StageMode mode,
-                         const pauli_orbit::StageScheduleDecision& decision,
-                         const OwnerRegistry* registry,
-                         const std::vector<std::pair<BlockId, BlockId>>* alias_table,
-                          const char* trace_path) {
+StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunContext& run) {
+  const PreparedGateGroup& prep = run.prep;
+  const StageDistribution& current = run.current;
+  CompressedState& state = run.state;
+  CompressedState& destination = run.destination;
+  const Options& options = run.options;
+  ExecutionContext& context = run.context;
+  communication::BlockExchange& exchange = run.exchange;
+  const WindowScheduler& scheduler = run.scheduler;
+  const std::size_t si = run.si;
+  const StageMode mode = run.mode;
+  const pauli_orbit::StageScheduleDecision& decision = run.decision;
+  const OwnerRegistry* registry = run.registry;
+  const std::vector<std::pair<BlockId, BlockId>>* alias_table = run.alias_table;
+  const char* trace_path = run.trace_path;
   // Derive the attempt facts from the objects already passed: the stage loop
   // must not be able to pair a stale copy with a different iterator/state.
   const int me = state.shard_rank();
@@ -311,44 +329,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
     // 输入与组并回 kIdle。其余路径(提交/轮询/预备)仍由驱动按原时序
     // 调用,不新增 poll 循环或同步;交换只 complete 一次(ExchangeOperation
     // 类型本身拒绝重复 complete),组只提交一次。
-    struct Prefetch {
-      enum class State { kIdle, kExchangeInFlight, kInputsReady, kGroupPrepared };
-      State state = State::kIdle;
-      WindowSchedule window;               // 下一窗口(已缩)
-      WindowFlow flow;                     // 其输入流(计数/撤销信息)
-      std::optional<communication::ExchangeOperation> op; // 在途交换(空 = 无)
-      std::optional<WindowInputs> ready_inputs;
-      std::optional<GroupOperation> ready_group;
-
-      bool adopt_inflight(WindowSchedule& out_window, WindowFlow& out_flow,
-                          std::optional<communication::ExchangeOperation>& out_op) {
-        if (state == State::kIdle) return false;
-        // 不变式:已提交状态蕴含交换对象存在;空 op 是驱动内部状态
-        // 错误,显式协议错优于解引用空 optional。
-        if (!op) throw_protocol("prefetch submitted without in-flight exchange");
-        out_window = window;
-        out_flow = std::move(flow);
-        out_op.emplace(std::move(*op));
-        op.reset();
-        if (state == State::kExchangeInFlight) state = State::kIdle;
-        // kInputsReady/kGroupPrepared 保留已备数据,由 take_ready 消费。
-        return true;
-      }
-      bool take_ready(WindowInputs& out_inputs,
-                      std::optional<GroupOperation>& out_prepared) {
-        if (state != State::kInputsReady && state != State::kGroupPrepared)
-          return false;
-        // 不变式:就绪状态蕴含输入已物化(全零组无 ready_group 除外)。
-        if (!ready_inputs)
-          throw_protocol("prefetch ready state without materialized inputs");
-        out_inputs = std::move(*ready_inputs);
-        if (ready_group) out_prepared.emplace(std::move(*ready_group));
-        ready_group.reset();
-        ready_inputs.reset();
-        state = State::kIdle;
-        return true;
-      }
-    } prefetch;
+PrefetchController prefetch;
     const bool overlap_groups = controlled && !proposal_exact &&
         context.stage_pipeline_enabled();
 
@@ -383,14 +364,16 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                                          controlled, trace_path, registry, local_ptr};
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand) {
       return admit_window(fixed_admission.iterator, decision.schedule, at_cursor,
-                          fixed_admission.scheduler, fixed_admission.current,
-                          fixed_admission.state, fixed_admission.options,
-                          fixed_admission.bpg, fixed_admission.block_bytes,
-                          fixed_admission.window_budget, fixed_admission.me,
-                          demand.coexistence, fixed_admission.si,
-                          fixed_admission.controlled, demand.pending_payload,
-                          demand.pending_meta, fixed_admission.trace_path,
-                          fixed_admission.registry, fixed_admission.local_ptr);
+                          fixed_admission.scheduler,
+                          AdmissionInputs{fixed_admission.current, fixed_admission.state,
+                                          fixed_admission.options, fixed_admission.bpg,
+                                          fixed_admission.block_bytes,
+                                          fixed_admission.window_budget, fixed_admission.me,
+                                          demand.coexistence, fixed_admission.controlled,
+                                          demand.pending_payload, demand.pending_meta,
+                                          fixed_admission.registry,
+                                          fixed_admission.local_ptr},
+                          fixed_admission.si, fixed_admission.trace_path);
     };
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       AdmitResult res = admit(at_cursor, WindowDemand{});
@@ -482,13 +465,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             next_cursor, WindowDemand{coexistence, pending_payload, pending_meta});
         if (next_res.window.group_count() != 0 && next_res.prefetch_ok) {
           // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
-          if (prefetch.state != Prefetch::State::kIdle)
+          if (prefetch.state != PrefetchController::State::kIdle)
             throw_protocol("prefetch submit while previous prefetch is not idle");
           prefetch.window = next_res.window;
           prefetch.flow =
               plan_input_flow(it, prefetch.window, current, state, bpg, me, registry, local_ptr);
           prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
-          prefetch.state = Prefetch::State::kExchangeInFlight;
+          prefetch.state = PrefetchController::State::kExchangeInFlight;
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
 
@@ -524,10 +507,10 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       };
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
-        if (!overlap_groups || prefetch.state == Prefetch::State::kIdle) return nullptr;
-        if (prefetch.state == Prefetch::State::kGroupPrepared)
+        if (!overlap_groups || prefetch.state == PrefetchController::State::kIdle) return nullptr;
+        if (prefetch.state == PrefetchController::State::kGroupPrepared)
           return &*prefetch.ready_group;
-        if (prefetch.state == Prefetch::State::kInputsReady)
+        if (prefetch.state == PrefetchController::State::kInputsReady)
           return nullptr;  // 全零后继:输入已就绪且无 GroupOperation
         const auto& next = prefetch.window;
         const auto group = next.local_group(me);
@@ -541,19 +524,19 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         // The exchange completes exactly here (once); the adopted
         // operation object is never completed again by the caller.
         prefetch.ready_inputs.emplace(collect_inputs(prefetch.op->complete(), next, prefetch.flow));
-        prefetch.state = Prefetch::State::kInputsReady;
+        prefetch.state = PrefetchController::State::kInputsReady;
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state, context,
                                          &stats.alias_owner_cache_hits);
         if (all_zero_inputs(blocks)) return nullptr;
         prefetch.ready_group.emplace(prep, it, g, options, context,
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
-        prefetch.state = Prefetch::State::kGroupPrepared;
+        prefetch.state = PrefetchController::State::kGroupPrepared;
         offer_refill(next_cursor + next.group_count());
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
-        if (prefetch.state == Prefetch::State::kExchangeInFlight) {
+        if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
           prefetch.op->poll();
           if constexpr (kProfiling) stats.async_overlap_polls++;
         }
@@ -625,7 +608,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         stats.aliases_committed += context.finalize_orbit_alias_group(
             *local_group, outputs, owner_blocks.data());
       }
-      context.end_group();
+      // 质量绑定由组操作对象收口(begin 在其 advance 内,恰好一次);
+      // 全零跳过组从未 begin(prepared/finished_op 皆空),无收口动作。
+      if (prepared) {
+        prepared->end_group();
+      } else if (computed.finished_op) {
+        computed.finished_op->end_group();
+      }
       publish_outputs(destination, options, std::move(outputs), block_bytes,
                       controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
@@ -658,57 +647,15 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
 }  // namespace window_detail
 
-LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
-                               const StageDistribution& source, CompressedState& state,
-                               const Options& options,
-                               std::uint64_t bpg, std::uint64_t capacity_bound,
-                               std::uint64_t window_budget, int me,
-                               std::uint64_t coexistence_bytes, bool transactional,
-                               std::uint64_t pending_payload, std::uint64_t pending_meta,
-                               const OwnerRegistry* registry,
-                               const StageLocalIndex* local_index) {
-  const bool check_transient = window_budget != 0 || kContractChecks;
-  const bool check_persistent =
-      options.host_memory_budget_mb != 0 || kContractChecks;
-  std::uint64_t w = candidate.group_count();
-  std::vector<std::uint64_t> footprints;
-  if (check_transient) {
-    footprints = transient_footprints(it, candidate, source, state, bpg,
-                                      capacity_bound, me, registry, local_index);
-    w = longest_admissible_prefix(footprints, window_budget);
-  }
-  if (check_persistent) {
-    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
-                                               bpg, capacity_bound, me,
-                                               transactional, pending_payload, pending_meta,
-                                               registry, local_index);
-    while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
-  }
-  // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
-  // a component-wise reduction. Include current and next transient allocations.
-  bool pf = true;
-  if (window_budget != 0) {
-    // Persistent admission may shorten w, but the same prefix retains its
-    // executors and per-group footprints.
-    const auto next_bytes = std::accumulate(footprints.begin(), footprints.begin() + w,
-                                            std::uint64_t{0});
-    pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
-  }
-  return {w, pf};
-}
 
 // Width and prefetch feasibility are reduced independently. Coexistence includes
 // the current window and the prospective next window's retained allocations.
 AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& schedule,
                          std::uint64_t cursor, const WindowScheduler& scheduler,
-                         const StageDistribution& source, CompressedState& state,
-                         const Options& options, std::uint64_t bpg,
-                         std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         int me, std::uint64_t coexistence_bytes,
-                         std::size_t stage_index, bool transactional,
-                         std::uint64_t pending_payload, std::uint64_t pending_meta,
-                         const char* trace_path, const OwnerRegistry* registry,
-                         const StageLocalIndex* local_index) {
+                         const AdmissionInputs& in, std::size_t stage_index,
+                         const char* trace_path) {
+  const Options& options = in.options;
+  const int me = in.me;
   const std::uint64_t cand_size = scheduler.candidate_count(schedule, cursor);
   const WindowSchedule candidate = scheduler.schedule(schedule, cursor, cand_size);
   if (!admission_participates(options.window_host_budget_mb,
@@ -717,10 +664,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
     // 零集体(诊断通信不进正式路径)。
     return AdmitResult{candidate, true};
   }
-  const LocalAdmission local =
-      local_admission(it, candidate, source, state, options, bpg,
-                      capacity_bound, window_budget, me, coexistence_bytes, transactional,
-                      pending_payload, pending_meta, registry, local_index);
+  const LocalAdmission local = local_admission(it, candidate, in);
   const auto decided_w = communication::allreduce_min_u64(local.width);
   const bool decided_pf = communication::allreduce_and(local.prefetch_ok);
   if (me == 0) trace_admit(stage_index, cand_size, decided_w, trace_path);

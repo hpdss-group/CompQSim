@@ -1,7 +1,6 @@
 #pragma once
 
 #include <climits>
-#include <memory>
 #include "backend/hip/codec/engine/bit_packets.hpp"
 #include "backend/hip/complex_view.hpp"
 #include "backend/hip/codec/engine/batch_backend.hpp"
@@ -12,8 +11,6 @@ namespace pinned = native_codec::bit_packets;
 using native_codec::detail::byte;
 using native_codec::detail::CS;
 using native_codec::detail::TPB;
-using native_codec::detail::d_iBIT_4;
-using native_codec::detail::d_iRZE_1;
 namespace full_chunk = native_codec::detail::full_chunk;
 
 using pinned::Block;
@@ -73,7 +70,6 @@ using native_codec::detail::batch_rice_group;
 using native_codec::detail::batch_rice_groups;
 using native_codec::detail::batch_rice_directory;
 using native_codec::detail::batch_rice_min;
-using native_codec::detail::batch_rice_tag;
 using native_codec::detail::RiceGroup;
 using native_codec::detail::rice_emit_chunk;
 using native_codec::detail::rice_group;
@@ -596,16 +592,11 @@ inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned*
   if (!count) return;
   if (!items || !failures || !g.chunks || count>UINT_MAX/g.chunks)
     throw std::invalid_argument("Real codec needs device decode items and a failure counter");
-  // Persistent caller-owned scratch (Workspace) avoids a per-call allocation;
-  // the fallback keeps the historical entry point working standalone.
-  std::unique_ptr<pinned::Device<ChunkInfo>> chunk_fallback;
-  std::unique_ptr<pinned::Device<PacketInfo>> packet_fallback;
-  if (!chunk_scratch || !packet_scratch) {
-    chunk_fallback = std::make_unique<pinned::Device<ChunkInfo>>(std::size_t(count) * g.chunks);
-    packet_fallback = std::make_unique<pinned::Device<PacketInfo>>(count);
-    chunk_scratch = chunk_fallback->data;
-    packet_scratch = packet_fallback->data;
-  }
+  // Persistent caller-owned scratch is required: a per-call allocation
+  // fallback would need an extra stream synchronization on every call and
+  // is unreachable for the sole production caller, which owns both buffers.
+  if (!chunk_scratch || !packet_scratch)
+    throw std::invalid_argument("Real codec needs persistent decode scratch buffers");
   const auto launch = [&](auto layout_tag) {
     constexpr auto layout_value = decltype(layout_tag)::value;
     hipLaunchKernelGGL((native_real_codec::parse_real_packets<layout_value>),
@@ -618,7 +609,6 @@ inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned*
   };
   if (layout == WorkspaceLayout::kAoS) launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
   else launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
-  if (packet_fallback) pinned::check(hipStreamSynchronize(stream));
 }
 
 }  // namespace compqsim::backend::hip::native_real_codec

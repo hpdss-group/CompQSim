@@ -14,6 +14,7 @@
 #include "compression/envelope_format.hpp"
 #include "compression/native_packet.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "support/block_fixture.hpp"
 
 namespace comm = compqsim::communication;
@@ -24,6 +25,8 @@ using comm::MessageType;
 namespace {
 
 using compqsim::test::raw_block;
+
+compqsim::runtime::MemoryPayloadPort wire_port;
 
 void put_le(std::byte* data, std::uint64_t value, unsigned width) {
   for (unsigned i = 0; i < width; ++i)
@@ -195,28 +198,28 @@ TEST_CASE("native metadata rejects incompatible bounds layouts and geometry",
 
 TEST_CASE("native host ingress checks versions, extents and chunk directories", "[wire][native]") {
   auto block = interleaved_block(1);
-  const auto good = comm::encode_message(MessageType::kBlockSingle, {&block});
+  const auto good = comm::encode_message(MessageType::kBlockSingle, {&block}, {}, wire_port);
   constexpr std::size_t offset = 13 + 28;
-  REQUIRE(comm::decode_message(good.data(), good.size()).size() == 1);
+  REQUIRE(comm::decode_message(good.data(), good.size(), wire_port).size() == 1);
   auto padding = good;
   put_le(padding.data() + offset + 12, 0xdeadbeefU, 4); // Legacy word is not a grid.
-  CHECK(comm::decode_message(padding.data(), padding.size()).size() == 1);
+  CHECK(comm::decode_message(padding.data(), padding.size(), wire_port).size() == 1);
   for (const auto version : {0x31475150U, 0x32475150U, 0x31445450U, 0x32445450U, 1U}) {
     auto bad = good;
     put_le(bad.data() + offset + 4, version, 4);
-    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size(), wire_port), std::invalid_argument);
   }
   for (const std::size_t position : {1u, 8u, 16u, 18u}) {
     auto bad = good;
     bad[offset + position] ^= std::byte{0x40};
     CAPTURE(position);
-    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size(), wire_port), std::invalid_argument);
   }
   auto planar_sized = good;
   put_le(planar_sized.data() + offset, 16384, 8);
-  CHECK_THROWS_AS(comm::decode_message(planar_sized.data(), planar_sized.size()), std::invalid_argument);
+  CHECK_THROWS_AS(comm::decode_message(planar_sized.data(), planar_sized.size(), wire_port), std::invalid_argument);
   auto truncated = good; truncated.pop_back();
-  CHECK_THROWS_AS(comm::decode_message(truncated.data(), truncated.size()), std::runtime_error);
+  CHECK_THROWS_AS(comm::decode_message(truncated.data(), truncated.size(), wire_port), std::runtime_error);
   CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, mem::block_payload_read(block),
                                                  block.meta.payload_len - 1), std::invalid_argument);
   CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, nullptr, block.meta.payload_len),
@@ -228,8 +231,8 @@ TEST_CASE("b>16 native packets use a validated per-chunk directory", "[wire][nat
   CHECK(block.meta.payload_len < (1u << 17) * 8);
   CHECK_NOTHROW(cf::validate_host_block_payload(
       block.meta, mem::block_payload_read(block), block.meta.payload_len));
-  const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
-  const auto decoded = comm::decode_message(message.data(), message.size());
+  const auto message = comm::encode_message(MessageType::kBlockSingle, {&block}, {}, wire_port);
+  const auto decoded = comm::decode_message(message.data(), message.size(), wire_port);
   REQUIRE(decoded.size() == 1);
   CHECK(decoded[0].meta.amplitude_count == (1u << 17));
   CHECK(std::get<cf::InterleavedParams>(decoded[0].meta.params).error_bound ==
@@ -277,8 +280,8 @@ TEST_CASE("real dither packets validate on the host at b=26..28", "[wire][real]"
     auto block = real_dither_block(1, amplitudes, false);
     CHECK_NOTHROW(cf::validate_host_block_payload(
         block.meta, mem::block_payload_read(block), block.meta.payload_len));
-    const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
-    CHECK(comm::decode_message(message.data(), message.size()).size() == 1);
+    const auto message = comm::encode_message(MessageType::kBlockSingle, {&block}, {}, wire_port);
+    CHECK(comm::decode_message(message.data(), message.size(), wire_port).size() == 1);
     // Corrupting the stored extent (low bit) or the bound is still caught.
     const auto* base = mem::block_payload_read(block);
     const std::size_t len = block.meta.payload_len;
@@ -345,9 +348,9 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   blocks.push_back(std::move(alias));
 
   const std::vector<std::byte> bytes =
-      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
+      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks), {}, wire_port);
   REQUIRE(!bytes.empty());
-  std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size());
+  std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size(), wire_port);
 
   REQUIRE(decoded.size() == 6);
   CHECK(decoded[0].id == 0);
@@ -385,7 +388,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   const std::size_t expected = 13 + 20 + 64 + 20 + 16 + 20 + 28 + 84 + 28 +
       blocks[4].meta.payload_len + 41;
   CHECK(bytes.size() == expected);
-  CHECK(comm::encode_message(MessageType::kBlockBatch, {}).empty());
+  CHECK(comm::encode_message(MessageType::kBlockBatch, {}, {}, wire_port).empty());
 }
 
 TEST_CASE("message capacity fits sender admission for Zero and mixed-length packets",
@@ -412,67 +415,67 @@ TEST_CASE("message capacity fits sender admission for Zero and mixed-length pack
                + cf::kOrbitAliasParamsBytes + block.meta.payload_len;
     serialized += cf::envelope_header_size(block.meta) + block.meta.payload_len;
   }
-  const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
+  const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks), {}, wire_port);
   CHECK(bytes.size() == serialized);
   CHECK(bytes.capacity() <= admission);
-  CHECK(comm::decode_message(bytes.data(), bytes.size()).size() == blocks.size());
+  CHECK(comm::decode_message(bytes.data(), bytes.size(), wire_port).size() == blocks.size());
 }
 
 TEST_CASE("malformed messages are rejected", "[wire]") {
   std::vector<cf::CompressedBlock> blocks;
   blocks.push_back(raw_block(3, std::byte{1}, 32));
   std::vector<std::byte> bytes =
-      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
+      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks), {}, wire_port);
   REQUIRE(bytes.size() == 13 + 20 + 32);
 
-  CHECK_THROWS_AS(comm::decode_message(bytes.data(), bytes.size() - 1),
+  CHECK_THROWS_AS(comm::decode_message(bytes.data(), bytes.size() - 1, wire_port),
                   std::runtime_error);
-  CHECK_THROWS_AS(comm::decode_message(bytes.data(), 5), std::runtime_error);
-  CHECK_THROWS_AS(comm::decode_message(nullptr, 0), std::runtime_error);
+  CHECK_THROWS_AS(comm::decode_message(bytes.data(), 5, wire_port), std::runtime_error);
+  CHECK_THROWS_AS(comm::decode_message(nullptr, 0, wire_port), std::runtime_error);
 
   std::vector<std::byte> old_wire = bytes;
   old_wire[4] = std::byte{1};
   old_wire[5] = std::byte{0};
-  CHECK_THROWS_AS(comm::decode_message(old_wire.data(), old_wire.size()),
+  CHECK_THROWS_AS(comm::decode_message(old_wire.data(), old_wire.size(), wire_port),
                   std::runtime_error);
   std::vector<std::byte> old_block = bytes;
   old_block[22] = std::byte{2};  // message 13 + id 8 + codec 1
-  CHECK_THROWS_AS(comm::decode_message(old_block.data(), old_block.size()),
+  CHECK_THROWS_AS(comm::decode_message(old_block.data(), old_block.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> bad_version = bytes;
   bad_version[4] = std::byte{0x63};
-  CHECK_THROWS_AS(comm::decode_message(bad_version.data(), bad_version.size()),
+  CHECK_THROWS_AS(comm::decode_message(bad_version.data(), bad_version.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> bad_magic = bytes;
   bad_magic[0] = std::byte{0x00};
-  CHECK_THROWS_AS(comm::decode_message(bad_magic.data(), bad_magic.size()),
+  CHECK_THROWS_AS(comm::decode_message(bad_magic.data(), bad_magic.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> bad_type = bytes;
   bad_type[6] = std::byte{0x00};
-  CHECK_THROWS_AS(comm::decode_message(bad_type.data(), bad_type.size()),
+  CHECK_THROWS_AS(comm::decode_message(bad_type.data(), bad_type.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> bad_len = bytes;
   bad_len[9] = std::byte{0x7F};
-  CHECK_THROWS_AS(comm::decode_message(bad_len.data(), bad_len.size()),
+  CHECK_THROWS_AS(comm::decode_message(bad_len.data(), bad_len.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> trailing = bytes;
   trailing.push_back(std::byte{0});
-  CHECK_THROWS_AS(comm::decode_message(trailing.data(), trailing.size()),
+  CHECK_THROWS_AS(comm::decode_message(trailing.data(), trailing.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> bad_codec = bytes;
   bad_codec[21] = std::byte{0xFF};
-  CHECK_THROWS_AS(comm::decode_message(bad_codec.data(), bad_codec.size()),
+  CHECK_THROWS_AS(comm::decode_message(bad_codec.data(), bad_codec.size(), wire_port),
                   std::runtime_error);
 
   std::vector<std::byte> bad_count = bytes;
   bad_count[7] = std::byte{2};
-  CHECK_THROWS_AS(comm::decode_message(bad_count.data(), bad_count.size()),
+  CHECK_THROWS_AS(comm::decode_message(bad_count.data(), bad_count.size(), wire_port),
                   std::runtime_error);
 }
 
@@ -485,11 +488,11 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   for (int i = 0; i < 5; ++i) {
     blocks.push_back(raw_block(static_cast<std::uint64_t>(i), std::byte{1}, 40));
   }
-  std::vector<std::vector<std::byte>> packets = comm::pack_blocks(ptrs_of(blocks), cfg);
+  std::vector<std::vector<std::byte>> packets = comm::pack_blocks(ptrs_of(blocks), cfg, {}, wire_port);
   REQUIRE(packets.size() == 3);
   std::vector<std::uint64_t> ids;
   for (const auto& packet : packets) {
-    std::vector<cf::CompressedBlock> decoded = comm::decode_message(packet.data(), packet.size());
+    std::vector<cf::CompressedBlock> decoded = comm::decode_message(packet.data(), packet.size(), wire_port);
     CHECK(decoded.size() <= 2);
     for (const auto& block : decoded) {
       ids.push_back(block.id);
@@ -507,7 +510,7 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   mixed.push_back(raw_block(0, std::byte{1}, 16));
   mixed.push_back(raw_block(1, std::byte{2}, 256));
   mixed.push_back(raw_block(2, std::byte{3}, 16));
-  std::vector<std::vector<std::byte>> split = comm::pack_blocks(ptrs_of(mixed), tight);
+  std::vector<std::vector<std::byte>> split = comm::pack_blocks(ptrs_of(mixed), tight, {}, wire_port);
   REQUIRE(split.size() == 3);
   CHECK(split[0].size() == 13 + 20 + 16);
   CHECK(static_cast<std::uint8_t>(split[0][6]) ==
@@ -519,27 +522,27 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   CHECK(static_cast<std::uint8_t>(split[2][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
 
-  CHECK(comm::pack_blocks({}, cfg).empty());
+  CHECK(comm::pack_blocks({}, cfg, {}, wire_port).empty());
 }
 
 TEST_CASE("wire rejects incompatible scalar and geometry fields in every build",
           "[wire][format]") {
   auto raw = raw_block(7, std::byte{3}, 32);
-  const auto raw_bytes = comm::encode_message(MessageType::kBlockBatch, {&raw});
+  const auto raw_bytes = comm::encode_message(MessageType::kBlockBatch, {&raw}, {}, wire_port);
   auto bad = raw_bytes;
   bad[32] = std::byte{8};  // FP64 scalar discriminator
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size(), wire_port), std::invalid_argument);
   bad = raw_bytes;
   bad[24] = std::byte{5};  // 5 amplitudes cannot occupy a 32-byte Raw payload
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size(), wire_port), std::invalid_argument);
 
   auto native = interleaved_block(9);
-  const auto native_bytes = comm::encode_message(MessageType::kBlockBatch, {&native});
+  const auto native_bytes = comm::encode_message(MessageType::kBlockBatch, {&native}, {}, wire_port);
   bad = native_bytes;
   bad[28] = std::byte{83};  // payload length no longer matches the raw extent
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size(), wire_port), std::invalid_argument);
   native.meta.params = cf::RawParams{};
-  CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&native}),
+  CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&native}, {}, wire_port),
                   std::invalid_argument);
 }
 

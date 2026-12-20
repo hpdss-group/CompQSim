@@ -18,13 +18,15 @@
 #include <vector>
 
 #include "communication/exchange.hpp"
+#include "communication/payload_transfer_port.hpp"
 
 namespace compqsim {
 namespace communication {
 
 class LoopbackNetwork {
  public:
-  LoopbackNetwork(int endpoints, ExchangeConfig cfg = {});
+  // port(步骤 4d 注入)须存活至本网络析构;为空时 begin 以测试错误失败。
+  LoopbackNetwork(int endpoints, ExchangeConfig cfg = {}, PayloadTransferPort* port = nullptr);
 
   int size() const;
   BlockExchange& endpoint(int rank);

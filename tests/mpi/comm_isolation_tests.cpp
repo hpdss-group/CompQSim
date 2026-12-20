@@ -11,6 +11,7 @@
 #include <compqsim/execution_session.hpp>
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
 
@@ -47,7 +48,8 @@ int main(int argc, char** argv) {
 
   // 穿插一轮真实库交换(库内同样使用 tag 7,但作用于会话 dup 通信域)。
   compqsim::communication::ExchangeConfig cfg;
-  compqsim::communication::MpiBlockExchange exchange(cfg);
+  compqsim::runtime::MemoryPayloadPort payload_port;
+  compqsim::communication::MpiBlockExchange exchange(cfg, payload_port);
   std::vector<compqsim::communication::OutboundBlocks> outbound;
   compqsim::communication::OutboundBlocks out;
   out.dst = peer;

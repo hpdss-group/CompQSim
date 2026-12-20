@@ -1,6 +1,7 @@
 // HipExecutionContext 分节片段:容量准入、账本发布、编解码器保障、槽位视图、资源释放、统一窗口结算与状态成员。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
  private:
+  bool dither_key_replay_ = false;  // 构造期 runtime_switches 快照(PlanarCodec 重放透传)
   PacketCopies packet_copies_{};
   unsigned copy_count_ = 0;
 
@@ -92,7 +93,7 @@
   void ensure_payload_codec(const compression::BlockMeta& meta) {
     if (!compression::is_compressed_representation(meta))
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    if (compression::is_structure_representation(meta.representation)) {
+    if (compression::is_native_structure_path(meta.representation)) {
       if (!structure_codec_) throw std::invalid_argument("compqsim: native structure reload needs its runtime");
       return;
     }
@@ -102,7 +103,8 @@
   void ensure_native_codec() {
     if (codecs_.has_codec()) return;
     hip_check(hipStreamSynchronize(stream_), "drain before native codec initialization");
-    const auto input_bytes = codecs_.capacity() == 0 ? raw_block_bytes_ : 0;
+    const auto input_bytes =
+        codecs_.capacity() < raw_block_bytes_ ? raw_block_bytes_ - codecs_.capacity() : 0;
     const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(
         block_amplitudes_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
     const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(
@@ -114,7 +116,8 @@
     try {
       codecs_.ensure_encoded_io(raw_block_bytes_);
       auto codec_object = std::make_unique<backend::hip::PlanarCodec>(
-          block_amplitudes_, stream_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
+          block_amplitudes_, stream_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_,
+          dither_key_replay_);
       codecs_.install(std::move(codec_object));
       verify_codec_allocation(estimate, host_estimate);
     } catch (...) {

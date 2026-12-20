@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "communication/exchange.hpp"
+#include "communication/payload_transfer_port.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -16,7 +17,8 @@ class MpiBlockExchange final : public BlockExchange {
  public:
   // cfg.message_bound 由驱动按消息上界双覆盖公式填好(见
   // wire_format.hpp 的 message_upper_bound);接收总量由窗口准入约束。
-  explicit MpiBlockExchange(ExchangeConfig cfg);
+  // port 由 runtime 在构造时注入并须存活至本对象析构(步骤 4d)。
+  MpiBlockExchange(ExchangeConfig cfg, PayloadTransferPort& port);
   ~MpiBlockExchange() override;
 
   int rank() const override;

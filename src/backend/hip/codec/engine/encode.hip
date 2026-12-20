@@ -1,4 +1,5 @@
 #include "batch_backend.hpp"
+#include "dither_entropy.hpp"
 #include "preview_moments.hpp"
 #include "dither_grid.hpp"
 #include "full_chunk_encode.hpp"
@@ -11,33 +12,17 @@
 
 namespace compqsim::backend::hip::native_codec::detail {
 
-// The proof assumes independent uniform bytes at this entropy boundary.
-// Linux supplies bytes from its initialized kernel CSPRNG.
-static void read_dither_entropy(void* output, std::size_t size) {
-  auto* cursor = static_cast<unsigned char*>(output);
-  while (size) {
-    const auto result = ::getrandom(cursor, size, 0);
-    if (result < 0) {
-      if (errno == EINTR) continue;
-      throw std::system_error(errno, std::generic_category(), "dither getrandom");
-    }
-    if (result == 0) throw std::runtime_error("dither getrandom returned no bytes");
-    const auto read = static_cast<std::size_t>(result);
-    cursor += read;
-    size -= read;
+// 熵与重放原语统一在 dither_entropy.hpp(read_dither_entropy/
+// draw_dither_key/replay_dither_key);本 TU 只保留键对组装。
+static void draw_dither_keys(std::uint32_t (&keys)[2], bool replay,
+                             std::uint64_t& replay_position) {
+  if (replay) {
+    keys[0] = replay_dither_key(replay_position);
+    keys[1] = replay_dither_key(replay_position);
+    return;
   }
-}
-
-static void draw_dither_keys(std::uint32_t (&keys)[2]) {
-  constexpr std::uint32_t p = 0x7fffffffu;
-  read_dither_entropy(keys, sizeof(keys));
-  for (auto& key : keys) {
-    key &= p;
-    while (key == p) {
-      read_dither_entropy(&key, sizeof(key));
-      key &= p;
-    }
-  }
+  keys[0] = draw_dither_key();
+  keys[1] = draw_dither_key();
 }
 
 namespace {
@@ -651,7 +636,8 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks,
                          int* predictor_models, bool enable_dither_grid,
-                         DitherRuns support, Reduction* partials) {
+                         DitherRuns support, Reduction* partials, bool dither_replay,
+                         std::uint64_t* replay_position) {
   const dim3 grid(chunks, count);
   const bool shifted = enable_dither_grid && (preview || partials);
   DitherScan scan{};
@@ -664,7 +650,9 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
     for (unsigned run = 0; run < 2; ++run) {
       if (run ? count <= support.split : !support.split) continue;
       std::uint32_t keys[2];
-      draw_dither_keys(keys);
+      std::uint64_t local_position = replay_position != nullptr ? *replay_position : 0;
+      draw_dither_keys(keys, dither_replay && replay_position != nullptr, local_position);
+      if (replay_position != nullptr) *replay_position = local_position;
       scan.a[run] = keys[0];
       scan.b[run] = keys[1];
       need_scan |= !support.flags[run];

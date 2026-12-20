@@ -1,6 +1,7 @@
 // 链接期工厂的 CPU 构建实现:生产执行路径唯一 = HIP,
 // 未编入 HIP 后端时明确报错,不提供替代执行路径。
 #include "backend/execution_context.hpp"
+#include "backend/backend_info.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -31,7 +32,13 @@ ContextMemoryEstimate estimate_context_memory(
       "compqsim: HIP backend not built; context memory estimate unavailable");
 }
 
-int available_device_count() { return 0; }
+// 与 query_devices 同口径(Phase 4 统一):计数 = 可查询设备数。
+// CPU 构建为单个宿主伪设备(1);HIP 构建由 context_devices.hip 提供
+// 真实计数。绑定解析放行后由上方工厂以运行期错误拒绝执行(同一
+// 执行类错误边界),不再在解析层产生第二套"无设备"口径。
+int available_device_count() {
+  return static_cast<int>(backend::query_devices().size());
+}
 
 std::string device_physical_id(int) {
   throw std::runtime_error("compqsim: HIP backend not built; no device physical id");

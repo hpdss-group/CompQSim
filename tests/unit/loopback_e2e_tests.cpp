@@ -17,6 +17,7 @@
 #include "communication/loopback_exchange.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "support/block_fixture.hpp"
 #include "state/compressed_state.hpp"
 
@@ -37,13 +38,15 @@ static_assert(std::is_move_constructible_v<comm::ExchangeOperation>,
 
 using compqsim::test::raw_block;
 
+compqsim::runtime::MemoryPayloadPort loopback_port;
+
 // 模拟一个 Stage 的输入交换形态:num_blocks 块按 owner=id%R 分片,
 // 每组 blocks_per_group 块,executor=group%R;owner 把组内自己持有的块
 // 发给该组 executor。返回每端点收到的块(executor 视角)。
 std::vector<std::vector<cf::CompressedBlock>> run_input_exchange(
     int R, std::uint64_t num_blocks, std::uint64_t blocks_per_group,
     std::uint64_t block_len) {
-  LoopbackNetwork net(R);
+  LoopbackNetwork net(R, {}, &loopback_port);
   // 发送意图持非拥有指针:块本体由本函数持有至 begin() 打包完成。
   std::vector<std::deque<cf::CompressedBlock>> storage(static_cast<std::size_t>(R));
   std::vector<std::vector<OutboundBlocks>> outbound(static_cast<std::size_t>(R));
@@ -130,7 +133,7 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
 
 TEST_CASE("loopback duplicate outbound dst entries are all delivered in order", "[loopback]") {
   // 与 MpiBlockExchange 同一契约:同一 dst 的多个发送条目全体投递、保持发送序。
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   std::deque<cf::CompressedBlock> store;
   std::vector<OutboundBlocks> outbound0;
   std::uint64_t next_id = 200;
@@ -182,7 +185,7 @@ TEST_CASE("loopback sharding invariant: shards exactly partition the block space
 }
 
 TEST_CASE("loopback detects protocol misuse", "[loopback]") {
-  LoopbackNetwork net(3);
+  LoopbackNetwork net(3, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(1, std::byte{1}, 32);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;
@@ -217,7 +220,7 @@ TEST_CASE("loopback detects protocol misuse", "[loopback]") {
 }
 
 TEST_CASE("loopback abandoned operation poisons its endpoint", "[loopback]") {
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   {
     auto op = net.endpoint(0).begin({});
     auto op1 = net.endpoint(1).begin({});
@@ -242,7 +245,7 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   struct JobAbortMarker : std::runtime_error {
     using std::runtime_error::runtime_error;
   };
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   bool hook_called = false;
   net.set_abort_hook([&hook_called] {
     hook_called = true;
@@ -267,7 +270,7 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
 TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopback]") {
   comm::ExchangeConfig cfg;
   cfg.message_bound = 100;  // 13+21+32=66 可过;13+21+256=290 不可
-  LoopbackNetwork net(3, cfg);
+  LoopbackNetwork net(3, cfg, &loopback_port);
   auto op0 = net.endpoint(0).begin({});
   auto op1 = net.endpoint(1).begin({});
   cf::CompressedBlock bad_block = raw_block(5, std::byte{5}, 256);
@@ -283,6 +286,9 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
   CHECK_THROWS_AS(op2.complete(), std::runtime_error);
   CHECK_THROWS_AS(op0.complete(), std::runtime_error);
   CHECK_THROWS_AS(op1.complete(), std::runtime_error);
+  // Failed-clean consumption returns every endpoint to the not-yet-begun
+  // state of the next round, including the endpoint that carried the error.
+  CHECK(net.unsubmitted() == 3);
   auto r0 = net.endpoint(0).begin({});
   auto r1 = net.endpoint(1).begin({});
   auto r2 = net.endpoint(2).begin({});
@@ -293,7 +299,7 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
 #endif  // COMPQSIM_CONTRACT_CHECKS
 
 TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]") {
-  LoopbackNetwork net(1);
+  LoopbackNetwork net(1, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(42, std::byte{0x5A}, 48);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;
@@ -310,7 +316,7 @@ TEST_CASE("loopback begin snapshots payloads; caller storage is free after begin
           "[loopback]") {
   // 与 MPI 实现同一快照契约(exchange_tests 的无 MPI 对应):begin()
   // 返回前完成打包,此后源块修改不影响传输内容。
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(9, std::byte{0x9}, 32);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;

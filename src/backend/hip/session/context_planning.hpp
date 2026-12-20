@@ -16,7 +16,7 @@
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/complex_view.hpp"
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "backend/workspace_layout.hpp"
 #include "compression/block_format.hpp"
 

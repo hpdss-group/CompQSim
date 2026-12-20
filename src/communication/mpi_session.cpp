@@ -3,6 +3,7 @@
 #include "core/errors.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -14,7 +15,6 @@
 
 #include "build_config.hpp"
 #include "communication/mpi_internal.hpp"
-#include "memory/memory_manager.hpp"
 
 namespace compqsim {
 namespace {
@@ -67,7 +67,10 @@ void require_active(const char* where) {
 [[noreturn]] void mpi_call_failed(const char* what, int rc) {
   std::fprintf(stderr, "compqsim: MPI call failed: %s (rc=%d, job abort)\n", what, rc);
   std::fflush(stderr);
-  abort_job(MPI_COMM_WORLD, 42);
+  // Abort the library's own session communicator when one is active
+  // (borrowed-mode isolation contract); MPI_COMM_WORLD only before the
+  // session communicator exists.
+  abort_job(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, 42);
 }
 
 void check_mpi(int rc, const char* what) {
@@ -226,7 +229,7 @@ void finalize_execution_session() {
   // 存储集合生命周期契约(仅契约构建):结果对象不得跨 finalize 存活
   //(公共契约既有要求);集合残留 = 调用误用,本地抛出,不动会话资源。
   if constexpr (kContractChecks) {
-    if (!memory::MemoryManager::instance().sets_empty()) {
+    if (!communication::detail::memory_sets_empty()) {
       throw_invalid(
           "finalize_execution_session: storage set(s) still alive (results must be "
           "destroyed before finalizing the session)");
@@ -346,7 +349,7 @@ namespace {
 // MPI counts are int-sized; broadcast payloads in same-collective segments
 // (every rank derives the same segmentation from the broadcast length).
 void broadcast_segmented(std::byte* data, std::uint64_t bytes, int root, const char* what) {
-  constexpr std::uint64_t kSegment = std::uint64_t{1} << 28;
+  constexpr std::uint64_t kSegment = detail::kSegmentBytes;
   for (std::uint64_t off = 0; off < bytes; off += kSegment) {
     const int count = static_cast<int>(std::min(kSegment, bytes - off));
     check_mpi(MPI_Bcast(data + static_cast<std::size_t>(off), count, MPI_BYTE, root,
@@ -418,14 +421,15 @@ std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
   // Tag range [20, 27] is reserved for this exchange and disjoint from
   // MpiBlockExchange wire (7..10) and descriptor (11..14) tags. Four
   // rotating phases keep consecutive rounds from matching stale messages.
-  const int phase = static_cast<int>(st.sparse_exchange_seq % 4);
+  const int phase =
+      static_cast<int>(st.sparse_exchange_seq % detail::kTagPhaseCount);
   ++st.sparse_exchange_seq;
-  const int data_tag = 20 + phase;
+  const int data_tag = detail::kTagSparseBase + phase;
 
   std::map<int, std::vector<std::byte>> merged;
   for (const auto& [dst, payload] : outgoing) {
     if (dst < 0 || dst >= st.size) {
-      mpi_call_failed("exchange_bytes_sparse: dst out of range", dst);
+      mpi_call_failed("exchange_bytes_sparse: dst out of range", MPI_ERR_ARG);
     }
     auto& slot = merged[dst];
     slot.insert(slot.end(), payload.begin(), payload.end());
@@ -455,7 +459,7 @@ std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
     }
   }
 
-  constexpr std::size_t kSparseSegmentBytes = std::size_t{1} << 28;
+  constexpr std::size_t kSparseSegmentBytes = static_cast<std::size_t>(detail::kSegmentBytes);
   std::vector<detail::NbxSendSegment> sends;
   sends.reserve(remotes.size());
   for (const auto& [dst, pkt] : remotes) {

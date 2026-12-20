@@ -151,6 +151,10 @@ class MemoryManager {
 
   // 测试缝:直接改写槽位代次(代次耗尽分支覆盖);生产代码不得调用。
   void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
+  // 测试缝:注入 free 缓存时钟(免除单测真实 sleep 等待 TTL);
+  // 生产代码不得调用,安装后由调用方恢复默认时钟。
+  void install_clock_for_test(
+      std::function<std::chrono::steady_clock::time_point()> clock);
 
   // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
   // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记 +
@@ -409,6 +413,10 @@ class MemoryManager {
   };
 
   std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
+  std::map<int, std::uint64_t> external_device_totals_;  // 按设备增量汇总(O(1) 查询)
+  std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
+    return std::chrono::steady_clock::now();
+  };
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t external_host_total_ = 0;  // external_host_ 值之和(增量维护)
   std::uint64_t host_transient_peak_bytes_ = 0;

@@ -545,3 +545,28 @@ TEST_CASE("HipDeviceAllocator meta_scratch_peak reports zero at 16 MiB ring wrap
   alloc->deallocate(src);
   alloc->deallocate(dst);
 }
+
+// Regression: with a sub-16MiB meta ring and meta_used_bytes_ > 0, a slice
+// that fits an empty ring must rewind (sync + reuse) instead of computing
+// the growth target from the pre-rewind occupancy, doubling the ring and
+// tripping the scratch budget. This is the tight-budget remote scatter_d2d
+// sliced-fallback path that previously aborted via DeviceOOMError.
+TEST_CASE("HipDeviceAllocator meta ring rewinds before growing under tight budget",
+          "[memory][hip]") {
+  auto alloc = mem::create_device_allocator(0);
+  void* dst = alloc->allocate(64);
+  void* src = alloc->allocate(64);
+  // Grow the ring to its first 16 KiB capacity and leave meta_used > 0
+  // (gather_d2d is asynchronous; no sync here).
+  std::vector<mem::GatherItem> seed(100, mem::GatherItem{src, 0, 0});
+  alloc->gather_d2d(dst, seed.data(), seed.size());
+  // Reject every scratch growth from now on.
+  alloc->install_scratch_hooks([](auto, auto, const auto&) { return false; }, nullptr);
+  // 600 items * 24 B = 14400 B <= 16 KiB ring, but seed usage (2400 B) makes
+  // used + aligned exceed the ring: must sync + rewind + reuse, not grow.
+  std::vector<mem::GatherItem> slice(600, mem::GatherItem{src, 0, 0});
+  REQUIRE_NOTHROW(alloc->gather_d2d(dst, slice.data(), slice.size()));
+  alloc->sync_copy_stream();
+  alloc->deallocate(src);
+  alloc->deallocate(dst);
+}

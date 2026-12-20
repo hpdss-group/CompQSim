@@ -243,22 +243,11 @@ struct Workspace {
 };
 
 inline unsigned real_dither_key(EncodeWorkspace& workspace) {
+  // 系统熵与重放序列统一在 engine/dither_entropy.hpp(与 Quantized 路径同式)。
   if (workspace.replay_enabled) {
-    std::uint64_t word = (++workspace.replay_position) * 0x9e3779b97f4a7c15ULL;
-    word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    word = (word ^ (word >> 27)) * 0x94d049bb133111ebULL;
-    return unsigned((word ^ (word >> 31)) % 2147483647u);
+    return codec::replay_dither_key(workspace.replay_position);
   }
-  constexpr unsigned field = 2147483647u;
-  for (;;) {
-    unsigned word = 0;
-    ssize_t received;
-    do { received = ::getrandom(&word, sizeof(word), 0); }
-    while (received < 0 && errno == EINTR);
-    if (received != sizeof(word)) throw std::runtime_error("compqsim: real dither entropy failed");
-    word &= field;
-    if (word != field) return word;
-  }
+  return codec::draw_dither_key();
 }
 
 // packet_base offsets only the persistent nested packet slots (and the

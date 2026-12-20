@@ -45,7 +45,7 @@
   }
   float credit_safe_half = 0.f;
   Impl(compression::Representation name, std::size_t count, hipStream_t producing_stream,
-       WorkspaceLayout working_layout, std::size_t width)
+       WorkspaceLayout working_layout, std::size_t width, bool dither_replay = false)
       : codec(name), n(count),
         chunk_amplitudes(std::min(count, std::size_t{1u << 16})),
         chunk_count(compression::native_chunk_count(static_cast<std::uint32_t>(count))),
@@ -62,8 +62,10 @@
     const auto capacity = requirements.packet_bytes;
     host_bytes = requirements.host_workspace_bytes;
     packets.allocate(capacity);
-    if (capacity)
+    if (capacity) {
       scalar = std::make_unique<native_codec::BatchCodecF32>(native_values, 1, stream);
+      scalar->set_dither_replay(dither_replay);
+    }
     if (multichunk) {
       // Per-chunk AoS staging and decoded reconstruction scratch.
       chunk_buffer.allocate(std::uint64_t(native_values) * sizeof(float));
@@ -89,6 +91,7 @@
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
                                                 blocks_per_slot(batch_streams_window(batch_width, chunk_count)));
+        slot->codec.set_dither_replay(dither_replay);
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }

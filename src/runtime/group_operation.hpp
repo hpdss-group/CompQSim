@@ -74,6 +74,11 @@ class GroupOperation {
   // 输出取走(advance 返回 true 后;租约随块转移给调用方)。
   std::vector<compression::CompressedBlock> take_outputs();
 
+  // 质量绑定收口(与 advance 内的 begin_group 成对):恰好一次;
+  // 未 begin(全零跳过经此对象不发生)或已收口时为 no-op。析构对
+  // 仍打开的绑定做安全收口(异常展开路径;契约构建在途析构中止优先)。
+  void end_group();
+
  private:
   enum class Phase : std::uint8_t {
     kInputs = 0,       // 上传/解码已提交
@@ -94,6 +99,7 @@ class GroupOperation {
   ExecutionContext* context_ = nullptr;
   bool prefer_device_output_;
   bool batch_allocations_ = false;
+  bool group_open_ = false;  // begin_group 已调用且未 end_group
   std::vector<BlockId> ids_;
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
   std::uint64_t block_bytes_ = 0;

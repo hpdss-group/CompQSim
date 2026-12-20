@@ -106,6 +106,8 @@ set(COMPQSIM_CORE_SOURCES
   src/runtime/runtime.cpp
   src/runtime/window_admission.cpp
   src/runtime/source_retirement.cpp
+  src/runtime/window_costs.cpp
+  src/runtime/schedule_cost.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
   list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp
@@ -216,14 +218,13 @@ if(COMPQSIM_BUILD_HIP)
   add_library(compqsim::hip_codec_ops ALIAS compqsim_hip_codec_ops)
   target_link_libraries(compqsim_hip_codec_ops
     PUBLIC compqsim::compqsim compqsim::fidelity_ops compqsim_hip_runtime
-    PRIVATE compqsim::native_codec compqsim_comm compqsim_build_config)
+    PRIVATE compqsim::native_codec compqsim_build_config)
 
   add_library(compqsim_hip
     src/backend/hip/session/context_devices.hip
     src/backend/hip/session/device_allocator.hip
     src/backend/hip/session/execution_context.hip
-    src/backend/hip/session/hip_backend.hip
-    src/backend/hip/session/hip_smoke.hip)
+    src/backend/hip/session/hip_backend.hip)
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
     PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops compqsim_build_config)
@@ -239,19 +240,30 @@ if(COMPQSIM_BUILD_HIP)
 endif()
 
 # ---------------------------------------------------------------------------
-# Communication base (always built; MPI-free): wire format + loopback transport.
+# Communication base (always built; MPI-free): wire format.
 # Runtime 只描述块传输;聚合/打包/线格式在此层(MPI 请求与描述协商留在
 # compqsim_dist 的 MPI 实现内 —— check_deps 守卫 <mpi.h> 边界)。
+# (Loopback transport is test-only; see compqsim_loopback_support below.)
 add_library(compqsim_comm
   src/communication/exchange.cpp
   src/communication/wire_format.cpp
-  src/communication/loopback_exchange.cpp)
+  src/communication/ipc_wire_format.cpp)
 target_link_libraries(compqsim_comm
   PUBLIC compqsim::compqsim
   PRIVATE compqsim_build_config)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(compqsim_comm PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# PayloadTransferPort 的 MemoryManager 适配器(步骤 4d 所有权注入):
+# runtime 侧唯一实现,供 distributed_simulator 注入 MpiBlockExchange
+# 及测试注入回环/线格式。无条件构建(CPU-only 测试同样需要)。
+add_library(compqsim_payload_port STATIC
+  src/runtime/memory_payload_port.cpp)
+add_library(compqsim::payload_port ALIAS compqsim_payload_port)
+target_link_libraries(compqsim_payload_port
+  PUBLIC compqsim_comm
+  PRIVATE compqsim::compqsim)
 
 # ---------------------------------------------------------------------------
 # Distributed execution layer (COMPQSIM_WITH_MPI=ON)。
@@ -262,15 +274,15 @@ if(COMPQSIM_WITH_MPI)
   add_library(compqsim_dist
     src/communication/mpi_session.cpp
     src/communication/mpi_exchange.cpp
+    src/communication/ipc_slab_manager.cpp
     src/runtime/distributed_result.cpp
     src/runtime/distributed_simulator.cpp
     src/runtime/orbit_alias_exchange.cpp
-    src/runtime/window_costs.cpp
     src/runtime/window_alias.cpp
     src/runtime/window_driver.cpp
     src/runtime/window_pipeline.cpp)
   target_link_libraries(compqsim_dist
-    PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX
+    PUBLIC compqsim::compqsim compqsim_comm compqsim_payload_port MPI::MPI_CXX
     PRIVATE compqsim::group_ops compqsim::fidelity_ops compqsim_build_config)
   target_compile_definitions(compqsim_dist PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
   if(COMPQSIM_BUILD_HIP)
@@ -403,6 +415,14 @@ if(COMPQSIM_WITH_TESTS)
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_deps.sh)
     set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
 
+  # Test-only loopback transport (no production consumer): kept out of
+  # compqsim_comm so shipped libraries carry no test scaffolding.
+  add_library(compqsim_loopback_support STATIC
+    src/communication/loopback_exchange.cpp)
+  target_link_libraries(compqsim_loopback_support
+    PUBLIC compqsim_comm
+    PRIVATE compqsim_build_config)
+
   add_executable(compqsim_tests
     tests/unit/alias_selection_tests.cpp
     tests/unit/backend_info_tests.cpp
@@ -434,9 +454,15 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/window_encoder_tests.cpp
     tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
+    tests/unit/ipc_wire_format_tests.cpp
+    tests/unit/scratch_peak_math_tests.cpp
+    tests/unit/batch_width_selection_tests.cpp
+    tests/unit/gate_program_tests.cpp
+    tests/unit/pitch_nomination_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests
-    PRIVATE compqsim::compqsim compqsim_comm Catch2::Catch2WithMain
+    PRIVATE compqsim::compqsim compqsim_comm compqsim_loopback_support compqsim_payload_port
+            Catch2::Catch2WithMain
             compqsim::gate_ops compqsim::fidelity_ops compqsim::group_ops compqsim_build_config)
   if(COMPQSIM_BUILD_HIP)
     # 执行工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
@@ -761,7 +787,8 @@ if(COMPQSIM_WITH_TESTS)
 
   if(COMPQSIM_BUILD_HIP)
     # Device smoke test: minimal kernel launch + readback verification.
-    add_executable(compqsim_hip_smoke_test tests/hip/hip_smoke_test.cpp)
+    add_executable(compqsim_hip_smoke_test tests/hip/hip_smoke_test.cpp
+                   src/backend/hip/session/hip_smoke.hip)
     target_link_libraries(compqsim_hip_smoke_test
       PRIVATE compqsim_hip compqsim_build_config)
     add_test(NAME hip_smoke COMMAND compqsim_hip_smoke_test)

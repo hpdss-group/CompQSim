@@ -9,6 +9,7 @@
 #include <compqsim/execution_session.hpp>
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
+#include "runtime/memory_payload_port.hpp"
 
 int main(int argc, char** argv) {
   int& argc_ref = argc;
@@ -17,7 +18,8 @@ int main(int argc, char** argv) {
       compqsim::initialize_execution_session(argc_ref, argv_ref);
 
   compqsim::communication::ExchangeConfig cfg;
-  compqsim::communication::MpiBlockExchange exchange(cfg);
+  compqsim::runtime::MemoryPayloadPort payload_port;
+  compqsim::communication::MpiBlockExchange exchange(cfg, payload_port);
   compqsim::communication::ExchangeOperation op = exchange.begin({});  // 空意图:合法开启一轮
 
   bool threw = false;

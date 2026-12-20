@@ -62,9 +62,10 @@
       banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
       if (lossy) {
         codecs_.ensure_encoded_io(profile.io_bytes);
+        dither_key_replay_ = runtime_switches.dither_key_replay;
         codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
                             block_amplitudes_, stream_, workspace_layout_, compression::representation_for_options_codec(options_.codec),
-                            batch_width_));
+                            batch_width_, dither_key_replay_));
         verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
         // A single full-width group can hide lazy queue setup behind its gates.
         // A known phase template can bypass the workers entirely.
@@ -209,7 +210,7 @@
     }
     ensure_payload_codec(meta);
     const auto start = std::chrono::steady_clock::now();
-    if (compression::is_structure_representation(meta.representation)) {
+    if (compression::is_native_structure_path(meta.representation)) {
       const backend::hip::NativeDecodeItem item{&meta,codecs_.encoded_io(),output};
       structure_codec_->decode(&item,1);
     } else {
@@ -267,7 +268,7 @@
     if (!limit) return 0;
     std::size_t count = 0;
     const bool structure = structure_codec_ &&
-        compression::is_structure_representation(blocks[0]->meta.representation);
+        compression::is_native_structure_path(blocks[0]->meta.representation);
     const auto packet_codec = structure ? blocks[0]->meta.representation
         : compression::representation_for_options_codec(options_.codec);
     while (count < limit && blocks[count]->meta.representation == packet_codec) ++count;
@@ -285,7 +286,7 @@
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
     const bool structure = structure_codec_ &&
-        compression::is_structure_representation(blocks[0]->meta.representation);
+        compression::is_native_structure_path(blocks[0]->meta.representation);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     ensure_native_codec();
@@ -352,7 +353,7 @@
         continue;
       }
       ensure_payload_codec(block->meta);
-      (compression::is_structure_representation(rep) ? structure_items : planar_items)
+      (compression::is_native_structure_path(rep) ? structure_items : planar_items)
           .push_back({block, view});
     }
     const auto io_blocks = static_cast<std::size_t>(std::max<std::uint64_t>(

@@ -73,15 +73,26 @@ class DeviceAllocator {
   // 服务指定规模的 gather/scatter/staging 需新分配的工作区峰值增量
   // (当前容量足够时为 0)。准入在分配前调用方登记/预检,扩容点复核同式。
   virtual ScratchPeak meta_scratch_peak(std::size_t /*meta_bytes*/) const { return {}; }
-  virtual ScratchPeak staging_scratch_peak(std::uint64_t /*bytes*/) const { return {}; }
-  // 扩容准入钩子(MemoryManager 挂载时安装):在新工作区缓冲分配前按峰值
-  // 增量与当前操作显式预算复核,返回 false 时扩容点抛 DeviceOOMError。
-  // 未安装(无管理器所有权)时恒通过。
+  // 扩容准入钩子安装(MemoryManager 挂载时调用):在新工作区缓冲分配前按
+  // 峰值增量与当前操作显式预算复核,返回 false 时扩容点抛 DeviceOOMError。
+  // 未安装(无管理器所有权)时恒通过。钩子字段为 protected,外部经
+  // install_scratch_hooks 安装,不得直接改写。
+  void install_scratch_hooks(
+      std::function<bool(std::uint64_t device_growth, std::uint64_t host_growth,
+                         const ScratchBudget&)> reserve,
+      std::function<void()> grown) {
+    scratch_reserve = std::move(reserve);
+    on_scratch_grown = std::move(grown);
+  }
+
+ protected:
   std::function<bool(std::uint64_t device_growth, std::uint64_t host_growth,
                      const ScratchBudget&)>
       scratch_reserve;
   // 宿主 pinned 工作区完成扩容后的记账通知(刷新 host_transient_peak)。
   std::function<void()> on_scratch_grown;
+
+ public:
   // 安全点同步拷贝(②:窗口边界后使用;④随异步化演进)。
   virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
   virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
@@ -100,10 +111,6 @@ class DeviceAllocator {
     throw std::runtime_error("compqsim: device IPC unsupported");
   }
   virtual void close_ipc_buffer(void* /*p*/) {}
-  virtual void copy_d2d_async(const void* /*src_device*/, void* /*dst_device*/,
-                              std::uint64_t /*bytes*/) {
-    throw std::runtime_error("compqsim: copy_d2d_async unsupported");
-  }
   virtual void gather_d2d(void* /*dst_slab*/, const GatherItem* /*items*/,
                           std::size_t /*count*/, const ScratchBudget& = {}) {
     throw std::runtime_error("compqsim: gather_d2d unsupported");

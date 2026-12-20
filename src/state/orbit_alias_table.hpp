@@ -4,9 +4,11 @@
 // lives in runtime/orbit_alias_exchange.hpp (state stays MPI-free).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 #include "compression/block_format.hpp"

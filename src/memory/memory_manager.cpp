@@ -402,7 +402,7 @@ std::uint64_t MemoryManager::cached_device_free(int device_id) const {
     throw_invalid("no device allocator attached for device " +
                   std::to_string(device_id));
   }
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = clock_();
   DeviceFreeSample& sample = device_free_cache_[device_id];
   if (!sample.sampled ||
       std::chrono::duration_cast<std::chrono::milliseconds>(now - sample.sampled_at)
@@ -679,12 +679,12 @@ void MemoryManager::attach_device_allocator(int device_id,
   }
   // 工作区扩容点复核同一预算上界(峰值增量):分配器不自带预算参数,
   // 经本钩子向管理器查询,保证 meta/staging 增长不突破用户预算。
-  allocator->scratch_reserve = [this, device_id](std::uint64_t device_growth,
-                                                 std::uint64_t host_growth,
-                                                 const ScratchBudget& budget) {
-    return device_scratch_admits(device_id, device_growth, host_growth, budget);
-  };
-  allocator->on_scratch_grown = [this]() { note_host_transient(); };
+  allocator->install_scratch_hooks(
+      [this, device_id](std::uint64_t device_growth, std::uint64_t host_growth,
+                        const ScratchBudget& budget) {
+        return device_scratch_admits(device_id, device_growth, host_growth, budget);
+      },
+      [this]() { note_host_transient(); });
   device_allocators_[device_id] = std::move(allocator);
   // 新分配器 = 新数据源:free/total 缓存与保留水位全部失效重来。
   device_free_cache_.erase(device_id);
@@ -703,13 +703,8 @@ std::uint64_t MemoryManager::reclaimable_bytes(int device_id) const {
 }
 
 std::uint64_t MemoryManager::device_external_bytes(int device_id) const {
-  std::uint64_t bytes = 0;
-  for (const auto& [key, value] : external_device_) {
-    if (key.first == device_id) {
-      bytes += value;
-    }
-  }
-  return bytes;
+  const auto it = external_device_totals_.find(device_id);
+  return it == external_device_totals_.end() ? 0 : it->second;
 }
 
 DeviceMeters MemoryManager::device_meters(int device_id) const {
@@ -1071,10 +1066,16 @@ void MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   release_payload(old);  // 设备槽进入空闲保留(延迟释放)
 }
 
+void MemoryManager::install_clock_for_test(
+    std::function<std::chrono::steady_clock::time_point()> clock) {
+  clock_ = std::move(clock);
+}
+
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,
                                                std::uint64_t bytes) {
   // Resource teardown also clears this entry, so its lookup must not allocate.
   const auto it = external_device_.find(ExternalDeviceKeyLess::KeyView{device_id, key});
+  const std::uint64_t previous = it == external_device_.end() ? 0 : it->second;
   if (bytes == 0) {
     if (it == external_device_.end()) return;
     external_device_.erase(it);
@@ -1084,6 +1085,8 @@ void MemoryManager::note_external_device_usage(int device_id, const std::string&
     if (it->second == bytes) return;
     it->second = bytes;
   }
+  external_device_totals_[device_id] =
+      external_device_totals_[device_id] - previous + bytes;
   // 外部资源变化不经本池,无法用 pool_delta 表达 —— 失效该设备采样,
   // 下一次预算判读强制重采样真实 free。
   device_free_cache_.erase(device_id);

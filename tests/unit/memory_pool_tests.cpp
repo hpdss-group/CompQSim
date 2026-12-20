@@ -13,6 +13,7 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
+#include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
 
@@ -410,4 +411,19 @@ TEST_CASE("round capacity stays bounded and monotone", "[memory]") {
   CHECK(mem::MemoryManager::round_capacity(4097) <= 8192);      // 大分配粒度 4096
   CHECK(mem::MemoryManager::round_capacity(100000) % 4096 == 0);
   CHECK_THROWS_AS(mem::MemoryManager::round_capacity(0), std::invalid_argument);
+}
+
+TEST_CASE("host and device ledger leases move without double registration", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  const std::uint64_t host_base = mgr.external_host_bytes();
+  {
+    mem::HostLease lease("test:lease", 8192);
+    CHECK(mgr.external_host_bytes() == host_base + 8192);
+    mem::HostLease moved(std::move(lease));
+    CHECK(mgr.external_host_bytes() == host_base + 8192);  // 移动不重复登记
+    mem::HostLease assigned("test:lease-other", 0);
+    assigned = std::move(moved);
+    CHECK(mgr.external_host_bytes() == host_base + 8192);
+  }
+  CHECK(mgr.external_host_bytes() == host_base);  // 析构恰好清零一次
 }

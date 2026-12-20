@@ -16,6 +16,7 @@
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "support/block_fixture.hpp"
 
 namespace comm = compqsim::communication;
@@ -31,6 +32,8 @@ namespace {
 
 using compqsim::test::raw_block;
 
+compqsim::runtime::MemoryPayloadPort payload_port;
+
 // 发送意图的块存储:deque 保证跨 push 的指针稳定(发送意图持非拥有
 // 指针,须存活至 begin() 返回)。
 using BlockStore = std::deque<cf::CompressedBlock>;
@@ -44,7 +47,7 @@ ExchangeConfig permissive_config() {
 }  // namespace
 
 TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
-  MpiBlockExchange ex(permissive_config());
+  MpiBlockExchange ex(permissive_config(), payload_port);
   const int R = ex.size();
   const int me = ex.rank();
 
@@ -73,7 +76,7 @@ TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
 }
 
 TEST_CASE("duplicate outbound dst entries are all delivered in order", "[mpi][exchange]") {
-  MpiBlockExchange ex(permissive_config());
+  MpiBlockExchange ex(permissive_config(), payload_port);
   const int R = ex.size();
   const int me = ex.rank();
   const int dst = (me + 1) % R;
@@ -106,7 +109,7 @@ TEST_CASE("duplicate outbound dst entries are all delivered in order", "[mpi][ex
 TEST_CASE("aggregation splits by blocks-per-message and keeps order", "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
   cfg.packing.max_blocks_per_message = 2;  // 5 块 → ≥3 包
-  MpiBlockExchange ex(cfg);
+  MpiBlockExchange ex(cfg, payload_port);
 
   // 全部发给 rank (me+1)%R:id 递增,payload 首字节随 id 变化。
   const int dst = (ex.rank() + 1) % ex.size();
@@ -130,7 +133,7 @@ TEST_CASE("aggregation splits by blocks-per-message and keeps order", "[mpi][exc
 }
 
 TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
-  MpiBlockExchange ex(permissive_config());
+  MpiBlockExchange ex(permissive_config(), payload_port);
 
   SECTION("empty outbound round-trips empty") {
     CHECK(ex.begin({}).complete().empty());
@@ -152,7 +155,7 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
 }
 
 TEST_CASE("operation lifecycle: single slot, repeat, move, abandon", "[mpi][exchange]") {
-  MpiBlockExchange ex(permissive_config());
+  MpiBlockExchange ex(permissive_config(), payload_port);
   cf::CompressedBlock block = raw_block(1, std::byte{1}, 16);
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
@@ -186,7 +189,7 @@ TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
   // 发送意图持非拥有指针的生命周期契约(零拷贝发送的根据):begin()
   // 在返回前完成打包,此后源块可修改/释放,交换内容不受影响。这防止
   // 未来实现退化为"延迟读调用者存储"(会破坏 MPI 发送缓冲有效性)。
-  MpiBlockExchange ex(permissive_config());
+  MpiBlockExchange ex(permissive_config(), payload_port);
   const int dst = (ex.rank() + 1) % ex.size();  // R==1 时走自发 fast path
 
   cf::CompressedBlock block = raw_block(11, std::byte{0x11}, 64);
@@ -214,7 +217,7 @@ TEST_CASE("poll lifecycle preserves send ownership and unpacks once",
           "[mpi][exchange]") {
   auto cfg = permissive_config();
   cfg.packing.max_blocks_per_message = 1;
-  MpiBlockExchange ex(cfg);
+  MpiBlockExchange ex(cfg, payload_port);
   BlockStore store;
   std::vector<OutboundBlocks> outbound;
   for (int dst = 0; dst < ex.size(); ++dst) {
@@ -263,7 +266,7 @@ TEST_CASE("poll lifecycle preserves send ownership and unpacks once",
 TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
   cfg.message_bound = 128;  // 一块 64B 载荷 + 信封 = 85B 可过;256B 超界
-  MpiBlockExchange ex(cfg);
+  MpiBlockExchange ex(cfg, payload_port);
   const int R = ex.size();
 
   // 仅一个 rank(最高号)发超界包;其余发合规小包。所有 rank 的
@@ -288,7 +291,7 @@ TEST_CASE("failed pack rank still receives negotiated packets and stays reusable
           "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
   cfg.message_bound = std::uint64_t{2} << 20;  // 2 MiB:3 MiB 超界、1 MiB 合法
-  MpiBlockExchange ex(cfg);
+  MpiBlockExchange ex(cfg, payload_port);
   const int R = ex.size();
   if (R < 2) return;
   const int me = ex.rank();

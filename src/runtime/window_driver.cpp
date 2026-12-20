@@ -109,57 +109,9 @@ using window_detail::StageMode;
 using window_detail::build_alias_table;
 using window_detail::fetch_owner_blocks;
 using window_detail::run_window_pipeline;
+using window_detail::StageRunContext;
 
-StageOwnerPricing price_stage_owners(
-    const std::vector<orbit_alias_table::Record>& alias_table,
-    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
-    const Options& options, const StateLayout& layout, int me) {
-  StageOwnerPricing pricing;
-  // 请求在构造端按首次出现顺序去重一次:计价与后续定向传输读同一份
-  // 序列;窗口请求按组内互异块 id 生成,两个生成端都保证 (owner,
-  // requester) 唯一,传输端不再二次去重。
-  OwnerRegistry seen_requests;
-  seen_requests.reserve(alias_table.size());
-  for (const auto& entry : alias_table) {
-    const int executor = next.holder(entry.alias);
-    if (current.holder(entry.owner) == executor) {
-      // Locally served read: the executor reloads the owner from the
-      // owner holder's source state, so retirement must gate on it.
-      pricing.local_refs.emplace_back(entry.alias, entry.owner);
-    } else {
-      // Remote read: discharged by the targeted transfer below.
-      if (seen_requests.insert({entry.owner, executor}).second)
-        pricing.requests.emplace_back(entry.owner, executor);
-    }
-  }
-  if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
-    const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
-    // Options.representation 经校验仅 native/raw,二者编码上界恒为整块字节数。
-    const std::uint64_t cap = layout.block_bytes();
-    std::uint64_t increment = 0;
-    for (const auto& [owner, requester] : pricing.requests) {
-      const int holder = current.holder(owner);
-      if (requester == me && holder != me) {
-        increment += owner_transfer_charge(cap, envelope, true, false);
-      } else if (holder == me && requester != me && state.is_held(owner)) {
-        const auto& owner_block = state.read_held(owner);
-        increment += owner_transfer_charge(
-            owner_block.meta.payload_len, envelope, false,
-            owner_block.payload.tier == MemoryTier::kDevice);
-      }
-    }
-    pricing.increment = increment;
-    std::uint64_t room = host_room_bytes(options);
-    if (increment > room) {
-      memory::MemoryManager::instance().reclaim_idle(false);
-      room = host_room_bytes(options);
-    }
-    if (increment > room)
-      pricing.error = "alias owner fetch exceeds the host budget";
-  }
-  pricing.registry = std::move(seen_requests);
-  return pricing;
-}
+
 
 namespace {
 
@@ -560,11 +512,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           trial ? decision.local_xor : 0);
     }
     // Phase 6: window execution, then the stage commit reductions below.
-    const auto packet_totals = run_window_pipeline(
-        it, prep, current, state, destination, options, context, exchange, scheduler,
-        si, mode, decision,
-        mode != StageMode::kRaw && R > 1 ? &owner_registry : nullptr,
-        mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr, trace_path);
+    StageRunContext run_ctx{prep, current, state, destination, options, context, exchange,
+                            scheduler, si, mode, decision,
+                            mode != StageMode::kRaw && R > 1 ? &owner_registry : nullptr,
+                            mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr,
+                            trace_path};
+    const auto packet_totals = run_window_pipeline(it, run_ctx);
 
     if constexpr (kContractChecks) {
       verify_stage_distribution(it, next_distribution, destination, bpg, me);

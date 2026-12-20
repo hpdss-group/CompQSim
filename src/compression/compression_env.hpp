@@ -137,7 +137,8 @@ std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b);
 // always describe the same environment read. trace_path is rank-local
 // (excluded from the startup digest by design); norm_audit is
 // digest-covered; dither_key_replay changes compression results
-// (identity-covered, digest-local). The owning string keeps the trace
+// (identity-covered, digest-local; covers both kReal and kQuantized
+// dither keys — replay makes either path byte-reproducible). The owning string keeps the trace
 // path alive for the whole run; later environment changes do not affect it.
 struct RuntimeSwitches {
   bool norm_audit = false;

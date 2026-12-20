@@ -29,7 +29,9 @@
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
-#include "runtime/result_factory.hpp"
+#include "runtime/result_parts.hpp"
+using compqsim::detail::SimulationResultParts;
+using compqsim::detail::make_simulation_result;
 #include "state/orbit_alias_table.hpp"
 #include "runtime/runtime.hpp"
 
@@ -61,9 +63,9 @@ int run_batch(const ExecutionSessionInfo& info) {
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
     publish_raw(state, id, layout, id == 0 ? 0 : layout.block_amplitudes());
   }
-  auto result = make_simulation_result(
+  auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
-      options, run_id);
+      options, run_id});
   check_host_budget(options, 0, 0);
 
   // Cover every block with duplicates and a deterministic non-sorted order.
@@ -126,9 +128,9 @@ int run_batch_over_budget(const ExecutionSessionInfo& info) {
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
     publish_raw(state, id, layout, id == 0 ? 0 : layout.block_amplitudes());
   }
-  auto result = make_simulation_result(
+  auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
-      options, run_id);
+      options, run_id});
   check_host_budget(options, 0, 0);
 
   // 44,000 requests need 1,056,000 bytes for output + positions alone; the
@@ -161,9 +163,9 @@ int run_cache_reuse(const ExecutionSessionInfo& info) {
   CompressedState state(layout, info.rank, info.size, run_id);
   publish_raw(state, info.rank, layout,
               info.rank == 0 ? 0 : layout.block_amplitudes());
-  auto result = make_simulation_result(
+  auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
-      options, run_id);
+      options, run_id});
   check_host_budget(options, 0, 0);
 
   const Amplitude first = result.amplitude(0);
@@ -194,9 +196,9 @@ int run_empty_rank(const ExecutionSessionInfo& info) {
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
   if (info.rank == 0) publish_raw(state, 0, layout, 0);
-  auto result = make_simulation_result(
+  auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
-      options, run_id);
+      options, run_id});
   check_host_budget(options, 0, 0);
 
   const double norm = result.norm();
@@ -238,9 +240,9 @@ SimulationResult make_alias_result(const ExecutionSessionInfo& info) {
     block.meta.params = compression::OrbitAliasParams{owner, 0, 0, 0};
     state.publish(std::move(block));
   }
-  return make_simulation_result(std::move(state),
+  return make_simulation_result(SimulationResultParts{std::move(state),
                                 StageDistribution::initial(layout, info.size), 0.0,
-                                RunStats{}, options, run_id);
+                                RunStats{}, options, run_id});
 }
 
 int run_alias_index(const ExecutionSessionInfo& info) {

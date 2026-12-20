@@ -1,8 +1,9 @@
 // PlanarCodec 公共 API 定义(构造、估算、预算批、编码/解码入口)。
 // 由 planar_codec.hip 按序包含,不可独立包含。
 PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout workspace_layout,
-                         compression::Representation codec, std::size_t batch_width)
-    : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
+                         compression::Representation codec, std::size_t batch_width,
+                         bool dither_replay)
+    : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width, dither_replay)) {}
 PlanarCodec::~PlanarCodec() = default;
 
 std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout,

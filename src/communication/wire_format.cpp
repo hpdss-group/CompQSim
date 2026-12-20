@@ -1,5 +1,6 @@
 #include "communication/wire_format.hpp"
 
+#include "communication/wire_codec_internal.hpp"
 #include "compression/envelope_format.hpp"
 
 #include <algorithm>
@@ -9,116 +10,25 @@
 #include <string>
 #include <utility>
 
-#include "memory/memory_manager.hpp"
-
 namespace compqsim {
 namespace communication {
 namespace {
+
+using namespace wire_codec;
+
+constexpr const char* kWireErrPrefix = "compqsim: wire: ";
 
 [[noreturn]] void throw_wire(const std::string& what) {
   throw std::runtime_error("compqsim: wire: " + what);
 }
 
-// 显式小端写/读(不假设主机字节序)。
-void put_u16(std::vector<std::byte>& out, std::uint16_t v) {
-  out.push_back(static_cast<std::byte>(v & 0xFF));
-  out.push_back(static_cast<std::byte>((v >> 8) & 0xFF));
-}
-void put_u32(std::vector<std::byte>& out, std::uint32_t v) {
-  for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
-}
-void write_u32_at(std::vector<std::byte>& out, std::size_t pos, std::uint32_t v) {
-  for (int i = 0; i < 4; ++i)
-    out[pos + i] = static_cast<std::byte>((v >> (8 * i)) & 0xFF);
-}
-void put_u64(std::vector<std::byte>& out, std::uint64_t v) {
-  for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
-}
-struct Reader {
-  const std::byte* data;
-  std::size_t len;
-  std::size_t pos = 0;
-  std::size_t remaining() const { return len - pos; }
-  std::uint8_t u8() { need(1); return static_cast<std::uint8_t>(data[pos++]); }
-  std::uint16_t u16() {
-    need(2);
-    const std::uint16_t v = static_cast<std::uint16_t>(
-        static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[pos])) |
-        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[pos + 1])) << 8));
-    pos += 2;
-    return v;
-  }
-  std::uint32_t u32() {
-    need(4);
-    std::uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) {
-      v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[pos + i])) << (8 * i);
-    }
-    pos += 4;
-    return v;
-  }
-  std::uint64_t u64() {
-    need(8);
-    std::uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) {
-      v |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(data[pos + i])) << (8 * i);
-    }
-    pos += 8;
-    return v;
-  }
-  double f64() {
-    std::uint64_t bits = u64();
-    double out;
-    std::memcpy(&out, &bits, sizeof(double));
-    return out;
-  }
-  void need(std::size_t n) const {
-    if (remaining() < n) {
-      throw_wire("truncated message: need " + std::to_string(n) + " bytes at offset " +
-                 std::to_string(pos) + ", have " + std::to_string(remaining()));
-    }
-  }
-};
-
-void put_f64(std::vector<std::byte>& out, double v) {
-  std::uint64_t bits;
-  std::memcpy(&bits, &v, sizeof(double));
-  put_u64(out, bits);
-}
-
-void write_envelope_header(std::vector<std::byte>& out,
-                           const compression::CompressedBlock& block) {
-  compression::validate_block_meta(block.meta);
-  put_u64(out, block.id);
-  out.push_back(static_cast<std::byte>(compression::representation_to_code(block.meta.representation)));
-  put_u16(out, block.meta.format_version);
-  put_u32(out, block.meta.amplitude_count);
-  put_u32(out, block.meta.payload_len);
-  out.push_back(static_cast<std::byte>(block.meta.scalar_type));
-  if (std::holds_alternative<compression::RawParams>(block.meta.params) ||
-      std::holds_alternative<compression::StructuralParams>(block.meta.params)) {
-    // raw/structural have no parameters.
-  } else if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params)) {
-    put_f64(out, stream->error_bound);
-  } else if (const auto* real = std::get_if<compression::RealParams>(&block.meta.params)) {
-    put_f64(out, real->error_bound);
-  } else if (const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params)) {
-    put_u64(out, alias->owner);
-    put_u64(out, alias->parity);
-    put_u32(out, alias->local_xor);
-    out.push_back(static_cast<std::byte>(alias->phase));
-  } else if (std::holds_alternative<compression::ZeroParams>(block.meta.params)) {
-    // Exact zero marker has no parameters or payload.
-  } else {
-    throw_wire("block representation has no wire encoding");
-  }
-}
-
-void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
-  write_envelope_header(out, block);
-  // 载荷字节经 memory 层 Host 访问接口读取(校验租约有效性)。
+void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block,
+                    PayloadTransferPort& port) {
+  write_envelope_header(out, block,
+                        "compqsim: wire: block representation has no wire encoding");
+  // 载荷字节经注入的 port 读取(校验租约有效性;步骤 4d 后无单例直调)。
   if (block.meta.payload_len) {
-    const std::byte* payload = memory::block_payload_read(block);
+    const std::byte* payload = port.block_payload_read(block);
     out.insert(out.end(), payload, payload + block.meta.payload_len);
   }
 }
@@ -141,45 +51,6 @@ std::uint16_t read_message_header(Reader& r, std::size_t len) {
   return count;
 }
 
-// Shared block-envelope parsing (id + meta + validate_block_meta); payload
-// bytes are left for the caller (Reader::pos sits at the payload start).
-compression::CompressedBlock read_block_envelope(Reader& r) {
-  compression::CompressedBlock block;
-  block.id = r.u64();
-  const std::uint8_t codec_code = r.u8();
-  block.meta.representation = compression::representation_from_code(codec_code);
-  block.meta.format_version = r.u16();
-  if (block.meta.format_version != compression::kFormatVersion) {
-    throw_wire("unsupported block format version " +
-               std::to_string(block.meta.format_version));
-  }
-  block.meta.amplitude_count = r.u32();
-  block.meta.payload_len = r.u32();
-  block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
-  if (block.meta.representation == compqsim::compression::Representation::kRaw) {
-    block.meta.params = compression::RawParams{};
-  } else if (block.meta.representation == compqsim::compression::Representation::kStructural) {
-    block.meta.params = compression::StructuralParams{};
-  } else if (block.meta.representation == compqsim::compression::Representation::kZero) {
-    block.meta.params = compression::ZeroParams{};
-  } else if (block.meta.representation == compqsim::compression::Representation::kQuantized) {
-    block.meta.params = compression::InterleavedParams{r.f64()};
-  } else if (block.meta.representation == compqsim::compression::Representation::kReal) {
-    block.meta.params = compression::RealParams{r.f64()};
-  } else if (block.meta.representation == compqsim::compression::Representation::kAlias) {
-    compression::OrbitAliasParams alias;
-    alias.owner = r.u64();
-    alias.parity = r.u64();
-    alias.local_xor = r.u32();
-    alias.phase = r.u8();
-    block.meta.params = alias;
-  } else {
-    throw_wire("unsupported payload layout");
-  }
-  compression::validate_block_meta(block.meta);
-  return block;
-}
-
 // 单块长度上界的两个共享分量:信封参数按该表示的最大信封取
 // (raw 信封更小,不影响上界),载荷按 max(编码上界, Raw 字节)。
 std::pair<std::uint64_t, std::uint64_t> envelope_and_block_bound(
@@ -194,6 +65,10 @@ std::pair<std::uint64_t, std::uint64_t> envelope_and_block_bound(
                  ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
                  : compression::kEnvelopePrefixSize);
   return {envelope, block_bound};
+}
+
+Reader make_reader(const std::byte* data, std::size_t len) {
+  return Reader{data, len, 0, kWireErrPrefix};
 }
 
 }  // namespace
@@ -221,7 +96,7 @@ std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
 
 std::vector<std::byte> encode_message(
     MessageType type, const std::vector<const compression::CompressedBlock*>& blocks,
-    const ScratchBudget& budget) {
+    const ScratchBudget& budget, PayloadTransferPort& port) {
   if (blocks.empty()) {
     return {};
   }
@@ -260,15 +135,13 @@ std::vector<std::byte> encode_message(
     const std::size_t payload_len_pos = out.size();
     put_u32(out, 0);  // 占位,信封写完后回填
     for (const compression::CompressedBlock* block : blocks) {
-      write_envelope(out, *block);
+      write_envelope(out, *block, port);
     }
     const std::uint32_t payload_len =
         static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
     write_u32_at(out, payload_len_pos, payload_len);
     return out;
   }
-
-  auto& manager = memory::MemoryManager::instance();
 
   std::vector<std::byte> out;
   out.reserve(static_cast<std::size_t>(total));
@@ -278,32 +151,32 @@ std::vector<std::byte> encode_message(
   put_u16(out, static_cast<std::uint16_t>(blocks.size()));
   const std::size_t payload_len_pos = out.size();
   put_u32(out, 0);  // 占位,信封写完后回填
-  std::map<int, std::vector<memory::GatherItem>> dev_gathers;
+  std::map<int, std::vector<TransferGatherItem>> dev_gathers;
   for (const compression::CompressedBlock* block : blocks) {
-    write_envelope_header(out, *block);
+    write_envelope_header(out, *block,
+                          "compqsim: wire: block representation has no wire encoding");
     if (block->meta.payload_len == 0) continue;
     const std::size_t off = out.size();
     out.resize(off + block->meta.payload_len);
     if (block->payload.tier == MemoryTier::kDevice) {
-      const int dev = manager.device_id_of(block->payload);
-      if (manager.device_allocator(dev) == nullptr) {
+      const int dev = port.device_id_of(block->payload);
+      if (!port.device_attached(dev)) {
         throw_wire("device block in message but no device allocator is attached");
       }
-      dev_gathers[dev].push_back(memory::GatherItem{
-          manager.device_read(block->payload), off, block->meta.payload_len});
+      dev_gathers[dev].push_back(TransferGatherItem{
+          port.device_read(block->payload), off, block->meta.payload_len});
     } else {
-      std::memcpy(out.data() + off, memory::block_payload_read(*block),
+      std::memcpy(out.data() + off, port.block_payload_read(*block),
                   block->meta.payload_len);
     }
   }
   // `out` is fully sized before gathering: only dst_offset integers were
   // recorded, never pointers into `out`, so no reallocation can invalidate them.
   for (const auto& [dev_id, items] : dev_gathers) {
-    memory::DeviceAllocator* allocator = manager.device_allocator(dev_id);
-    if (allocator == nullptr) {
+    if (!port.device_attached(dev_id)) {
       throw_wire("no device allocator attached for device " + std::to_string(dev_id));
     }
-    allocator->gather_d2h_batch(out.data(), items.data(), items.size(), budget);
+    port.gather_d2h_batch(dev_id, out.data(), items.data(), items.size(), budget);
   }
   const std::uint32_t payload_len =
       static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
@@ -312,8 +185,9 @@ std::vector<std::byte> encode_message(
 }
 
 std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
-                                                          std::size_t len) {
-  Reader r{data, len};
+                                                           std::size_t len,
+                                                           PayloadTransferPort& port) {
+  Reader r = make_reader(data, len);
   const auto count = read_message_header(r, len);
   std::vector<compression::CompressedBlock> blocks;
   blocks.reserve(count);
@@ -324,8 +198,8 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     // 接收块 = 操作输入:按实际长度池分配(不因身份立即安装进任何块表;
     // 持久化发布由 Runtime 显式进行)。
     if (block.meta.payload_len) {
-      block.payload = memory::MemoryManager::instance().allocate_payload(block.meta.payload_len);
-      std::memcpy(memory::MemoryManager::instance().host_write(block.payload, block.meta.payload_len),
+      block.payload = port.allocate_host_payload(block.meta.payload_len);
+      std::memcpy(port.host_write(block.payload, block.meta.payload_len),
                   data + r.pos, block.meta.payload_len);
     }
     r.pos += block.meta.payload_len;
@@ -337,17 +211,15 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
 
 std::vector<compression::CompressedBlock> decode_message_to_tier(
     const std::byte* data, std::size_t len, int device_id, std::uint64_t device_budget_mb,
-    std::uint64_t host_budget_mb) {
-  if (device_id < 0) return decode_message(data, len);
-  auto& manager = memory::MemoryManager::instance();
-  memory::DeviceAllocator* allocator = manager.device_allocator(device_id);
-  if (allocator == nullptr) return decode_message(data, len);
+    std::uint64_t host_budget_mb, PayloadTransferPort& port) {
+  if (device_id < 0) return decode_message(data, len, port);
+  if (!port.device_attached(device_id)) return decode_message(data, len, port);
 
-  Reader r{data, len};
+  Reader r = make_reader(data, len);
   const auto count = read_message_header(r, len);
   std::vector<compression::CompressedBlock> blocks;
   blocks.reserve(count);
-  std::vector<memory::ScatterItem> scatter_items;
+  std::vector<TransferScatterItem> scatter_items;
   for (std::uint16_t i = 0; i < count; ++i) {
     compression::CompressedBlock block = read_block_envelope(r);
     const std::uint64_t payload_len = block.meta.payload_len;
@@ -358,14 +230,14 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
       compression::validate_host_block_payload(block.meta, data + r.pos,
                                                static_cast<std::size_t>(payload_len));
       // 临时接收块不投机分页(remaining=1),避免钉死多槽页挤压后续 Raw 块。
-      auto handle = manager.try_allocate_device(payload_len, device_id, device_budget_mb, 1);
+      auto handle = port.try_allocate_device_payload(payload_len, device_id, device_budget_mb);
       if (!handle.null()) {
         block.payload = handle;
-        scatter_items.push_back(memory::ScatterItem{
-            manager.device_write(block.payload, payload_len), r.pos, payload_len});
+        scatter_items.push_back(TransferScatterItem{
+            port.device_write(block.payload, payload_len), r.pos, payload_len});
       } else {
-        block.payload = manager.allocate_payload(payload_len);
-        std::memcpy(manager.host_write(block.payload, payload_len), data + r.pos,
+        block.payload = port.allocate_host_payload(payload_len);
+        std::memcpy(port.host_write(block.payload, payload_len), data + r.pos,
                     static_cast<std::size_t>(payload_len));
       }
       r.pos += static_cast<std::size_t>(payload_len);
@@ -374,8 +246,8 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
   }
   if (r.remaining() != 0) throw_wire("trailing bytes after last envelope");
   if (!scatter_items.empty()) {
-    allocator->scatter_h2d_batch(data, scatter_items.data(), scatter_items.size(),
-                                 {device_budget_mb, host_budget_mb});
+    port.scatter_h2d_batch(device_id, data, scatter_items.data(), scatter_items.size(),
+                           {device_budget_mb, host_budget_mb});
   }
   // CompressedBlock RAII releases every lease above if anything threw.
   return blocks;
@@ -383,14 +255,14 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
 
 std::vector<std::vector<std::byte>> pack_blocks(
     const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg,
-    const ScratchBudget& budget) {
+    const ScratchBudget& budget, PayloadTransferPort& port) {
   std::vector<std::vector<std::byte>> packets;
   std::vector<const compression::CompressedBlock*> batch;
   // 当前批字节数(含消息头)运行累计:避免每块重扫整批(K 放大时退化)。
   std::uint64_t batch_bytes = kMessageHeaderSize;
   const auto flush = [&]() {
     if (!batch.empty()) {
-      packets.push_back(encode_message(MessageType::kBlockBatch, batch, budget));
+      packets.push_back(encode_message(MessageType::kBlockBatch, batch, budget, port));
       batch.clear();
       batch_bytes = kMessageHeaderSize;
     }
@@ -403,7 +275,7 @@ std::vector<std::vector<std::byte>> pack_blocks(
       flush();
       packets.push_back(encode_message(
           MessageType::kBlockSingle,
-          std::vector<const compression::CompressedBlock*>{block}, budget));
+          std::vector<const compression::CompressedBlock*>{block}, budget, port));
       continue;
     }
     if (!batch.empty() &&

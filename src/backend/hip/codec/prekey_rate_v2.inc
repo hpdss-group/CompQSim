@@ -27,7 +27,7 @@ SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
   const auto stock_cap=std::min(static_cast<long double>(target)*norm*offer.norm_lo,
       (affine>0.L ? affine : static_cast<long double>(offer.direction))*norm+std::max(0.L,real_offer.credit));
   const auto support=static_cast<long double>(active);
-  const auto moment=support/3.L+std::sqrt(19.L*4.L*support/45.L);
+  const auto moment=compression::dither_second_moment(support);
   if (stock_cap>0.L) normalize_bound(double(std::sqrt(stock_cap/moment)),plan.stock);
   return plan;
 }
@@ -192,10 +192,14 @@ struct RealPrekeyRoute {
     return result;
   }
 
-  // Per-block Real nomination: same shared probe pitch as the former
-  // whole-window quote, but each block's Real/Stock estimate is compared
-  // on its own so one complex block cannot veto the others.
-  std::vector<char> quote_per_block(const float2* source, unsigned blocks,
+  // Whole-window Real nomination: the shared-probe pitch decides for the
+  // window as a whole (window_prefers_real aggregates every pure-real
+  // block's probe records), and the result selects all pure-real live
+  // blocks or none. Despite the per-block return mask, decisions are NOT
+  // independent per block: one incompressible real block can keep the
+  // whole window on Stock. (Historical name quote_per_block was renamed
+  // because it promised the opposite; behavior is unchanged.)
+  std::vector<char> quote_real_window(const float2* source, unsigned blocks,
                                     NativeStructureCodec::Offer offer,
                                     Initial input,
                                     const std::vector<pattern::BlockFeatures>& rows,

@@ -44,7 +44,8 @@ __device__ inline void finalize_packet(const Reduction* partial, unsigned parts,
   Reduction sum{};
   if (lane < parts) sum = partial[blockIdx.y * parts + lane];
   bool rice = false;
-  constexpr unsigned bytes = 16384;
+  constexpr unsigned bytes =
+      static_cast<unsigned>(compression::kNativeSubchunkBytes);
   const auto chunks = (raw_bytes + bytes - 1) / bytes;
   // Read only the fixed header and directory inside the allocation. The host
   // compares the checked extent with the encoder length after the stream fence.

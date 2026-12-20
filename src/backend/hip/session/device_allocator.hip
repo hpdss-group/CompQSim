@@ -14,6 +14,7 @@
 
 #include "backend/hip/hip_error.hpp"
 #include "memory/device_allocator.hpp"
+#include "memory/scratch_peak_math.hpp"
 
 namespace compqsim {
 namespace memory {
@@ -22,10 +23,20 @@ namespace {
 static_assert(sizeof(hipIpcMemHandle_t) == 64, "hipIpcMemHandle_t must be 64 bytes");
 
 constexpr std::uint64_t kStagingCapBytes = std::uint64_t{16} << 20;   // 16 MiB
-constexpr std::size_t kMaxMetaCapBytes = std::size_t{16} << 20;       // 16 MiB
 constexpr std::size_t kDirectMemcpyThreshold = 8;
 
 inline std::uint64_t align16(std::uint64_t n) { return (n + 15ull) & ~15ull; }
+
+// 设备显存分配的统一错误分类:OOM 类单独抛 DeviceOOMError(池恢复与
+// 发送侧 gather 回落只认本类型),普通错误照旧上抛。宿主 pinned 分配
+// 不得走此路(宿主 OOM 是普通 runtime_error,见 ensure_* )。
+inline void hip_check_oom(hipError_t err, const char* what) {
+  if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
+    throw DeviceOOMError(std::string("compqsim: HIP ") + what + " OOM: " +
+                         hipGetErrorString(err));
+  }
+  hip_check(err, what);
+}
 
 // FNV-1a 32-bit over the PCI identity triple; 0 is reserved as "no hash".
 inline std::uint32_t pci_hash32(const hipDeviceProp_t& props) {
@@ -104,9 +115,16 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(allocator)");
     hip_check(hipStreamCreateWithFlags(&copy_stream_, hipStreamNonBlocking),
               "hipStreamCreateWithFlags(copy)");
-    hipDeviceProp_t props{};
-    hip_check(hipGetDeviceProperties(&props, device_id_), "hipGetDeviceProperties(ipc)");
-    pci_hash32_ = pci_hash32(props);
+    try {
+      hipDeviceProp_t props{};
+      hip_check(hipGetDeviceProperties(&props, device_id_), "hipGetDeviceProperties(ipc)");
+      pci_hash32_ = pci_hash32(props);
+    } catch (...) {
+      // Stream created above must not leak when the property query fails.
+      static_cast<void>(hipStreamDestroy(copy_stream_));
+      copy_stream_ = nullptr;
+      throw;
+    }
   }
 
   ~HipDeviceAllocator() override {
@@ -123,12 +141,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(alloc)");
     void* p = nullptr;
     const hipError_t err = hipMalloc(&p, bytes);
-    if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
-      // 容量类失败单独分类:池的 OOM 恢复只认本类型,普通错误照旧上抛。
-      throw DeviceOOMError(std::string("compqsim: HIP hipMalloc(pool) OOM: ") +
-                           hipGetErrorString(err));
-    }
-    hip_check(err, "hipMalloc(pool)");
+    hip_check_oom(err, "hipMalloc(pool)");
     return p;
   }
 
@@ -136,8 +149,15 @@ class HipDeviceAllocator final : public DeviceAllocator {
     if (p == nullptr) {
       return;
     }
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(free)");
-    static_cast<void>(hipFree(p));  // 释放失败不可恢复:不抛出双杀
+    // Deallocation runs on teardown/reclaim paths where throwing would
+    // terminate the process or skip ledger cleanup; mirror close_ipc_buffer.
+    // A failed hipSetDevice leaves nothing safe to free, so skip the free
+    // (and clear the pending error) instead of propagating an exception.
+    if (hipSetDevice(device_id_) == hipSuccess) {
+      static_cast<void>(hipFree(p));  // 释放失败不可恢复:不抛出双杀
+    } else {
+      static_cast<void>(hipGetLastError());
+    }
   }
 
   std::uint64_t free_bytes() const override {
@@ -168,10 +188,6 @@ class HipDeviceAllocator final : public DeviceAllocator {
 
   ScratchPeak meta_scratch_peak(std::size_t meta_bytes) const override {
     return meta_growth_peak(meta_bytes);
-  }
-
-  ScratchPeak staging_scratch_peak(std::uint64_t bytes) const override {
-    return staging_growth_peak(bytes);
   }
 
   void copy_d2h(const void* device, void* host, std::uint64_t bytes) override {
@@ -233,11 +249,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(alloc_ipc)");
     void* p = nullptr;
     const hipError_t err = hipExtMallocWithFlags(&p, bytes, hipDeviceMallocUncached);
-    if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
-      throw DeviceOOMError(std::string("compqsim: HIP hipExtMallocWithFlags(ipc) OOM: ") +
-                           hipGetErrorString(err));
-    }
-    hip_check(err, "hipExtMallocWithFlags(ipc)");
+    hip_check_oom(err, "hipExtMallocWithFlags(ipc)");
     hipIpcMemHandle_t raw{};
     const hipError_t handle_err = hipIpcGetMemHandle(&raw, p);
     if (handle_err != hipSuccess) {
@@ -265,13 +277,6 @@ class HipDeviceAllocator final : public DeviceAllocator {
     if (hipSetDevice(device_id_) == hipSuccess) {
       static_cast<void>(hipIpcCloseMemHandle(p));
     }
-  }
-
-  void copy_d2d_async(const void* src, void* dst, std::uint64_t bytes) override {
-    if (bytes == 0) return;
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(d2d)");
-    hip_check(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, copy_stream_),
-              "hipMemcpyAsync(D2D)");
   }
 
   void gather_d2d(void* dst_slab, const GatherItem* items, std::size_t count,
@@ -466,27 +471,27 @@ class HipDeviceAllocator final : public DeviceAllocator {
 
  private:
   // 扩容与峰值查询的唯一计算公式:返回 0 表示无需新分配(含回绕到环首复用)。
+  // Rewind-aware: allocate_meta_offset syncs and rewinds the ring whenever
+  // the slice does not fit the tail, so any slice that fits an empty ring
+  // needs no growth — the quote must use the same rule or it overstates
+  // growth (and, under a rejecting budget, diverges from allocation).
   std::size_t next_meta_capacity(std::size_t meta_bytes) const {
-    if (meta_bytes == 0) return 0;
-    const std::size_t aligned = static_cast<std::size_t>(align16(meta_bytes));
-    if (meta_used_bytes_ + aligned <= meta_cap_bytes_) return 0;
-    const std::size_t desired = std::min(
-        kMaxMetaCapBytes,
-        std::max({meta_used_bytes_ + aligned, meta_cap_bytes_ * 2, std::size_t{16384}}));
-    if (desired <= meta_cap_bytes_ && aligned <= meta_cap_bytes_) return 0;
-    return std::max({desired, aligned, std::size_t{4096}});
+    return next_meta_capacity_for(meta_cap_bytes_, meta_bytes);
   }
 
   std::size_t allocate_meta_offset(std::size_t bytes, const ScratchBudget& budget) {
     const std::size_t aligned = static_cast<std::size_t>(align16(bytes));
     if (meta_used_bytes_ + aligned > meta_cap_bytes_) {
-      const std::size_t next_cap = next_meta_capacity(bytes);
       if (meta_used_bytes_ > 0) {
-        // Wait for in-flight copy_stream_ kernels reading earlier metadata slices.
+        // Wait for in-flight copy_stream_ kernels reading earlier metadata
+        // slices and rewind the ring first: a slice that fits an empty ring
+        // needs no growth. Computing the growth target from the pre-rewind
+        // occupancy would double a sub-16MiB ring and spuriously trip the
+        // scratch budget on the sliced remote-scatter fallback path.
         sync_copy_stream();  // resets meta_used_bytes_ = 0
       }
-      if (next_cap > 0) {
-        ensure_meta_buffers(next_cap, budget);
+      if (aligned > meta_cap_bytes_) {
+        ensure_meta_buffers(next_meta_capacity(bytes), budget);
       }
     }
     const std::size_t off = meta_used_bytes_;
@@ -500,14 +505,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
   }
 
   ScratchPeak staging_growth_peak(std::uint64_t bytes) const {
-    const std::uint64_t effective = std::min(bytes, kStagingCapBytes);
-    ScratchPeak peak;
-    if (effective > d_staging_cap_)
-      peak.device = std::min(kStagingCapBytes, std::max(effective, d_staging_cap_ * 2));
-    if (effective > h_staging_cap_)
-      peak.host_pinned =
-          std::min(kStagingCapBytes, std::max(effective, h_staging_cap_ * 2));
-    return peak;
+    return staging_growth_peak_for(bytes, d_staging_cap_, h_staging_cap_, kStagingCapBytes);
   }
 
   // Monotonic scratch growth: allocate the new buffers first, free the old only after.
@@ -521,19 +519,17 @@ class HipDeviceAllocator final : public DeviceAllocator {
     void* new_host = nullptr;
     const hipError_t herr = hipHostMalloc(&new_host, new_cap, hipHostMallocDefault);
     if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
-      throw DeviceOOMError(std::string("compqsim: HIP hipHostMalloc(meta) OOM: ") +
-                           hipGetErrorString(herr));
+      // 宿主 pinned OOM 是宿主资源失败(普通错误类),不得冒充设备 OOM
+      // 触发池恢复/发送回落等设备侧语义。
+      throw std::runtime_error(std::string("compqsim: HIP hipHostMalloc(meta) OOM: ") +
+                               hipGetErrorString(herr));
     }
     hip_check(herr, "hipHostMalloc(meta)");
     void* new_dev = nullptr;
     const hipError_t err = hipMalloc(&new_dev, new_cap);
     if (err != hipSuccess) {
       static_cast<void>(hipHostFree(new_host));
-      if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
-        throw DeviceOOMError(std::string("compqsim: HIP hipMalloc(meta) OOM: ") +
-                             hipGetErrorString(err));
-      }
-      hip_check(err, "hipMalloc(meta)");
+      hip_check_oom(err, "hipMalloc(meta)");  // throws
     }
     if (h_meta_pinned_ != nullptr) static_cast<void>(hipHostFree(h_meta_pinned_));
     if (d_meta_buf_ != nullptr) static_cast<void>(hipFree(d_meta_buf_));
@@ -549,31 +545,38 @@ class HipDeviceAllocator final : public DeviceAllocator {
         !scratch_reserve(peak.device, peak.host_pinned, budget)) {
       throw DeviceOOMError("compqsim: HIP staging scratch growth exceeds memory budget");
     }
+    // Allocate both replacements before committing either: failing the host
+    // allocation after swapping the device buffer would leave the device and
+    // pinned capacities (and the external ledger) describing different
+    // generations. On any failure the old buffers stay untouched.
+    void* new_dev = nullptr;
     if (peak.device) {
-      void* p = nullptr;
-      const hipError_t err = hipMalloc(&p, peak.device);
-      if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
-        throw DeviceOOMError(std::string("compqsim: HIP hipMalloc(staging) OOM: ") +
-                             hipGetErrorString(err));
+      const hipError_t err = hipMalloc(&new_dev, peak.device);
+      hip_check_oom(err, "hipMalloc(staging)");
+    }
+    void* new_host = nullptr;
+    if (peak.host_pinned) {
+      const hipError_t herr = hipHostMalloc(&new_host, peak.host_pinned, hipHostMallocDefault);
+      if (herr != hipSuccess) {
+        if (new_dev != nullptr) static_cast<void>(hipFree(new_dev));
+        if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
+          throw std::runtime_error(std::string("compqsim: HIP hipHostMalloc(staging) OOM: ") +
+                                   hipGetErrorString(herr));
+        }
+        hip_check(herr, "hipHostMalloc(staging)");  // throws
       }
-      hip_check(err, "hipMalloc(staging)");
+    }
+    if (peak.device) {
       if (d_staging_buf_ != nullptr) static_cast<void>(hipFree(d_staging_buf_));
-      d_staging_buf_ = p;
+      d_staging_buf_ = new_dev;
       d_staging_cap_ = peak.device;
     }
     if (peak.host_pinned) {
-      void* p = nullptr;
-      const hipError_t herr = hipHostMalloc(&p, peak.host_pinned, hipHostMallocDefault);
-      if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
-        throw DeviceOOMError(std::string("compqsim: HIP hipHostMalloc(staging) OOM: ") +
-                             hipGetErrorString(herr));
-      }
-      hip_check(herr, "hipHostMalloc(staging)");
       if (h_staging_pinned_ != nullptr) static_cast<void>(hipHostFree(h_staging_pinned_));
-      h_staging_pinned_ = p;
+      h_staging_pinned_ = new_host;
       h_staging_cap_ = peak.host_pinned;
-      if (on_scratch_grown) on_scratch_grown();
     }
+    if ((peak.device || peak.host_pinned) && on_scratch_grown) on_scratch_grown();
   }
 
   int device_id_;

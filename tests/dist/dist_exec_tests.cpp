@@ -43,6 +43,7 @@
 #include "support/sha256.hpp"
 #include "backend/execution_context.hpp"
 #include "communication/mpi_exchange.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "memory/device_allocator.hpp"
 #include "runtime/device_binding.hpp"
 #include "support/block_fixture.hpp"
@@ -1419,7 +1420,8 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   // One packet per dst so 12-block rounds exercise the >8 gather/scatter kernels.
   cfg.packing.max_blocks_per_message = 64;
   cfg.packing.max_message_bytes = std::uint64_t{16} << 20;
-  compqsim::communication::MpiBlockExchange ex(cfg);
+  compqsim::runtime::MemoryPayloadPort payload_port;
+  compqsim::communication::MpiBlockExchange ex(cfg, payload_port);
   // HIP IPC 仅节点内可达:期望对端数是本节点 local_size-1,而非全局
   // size-1(多节点下每 rank 至多与同节点 peer 建 IPC,跨节点走 wire)。
   REQUIRE(ex.ipc_peer_count() == static_cast<std::size_t>(info.local_size - 1));
@@ -1539,7 +1541,8 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   {
     compqsim::communication::ExchangeConfig tight_cfg = cfg;
     tight_cfg.device_memory_budget_mb = 1;
-    compqsim::communication::MpiBlockExchange tight_ex(tight_cfg);
+    compqsim::runtime::MemoryPayloadPort payload_port;
+    compqsim::communication::MpiBlockExchange tight_ex(tight_cfg, payload_port);
     std::vector<Block> src;
     src.reserve(4);
     for (std::uint32_t i = 0; i < 4; ++i) {

@@ -16,10 +16,7 @@
 
 namespace compqsim {
 
-class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 src/runtime)
-
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
-class CompressedState;  // src/state/(仅内部构造入口需要)
 
 // 试探记录仅在阶段成功提交后生成,故记录本身即已接受的已认证试探
 // (失败试探不生成记录,计数见 RunStats::attempted_groups)——不再设
@@ -200,6 +197,15 @@ struct StorageSummary {
   float reconstruction_gain = 1.0f;
 };
 
+class SimulationResult;
+
+namespace detail {
+// 结果内部部件包(仅工厂签名引用;完整定义在 src/runtime 的实现 TU,
+// 公开头不再前向声明 StageDistribution/CompressedState 等内部类型)。
+struct SimulationResultParts;
+SimulationResult make_simulation_result(SimulationResultParts&& parts);
+}  // namespace detail
+
 class SimulationResult {
  public:
   SimulationResult();
@@ -244,10 +250,8 @@ class SimulationResult {
   std::unique_ptr<Impl> impl_;
 
   friend SimulationResult simulate(const Circuit&, const Options&);
-  friend SimulationResult make_simulation_result(CompressedState&&, StageDistribution,
-                                                 double,
-                                                 const RunStats&, const Options&,
-                                                 std::uint64_t run_id);
+  friend SimulationResult detail::make_simulation_result(
+      detail::SimulationResultParts&&);
   explicit SimulationResult(std::unique_ptr<Impl> impl);
 };
 

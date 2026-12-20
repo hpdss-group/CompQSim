@@ -42,14 +42,9 @@ Representation representation_for_options_codec(std::string_view codec) {
   throw_invalid("Options::codec must be native or raw");
 }
 
-bool is_lossy_representation(const BlockMeta& meta) noexcept {
-  // Structural(模板)包精确重建 FP32 值,不属有损;Real/Quantized 有损。
-  return exactness(meta.representation) == Exactness::kLossy;
-}
-
 std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept {
   if (meta.representation == compqsim::compression::Representation::kQuantized) return native_chunk_count(meta.amplitude_count);
-  if (is_structure_representation(meta.representation)) return 1;
+  if (is_native_structure_path(meta.representation)) return 1;
   return 0;
 }
 
@@ -203,7 +198,9 @@ void validate_block_meta(const BlockMeta& meta) {
   const std::uint32_t chunks = native_chunk_count(meta.amplitude_count);
   const std::uint64_t chunk_raw = std::uint64_t(
       std::min<std::uint32_t>(meta.amplitude_count, kNativeChunkAmplitudes)) * 8;
-  const std::uint64_t stream_frame = 16 + 2 * ((chunk_raw + 16383) / 16384);
+  const std::uint64_t stream_frame =
+      kNativeFrameHeaderBytes +
+      2 * ((chunk_raw + kNativeSubchunkBytes - 1) / kNativeSubchunkBytes);
   if (std::uint64_t(meta.payload_len) < directory + stream_frame * chunks)
     throw_invalid("invalid native block payload length");
 }

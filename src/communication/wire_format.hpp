@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "communication/payload_transfer_port.hpp"
 #include "compression/block_format.hpp"
 #include "compression/envelope_format.hpp"
 #include "core/buffer_handle.hpp"
@@ -74,20 +75,21 @@ std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
 // 解除)。blocks 为空时返回空 vector(不产生空消息)。
 std::vector<std::byte> encode_message(
     MessageType type, const std::vector<const compression::CompressedBlock*>& blocks,
-    const ScratchBudget& budget = {});
+    const ScratchBudget& budget, PayloadTransferPort& port);
 
 // 解析并严格校验:magic/版本/类型已知/count 与实际信封数一致/payload_len
 // 与总长一致/未知 codec/整数溢出/剩余字节。失败抛 std::runtime_error
 // ("compqsim: wire: ..." —— 协议错误类)。
 std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
-                                                          std::size_t len);
+                                                          std::size_t len,
+                                                          PayloadTransferPort& port);
 
 // Same wire validation as decode_message, but attempts to place non-empty block payloads
 // into MemoryTier::kDevice on `device_id` via batched scatter_h2d_batch, spilling cleanly
 // to Host when device_id < 0, no allocator is attached, or the device budget is tight.
 std::vector<compression::CompressedBlock> decode_message_to_tier(
     const std::byte* data, std::size_t len, int device_id, std::uint64_t device_budget_mb,
-    std::uint64_t host_budget_mb = 0);
+    std::uint64_t host_budget_mb, PayloadTransferPort& port);
 
 // 打包参数:K = 每条聚合消息的最大块数;B = 整条聚合消息字节上限(默认
 // 8 / 4 MiB,Options 可覆盖;测试可压到 1×1 强制多轮)。
@@ -101,7 +103,7 @@ struct PackingConfig {
 // 内解引用(与 encode_message 同一快照契约)。
 std::vector<std::vector<std::byte>> pack_blocks(
     const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg,
-    const ScratchBudget& budget = {});
+    const ScratchBudget& budget, PayloadTransferPort& port);
 
 }  // namespace communication
 }  // namespace compqsim

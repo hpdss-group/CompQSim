@@ -5,13 +5,15 @@
 #include <stdexcept>
 
 #include "batch_codec.hpp"
+#include "compression/native_packet.hpp"
 
 namespace compqsim::backend::hip::native_codec::detail {
 inline void checked(hipError_t status) {
   if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
 }
 
-inline constexpr int batch_chunk_bytes = 16384;
+inline constexpr int batch_chunk_bytes =
+    static_cast<int>(compqsim::compression::kNativeSubchunkBytes);
 inline constexpr std::size_t batch_max_values = 131072;
 inline constexpr unsigned batch_preview_values = 2u * 65536u;
 static_assert(batch_preview_values <= batch_max_values);
@@ -47,7 +49,7 @@ struct BatchPacketBounds {
 // The Rice packet variant retains the existing QABS words and chunk geometry.
 inline constexpr unsigned batch_rice_bit = 0x8000u;
 inline constexpr unsigned batch_extent_mask = 0x7fffu;
-inline constexpr unsigned batch_rice_tag = 0x45434952u;
+inline constexpr unsigned batch_rice_tag = compqsim::compression::kNativeRiceMagic;
 inline constexpr int batch_rice_group = 512;
 inline constexpr int batch_rice_groups = batch_chunk_bytes / (4 * batch_rice_group);
 inline constexpr int batch_rice_directory = 2 * batch_rice_groups;
@@ -495,7 +497,8 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks,
                          int* predictor_models, bool enable_dither_grid,
-                         DitherRuns support, Reduction* partials);
+                         DitherRuns support, Reduction* partials, bool dither_replay = false,
+                         std::uint64_t* replay_position = nullptr);
 void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, int* statuses, int* reported,
                          const RiceGroup* descriptors, int bytes, int chunks, std::size_t input_stride,

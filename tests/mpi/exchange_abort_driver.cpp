@@ -13,6 +13,7 @@
 #include <compqsim/execution_session.hpp>
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "communication/mpi_session.hpp"
 
 int main(int argc, char** argv) {
@@ -22,7 +23,8 @@ int main(int argc, char** argv) {
       compqsim::initialize_execution_session(argc_ref, argv_ref);
 
   compqsim::communication::ExchangeConfig cfg;
-  compqsim::communication::MpiBlockExchange exchange(cfg);
+  compqsim::runtime::MemoryPayloadPort payload_port;
+  compqsim::communication::MpiBlockExchange exchange(cfg, payload_port);
   std::vector<compqsim::communication::OutboundBlocks> bad;
   compqsim::communication::OutboundBlocks out;
   out.dst = -1;  // 越界:Release 构建在 begin 内本地抛出(单 rank 失败)

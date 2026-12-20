@@ -315,6 +315,8 @@ struct BatchCodecF32::Impl {
   PinnedBuffer host_results;
   void* mapped_results = nullptr;
   int device = 0;
+  bool dither_replay = false;
+  std::uint64_t dither_position = 0;
   std::size_t active = 0;
   Pending pending = Pending::idle;
 
@@ -381,7 +383,8 @@ struct BatchCodecF32::Impl {
                                 memory.input_stride, stride, count, bound, stream, preview,
                                 measured && rice_enabled ? encoded_offsets : nullptr,
                                 measured && predict_enabled ? models : nullptr,
-                                enable_dither_grid, support, quality.partials);
+                                enable_dither_grid, support, quality.partials, dither_replay,
+                                dither_replay ? &dither_position : nullptr);
     const dim3 stripes((chunks + kPackSlots - 1) / kPackSlots, count);
     scan_pack_staged<<<stripes, kCopyThreads, 0, stream>>>(
         scratch_bytes, data, memory.input_stride, stride, bytes, chunks, bound,
@@ -440,6 +443,8 @@ BatchCodecF32::BatchCodecF32(std::size_t values, std::size_t max_packets, hipStr
 BatchCodecF32::~BatchCodecF32() = default;
 
 BatchMemoryRequirements BatchCodecF32::memory_requirements() const noexcept { return impl_->memory; }
+
+void BatchCodecF32::set_dither_replay(bool enabled) { impl_->dither_replay = enabled; }
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound) {

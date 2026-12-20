@@ -98,6 +98,7 @@ bool GroupOperation::advance(GroupOperation* successor,
     context_->audit_end_gate_group();
     context_->observe_orbit_alias_group(group_, ids_.data(), ids_.size());
     context_->begin_group(group_);
+    group_open_ = true;
     // 编码流水线:逐槽编码、校验、分配(设备首选时先试设备,无路径降级
     // Host)、persist 提交,再进入下一槽位。编码返回即完成;未落定的是
     // 异步 persist,由下面的 poll 推进。循环无中途退出点,游标取局部变量;
@@ -191,6 +192,12 @@ bool GroupOperation::advance(GroupOperation* successor,
   return true;
 }
 
+void GroupOperation::end_group() {
+  if (!group_open_) return;
+  group_open_ = false;
+  context_->end_group();
+}
+
 std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
   if (phase_ != Phase::kDone) {
     throw_invalid("GroupOperation: take_outputs before completion");
@@ -200,6 +207,14 @@ std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
 }
 
 GroupOperation::~GroupOperation() {
+  // 安全收口:正常路径由流水线在 alias 决议后显式 end_group;异常展开
+  // 到此的在途绑定在此清零(恰好一次,group_open_ 守卫)。析构不抛。
+  if (group_open_ && context_ != nullptr) {
+    try {
+      end_group();
+    } catch (...) {
+    }
+  }
   if constexpr (kContractChecks) {
     if (phase_ != Phase::kDone && phase_ != Phase::kMoved) {
       // 在途操作不支持无接管者丢弃:操作是输入租约/输出预约/在途设备
@@ -231,6 +246,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       context_(other.context_),
       prefer_device_output_(other.prefer_device_output_),
       batch_allocations_(other.batch_allocations_),
+      group_open_(std::exchange(other.group_open_, false)),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
       block_bytes_(other.block_bytes_),

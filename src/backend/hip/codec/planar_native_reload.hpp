@@ -91,7 +91,8 @@ NativeReloadResult reload_native_batches(
   std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
   std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
   // Spread each 16 KiB chunk across a workgroup for large planes.
-  constexpr unsigned values_per_chunk = 16384 / sizeof(float);
+  constexpr unsigned values_per_chunk =
+      static_cast<unsigned>(compression::kNativeSubchunkBytes) / unsigned(sizeof(float));
   const auto stripes = unsigned((native_values + values_per_chunk - 1) / values_per_chunk);
   NativeBatchDrain drain{stream, slots};
   const auto batched = [&](std::size_t i) {

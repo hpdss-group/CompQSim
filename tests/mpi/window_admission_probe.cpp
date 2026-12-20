@@ -62,9 +62,11 @@ int main(int argc, char** argv) {
     WindowScheduler scheduler(info.size);
     const auto sched1 = ordinary_stage_schedule(it.group_count(), info.size,
                                                 ExecutorPolicy::kRoundRobin);
-    const AdmitResult admitted =
-        admit_window(it, sched1, 0, scheduler, source, state, options, it.blocks_per_group(),
-                     layout.block_bytes(), 0, info.rank, 0, 0, false);
+    const AdmitResult admitted = admit_window(
+        it, sched1, 0, scheduler,
+        AdmissionInputs{source, state, options, it.blocks_per_group(), layout.block_bytes(), 0,
+                        info.rank, 0, false, 0, 0, nullptr},
+        0);
     manager.note_external_host_usage("probe:window-admission", 0);
     std::fprintf(stderr,
                  "window-admission held=%llu room=%llu admitted=%llu\n",
@@ -118,12 +120,16 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(fp_without[1]),
                  static_cast<unsigned long long>(fp_with[0]),
                  static_cast<unsigned long long>(fp_with[1]));
-    const AdmitResult without_hit =
-        admit_window(it, sched, 1, scheduler2, source2, state, options, it.blocks_per_group(),
-                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, nullptr);
-    const AdmitResult with_hit =
-        admit_window(it, sched, 1, scheduler2, source2, state, options, it.blocks_per_group(),
-                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, &registry);
+    const AdmitResult without_hit = admit_window(
+        it, sched, 1, scheduler2,
+        AdmissionInputs{source2, state, options, it.blocks_per_group(), cap, tight_budget, 0, 0,
+                        false, 0, 0, nullptr},
+        0);
+    const AdmitResult with_hit = admit_window(
+        it, sched, 1, scheduler2,
+        AdmissionInputs{source2, state, options, it.blocks_per_group(), cap, tight_budget, 0, 0,
+                        false, 0, 0, &registry},
+        0);
     std::fprintf(stderr, "window-admission registry: admitted without=%llu with=%llu\n",
                  static_cast<unsigned long long>(without_hit.window.group_count()),
                  static_cast<unsigned long long>(with_hit.window.group_count()));

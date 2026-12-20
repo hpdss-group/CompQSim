@@ -38,9 +38,8 @@ if [[ -n "$mpi_violations" ]]; then
   exit 1
 fi
 # 模块包含方向守卫(职责矩阵,见 docs/architecture.md):按 src/ 一级目录
-# 解析 #include "..." 的目标模块,禁止反向边。基线清单只减不增:基线条目
-# 消失(边已消除)同样判失败,迫使同步删除基线行——步骤 4d(所有权注入)
-# 完成后须清零 communication->memory 三边并删除基线。
+# 解析 #include "..." 的目标模块,禁止反向边。步骤 4d(所有权注入)已完
+# 成:communication->memory 三边清零,基线清单随之删除,任何反向边即失败。
 if ! python3 - "$root" <<'PYEOF'
 import os, re, sys
 
@@ -60,19 +59,11 @@ FORBIDDEN = {
     "memory": {"backend", "runtime", "frontend", "planner", "state",
                "communication"},
 }
-# 步骤 4d 前的已知基线:(文件相对路径, 目标包含原文)。只减不增。
-BASELINE = {
-    ("communication/wire_format.cpp", "memory/memory_manager.hpp"),
-    ("communication/mpi_exchange.cpp", "memory/memory_manager.hpp"),
-    ("communication/mpi_session.cpp", "memory/memory_manager.hpp"),
-}
-
 def module_of(path):
     parts = os.path.relpath(path, root).split(os.sep)
     return parts[0] if len(parts) > 1 else "core"
 
 violations = []
-seen_baseline = set()
 for dirpath, _dirs, files in os.walk(root):
     for name in files:
         if not name.endswith((".cpp", ".hpp", ".h", ".hip", ".inc")):
@@ -88,14 +79,10 @@ for dirpath, _dirs, files in os.walk(root):
                 if not os.path.exists(cand):
                     continue
             target = module_of(cand)
-            if target == owner or owner == "runtime":
+            if target == owner:
                 continue
             if target in FORBIDDEN.get(owner, set()):
-                key = (rel, inc)
-                if key in BASELINE:
-                    seen_baseline.add(key)
-                else:
-                    violations.append(f"{rel}: #include \"{inc}\" ({owner} -> {target})")
+                violations.append(f"{rel}: #include \"{inc}\" ({owner} -> {target})")
 
 failed = False
 if violations:
@@ -103,13 +90,6 @@ if violations:
     print("check_deps: FAIL - forbidden module include directions:", file=sys.stderr)
     for v in sorted(set(violations)):
         print(f"  {v}", file=sys.stderr)
-stale = BASELINE - seen_baseline
-if stale:
-    failed = True
-    print("check_deps: FAIL - stale baseline entries (edge gone; remove line):",
-          file=sys.stderr)
-    for rel, inc in sorted(stale):
-        print(f"  {rel}: {inc}", file=sys.stderr)
 sys.exit(1 if failed else 0)
 PYEOF
 then

@@ -77,7 +77,7 @@ simulate() 与查询的失败边界（两构建一致）：
 `scripts/check_deps.sh` 守卫以下边界（挂进 ctest）：
 
 - HIP 头只允许 `src/backend/hip/`、`tests/hip/` 与 `benchmark/`；外部 hipPFPL 头全禁；MPI 头只允许 `src/communication/` 与 `tests/mpi/`（文本模式匹配，语义边界另靠评审）。
-- 模块包含方向禁止边（脚本按一级目录核对，基线只减不增）：`state` 不引 `communication`；`compression` 不引 `runtime`/`planner`；`backend` 不引 `runtime`/`communication`；`planner` 不引 `backend`/`runtime`/`communication`/`memory`；`core` 只依赖自身与公开头。当前基线例外仅 `communication` 的 3 处 `memory/memory_manager.hpp`（所有权注入完成后清零）。
+- 模块包含方向禁止边（脚本按一级目录核对，无基线例外）：`state` 不引 `communication`；`compression` 不引 `runtime`/`planner`；`backend` 不引 `runtime`/`communication`；`planner` 不引 `backend`/`runtime`/`communication`/`memory`；`core` 只依赖自身与公开头。`communication` 不引 `memory`（步骤 4d 所有权注入已完成：载荷/Slab 操作经 `PayloadTransferPort` 由 runtime 适配器注入）。
 - 工厂为链接期强符号：HIP=OFF 时 stub 编入 compqsim；ON 时定义唯一在 compqsim_hip。simulate() / SimulationResult / 执行会话同理——唯一实现在 compqsim_dist（`COMPQSIM_WITH_MPI=ON`），无 MPI 构建由 core 内 stub 编译期互斥提供（报错，不伪造结果）。
 
 ## 关键类型

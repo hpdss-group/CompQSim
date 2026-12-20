@@ -1,5 +1,4 @@
-// window_costs lives in compqsim_dist; only MPI builds link it.
-#if defined(COMPQSIM_TESTS_HAS_MPI)
+// window_costs 在 core 库(纯计算),CPU-only 构建同样链接。
 // Owner 传输/缓存内存核算:阶段起始取包计价与窗口去重扣减。
 #include <catch2/catch_test_macros.hpp>
 
@@ -153,19 +152,22 @@ TEST_CASE("local admission is the pure prefix computation behind admit_window",
   Options options;
   const std::uint64_t bpg = it.blocks_per_group();
 
-  const auto admitted = local_admission(it, candidate, dist, source, options, bpg,
-                                        100, std::uint64_t{1} << 30, 0, 0, false, 0, 0,
-                                        nullptr);
+  const auto admitted = local_admission(
+      it, candidate,
+      AdmissionInputs{dist, source, options, bpg, 100, std::uint64_t{1} << 30, 0, 0, false,
+                      0, 0, nullptr});
   CHECK(admitted.width == candidate.group_count());
   CHECK(admitted.prefetch_ok);
 
-  const auto starved = local_admission(it, candidate, dist, source, options, bpg,
-                                       100, 1, 0, 0, false, 0, 0, nullptr);
+  const auto starved = local_admission(
+      it, candidate, AdmissionInputs{dist, source, options, bpg, 100, 1, 0, 0, false, 0, 0,
+                                     nullptr});
   CHECK(starved.width == 0);
 
-  const auto coexist = local_admission(it, candidate, dist, source, options, bpg,
-                                       100, std::uint64_t{1} << 30, 0,
-                                       (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr);
+  const auto coexist = local_admission(
+      it, candidate,
+      AdmissionInputs{dist, source, options, bpg, 100, std::uint64_t{1} << 30, 0,
+                      (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr});
   CHECK_FALSE(coexist.prefetch_ok);
 }
 
@@ -470,4 +472,3 @@ TEST_CASE("stage local index retire set is held plus alias-only extras",
   CHECK(owner_transfer_charge(0, 7, false, true) == 7);
 }
 
-#endif  // COMPQSIM_TESTS_HAS_MPI

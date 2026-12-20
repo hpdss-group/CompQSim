@@ -14,7 +14,7 @@ struct MixProgram {
     GateType type;
     Phase phase;
     bool repeated;
-    float2 a, b, c, d, lo, hi;
+    ComplexF32 a, b, c, d, lo, hi;
   };
   Axis axis[max_width];
   std::uint64_t targets;
@@ -37,8 +37,8 @@ inline bool mix_rotation(GateType type) {
          type == GateType::RY || type == GateType::U3;
 }
 
-inline float2 matrix_entry(const PreparedGate& g, unsigned r, unsigned c) {
-  return make_float2(coeff_matrix_re(g, r, c), coeff_matrix_im(g, r, c));
+inline ComplexF32 matrix_entry(const PreparedGate& g, unsigned r, unsigned c) {
+  return ComplexF32{coeff_matrix_re(g, r, c), coeff_matrix_im(g, r, c)};
 }
 
 inline void set_rotation(MixProgram::Axis& axis, const PreparedGate& g) {
@@ -51,7 +51,7 @@ inline void set_rotation(MixProgram::Axis& axis, const PreparedGate& g) {
     axis.c = matrix_entry(g, 1, 0);
     axis.d = matrix_entry(g, 1, 1);
   } else {
-    axis.a = make_float2(coeff_half_c(g), coeff_half_s(g));
+    axis.a = ComplexF32{coeff_half_c(g), coeff_half_s(g)};
   }
 }
 
@@ -82,7 +82,7 @@ inline std::size_t prepare_mix_prefix(const PreparedGate* gates, std::size_t cou
                     gates[i].type == g.type && gates[i].mask0 == g.mask0;
     if (axis.repeated) {
       const auto& next = gates[i++];
-      axis.b = make_float2(coeff_half_c(next), coeff_half_s(next));
+      axis.b = ComplexF32{coeff_half_c(next), coeff_half_s(next)};
     }
     // Preserve the entire suffix if it might start a diagonal program.
     if (i < count && gates[i].mask0 == g.mask0 && phase_rotation(gates[i].type) &&

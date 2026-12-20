@@ -55,8 +55,9 @@ std::optional<std::uint64_t> quantized_generic_lower_bound_bytes(
   // 16384-byte chunks per stream; each contributes a 2-byte directory entry
   // and at least 1 payload byte in any packet native_packet_valid accepts.
   const std::uint64_t chunks =
-      (std::uint64_t(stream_amplitudes) * sizeof(float) * 2 + 16383) / 16384;
-  const std::uint64_t stream_bytes = 16 + 3 * chunks;
+      (std::uint64_t(stream_amplitudes) * sizeof(float) * 2 + kNativeSubchunkBytes - 1) /
+      kNativeSubchunkBytes;
+  const std::uint64_t stream_bytes = kNativeFrameHeaderBytes + 3 * chunks;
   const std::uint64_t quantized = kEnvelopePrefixSize + kInterleavedParamsBytes +
       native_directory_bytes(amplitudes) + std::uint64_t(streams) * stream_bytes;
   const std::uint64_t raw = kEnvelopePrefixSize +

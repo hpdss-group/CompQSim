@@ -54,7 +54,6 @@ class NativeStructureCodec {
   struct TemplateCandidate {
     std::uint64_t structure_bytes = 0;  // envelope-inclusive, candidate blocks only
     std::size_t candidate_blocks = 0;
-    std::size_t blocks = 0;
   };
   std::optional<TemplateCandidate> generate_candidate(
       const std::vector<ConstComplexView>& views, const BlockId* ids,

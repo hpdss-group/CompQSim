@@ -38,6 +38,9 @@ enum class Representation : std::uint8_t {
   kAlias = 5,
 };
 
+// 存储/精确性分组(非编解码路由):kStructural 含 Zero+Structural(精确
+// 结构侧),kQuantized 含 Quantized+Real(有损量化侧)。编解码路由谓词
+// 用 is_native_structure_path(Structural+Real),二者不可互换。
 enum class RepresentationFamily : std::uint8_t { kRaw, kStructural, kQuantized, kAlias };
 
 inline constexpr RepresentationFamily representation_family(Representation representation) noexcept {
@@ -72,8 +75,9 @@ inline constexpr bool is_real_representation(Representation representation) noex
   return representation == Representation::kReal;
 }
 
-// 结构路径(NativeStructureCodec):模板结构包与实数投影包。
-inline constexpr bool is_structure_representation(Representation representation) noexcept {
+// 编解码路由谓词:NativeStructureCodec 路径(模板结构包 + 实数投影包)。
+// 与 representation_family 的存储分组不同维度(Zero 不在此列、Real 在此列)。
+inline constexpr bool is_native_structure_path(Representation representation) noexcept {
   return representation == Representation::kStructural || is_real_representation(representation);
 }
 
@@ -158,8 +162,7 @@ struct CompressedBlock {
   void reset() noexcept;
 };
 
-// 有损表示谓词(按元数据整体判定;精确性见 exactness())。
-bool is_lossy_representation(const BlockMeta& meta) noexcept;
+// 有损表示谓词(精确性见 exactness())。
 inline bool is_lossy_representation(Representation representation) noexcept {
   return exactness(representation) == Exactness::kLossy;
 }

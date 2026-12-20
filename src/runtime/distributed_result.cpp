@@ -39,6 +39,7 @@
 #include "state/compressed_state.hpp"
 #include "state/orbit_alias_owner.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
+#include "runtime/result_parts.hpp"
 #include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
@@ -142,13 +143,7 @@ struct SimulationResult::Impl {
   ~Impl() {
     memory::MemoryManager::instance().note_external_host_usage(cache_key(), 0);
     memory::MemoryManager::instance().note_external_host_usage(index_key(), 0);
-    if (index_reservation_active_) {
-      // Construction failed after the reservation but before settlement:
-      // clear the reservation exactly once here (the success path clears
-      // the flag at settlement, so this never double-clears).
-      memory::MemoryManager::instance().note_external_host_usage(
-          reservation_key("index"), 0);
-    }
+    // 未结算的索引预约由 index_reservation_ 成员析构清零(恰好一次)。
   }
 
   CompressedState state;
@@ -208,7 +203,7 @@ struct SimulationResult::Impl {
   }
   std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
   std::string index_key() const { return "queryindex:" + std::to_string(run_id); }
-  bool index_reservation_active_ = false;
+  std::optional<memory::HostLease> index_reservation_;  // 未结算索引预约(析构/结算自动清零)
   // 索引占用计账:远程记录向量容量 + 桶数组 + 条目 + 每 owner 序列向量
   // 容量(节点管理开销按条目粗略上界计入);空索引不计费。
   std::uint64_t index_host_bytes() const {
@@ -246,14 +241,10 @@ struct SimulationResult::Impl {
       memory::MemoryManager::instance().note_external_host_usage(index_key(),
                                                                  index_host_bytes());
     }
-    if (index_reservation_active_) {
-      // Settlement handover: the long-term index registration above and the
-      // reservation release happen together; actual index bytes are by
-      // construction within the reserved upper bound.
-      memory::MemoryManager::instance().note_external_host_usage(
-          reservation_key("index"), 0);
-      index_reservation_active_ = false;
-    }
+    // Settlement handover: the long-term index registration above and the
+    // reservation release happen together; actual index bytes are by
+    // construction within the reserved upper bound.
+    index_reservation_.reset();
   }
   // Queries are serial SPMD calls on one result: leases with the same tag never
   // overlap, so result identity + tag is a sufficient external-accounting key.
@@ -342,7 +333,9 @@ struct SimulationResult::Impl {
         const auto rotated = orbit_alias_table::rotate_alias_value(
             owner_amps[i], (remote.owner << layout.block_qubits) | i,
             remote.parity, remote.phase);
-        cache[j] = {rotated.real() * gain, rotated.imag() * gain};
+        cache[j] = gain == 1.0f ? rotated
+                                : StateAmplitude{rotated.real() * gain,
+                                                 rotated.imag() * gain};
       }
       // Every rank derived the identical cache from the broadcast owner
       // amplitudes; a second broadcast would only repeat the same bytes.
@@ -417,7 +410,9 @@ struct SimulationResult::Impl {
           const auto rotated = orbit_alias_table::rotate_alias_value(
               owner_amps[i], (remote.owner << layout.block_qubits) | i,
               remote.parity, remote.phase);
-          picked[t] = {rotated.real() * gain, rotated.imag() * gain};
+          picked[t] = gain == 1.0f ? rotated
+                                   : StateAmplitude{rotated.real() * gain,
+                                                    rotated.imag() * gain};
         }
       } else {
         picked.reserve(k);
@@ -455,17 +450,17 @@ SimulationResult::~SimulationResult() = default;
 SimulationResult::SimulationResult(SimulationResult&&) noexcept = default;
 SimulationResult& SimulationResult::operator=(SimulationResult&&) noexcept = default;
 
-SimulationResult make_simulation_result(CompressedState&& state,
-                                        StageDistribution final_distribution,
-                                        double global_phase, const RunStats& stats,
-                                        const Options& options, std::uint64_t run_id) {
+namespace detail {
+
+SimulationResult make_simulation_result(SimulationResultParts&& parts) {
+  auto& options = parts.options;
   auto impl = std::make_unique<SimulationResult::Impl>();
-  impl->state = std::move(state);
-  impl->distribution = std::move(final_distribution);
-  impl->global_phase = global_phase;
-  impl->stats = stats;
-  impl->options = options;
-  impl->run_id = run_id;
+  impl->state = std::move(parts.state);
+  impl->distribution = std::move(parts.distribution);
+  impl->global_phase = parts.global_phase;
+  impl->stats = parts.stats;
+  impl->options = parts.options;
+  impl->run_id = parts.run_id;
   if (options.codec != "raw" && impl->state.shard_size() > 1) {
     const auto local = orbit_alias_table::records_of(impl->state);
     std::vector<orbit_alias_table::Record> local_remote;
@@ -499,9 +494,7 @@ SimulationResult make_simulation_result(CompressedState&& state,
         SimulationResult::Impl::index_host_bytes_upper_bound(
             impl->remote_aliases.size());
     if (reservation != 0) {
-      memory::MemoryManager::instance().note_external_host_usage(
-          impl->reservation_key("index"), reservation);
-      impl->index_reservation_active_ = true;
+      impl->index_reservation_.emplace(impl->reservation_key("index"), reservation);
       check_host_budget(options, 0, 0);
     }
   }
@@ -514,6 +507,8 @@ SimulationResult make_simulation_result(CompressedState&& state,
   impl->build_remote_index();
   return SimulationResult(std::move(impl));
 }
+
+}  // namespace detail
 
 std::size_t SimulationResult::num_qubits() const {
   return impl_ ? impl_->state.layout().num_qubits : 0;

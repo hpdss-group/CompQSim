@@ -2,12 +2,16 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
 #include "build_config.hpp"
 #include "communication/wire_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "state/orbit_alias_table.hpp"
+#include "runtime/window_admission.hpp"
+#include "runtime/window_driver.hpp"
 
 namespace compqsim {
 
@@ -292,6 +296,105 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
   const std::uint64_t new_host_blocks =
       host_blocks - std::min(host_blocks, reusable_host);
   return new_host_blocks <= host_room / cost.block_capacity;
+}
+
+// ---- 阶段准入纯函数(自 window_driver/window_pipeline 移入本 TU,使
+// CPU-only 构建可单测;集体决策 admit_window 仍在驱动层) ----
+
+StageOwnerPricing price_stage_owners(
+    const std::vector<orbit_alias_table::Record>& alias_table,
+    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
+    const Options& options, const StateLayout& layout, int me) {
+  StageOwnerPricing pricing;
+  // 请求在构造端按首次出现顺序去重一次:计价与后续定向传输读同一份
+  // 序列;窗口请求按组内互异块 id 生成,两个生成端都保证 (owner,
+  // requester) 唯一,传输端不再二次去重。
+  OwnerRegistry seen_requests;
+  seen_requests.reserve(alias_table.size());
+  for (const auto& entry : alias_table) {
+    const int executor = next.holder(entry.alias);
+    if (current.holder(entry.owner) == executor) {
+      // Locally served read: the executor reloads the owner from the
+      // owner holder's source state, so retirement must gate on it.
+      pricing.local_refs.emplace_back(entry.alias, entry.owner);
+    } else {
+      // Remote read: discharged by the targeted transfer below.
+      if (seen_requests.insert({entry.owner, executor}).second)
+        pricing.requests.emplace_back(entry.owner, executor);
+    }
+  }
+  if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
+    const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
+    // Options.representation 经校验仅 native/raw,二者编码上界恒为整块字节数。
+    const std::uint64_t cap = layout.block_bytes();
+    std::uint64_t increment = 0;
+    for (const auto& [owner, requester] : pricing.requests) {
+      const int holder = current.holder(owner);
+      if (requester == me && holder != me) {
+        increment += owner_transfer_charge(cap, envelope, true, false);
+      } else if (holder == me && requester != me && state.is_held(owner)) {
+        const auto& owner_block = state.read_held(owner);
+        increment += owner_transfer_charge(
+            owner_block.meta.payload_len, envelope, false,
+            owner_block.payload.tier == MemoryTier::kDevice);
+      }
+    }
+    pricing.increment = increment;
+    std::uint64_t room = host_room_bytes(options);
+    if (increment > room) {
+      memory::MemoryManager::instance().reclaim_idle(false);
+      room = host_room_bytes(options);
+    }
+    if (increment > room)
+      pricing.error = "alias owner fetch exceeds the host budget";
+  }
+  pricing.registry = std::move(seen_requests);
+  return pricing;
+}
+
+LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
+                               const AdmissionInputs& in) {
+  const StageDistribution& source = in.source;
+  CompressedState& state = in.state;
+  const Options& options = in.options;
+  const std::uint64_t bpg = in.bpg;
+  const std::uint64_t capacity_bound = in.capacity_bound;
+  const std::uint64_t window_budget = in.window_budget;
+  const int me = in.me;
+  const std::uint64_t coexistence_bytes = in.coexistence_bytes;
+  const bool transactional = in.transactional;
+  const std::uint64_t pending_payload = in.pending_payload;
+  const std::uint64_t pending_meta = in.pending_meta;
+  const OwnerRegistry* registry = in.registry;
+  const StageLocalIndex* local_index = in.local_index;
+  const bool check_transient = window_budget != 0 || kContractChecks;
+  const bool check_persistent =
+      options.host_memory_budget_mb != 0 || kContractChecks;
+  std::uint64_t w = candidate.group_count();
+  std::vector<std::uint64_t> footprints;
+  if (check_transient) {
+    footprints = transient_footprints(it, candidate, source, state, bpg,
+                                      capacity_bound, me, registry, local_index);
+    w = longest_admissible_prefix(footprints, window_budget);
+  }
+  if (check_persistent) {
+    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
+                                               bpg, capacity_bound, me,
+                                               transactional, pending_payload, pending_meta,
+                                               registry, local_index);
+    while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
+  }
+  // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
+  // a component-wise reduction. Include current and next transient allocations.
+  bool pf = true;
+  if (window_budget != 0) {
+    // Persistent admission may shorten w, but the same prefix retains its
+    // executors and per-group footprints.
+    const auto next_bytes = std::accumulate(footprints.begin(), footprints.begin() + w,
+                                            std::uint64_t{0});
+    pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
+  }
+  return {w, pf};
 }
 
 }  // namespace compqsim

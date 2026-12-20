@@ -67,12 +67,12 @@ namespace detail {
 // 使拒绝在全体同结论(参数拒绝而非单 rank 故障)。
 int checked_mpi_count(std::uint64_t bytes, const char* what);
 
-// 未完成交换轮计数(供 MpiBlockExchange 记账;Loopback 无会话不参与):
-// begin 开启、complete 成功/可清理失败或操作对象放弃(abandon)关闭,
-// 严格成对。finalize 以“计数 == 0” 为前置守卫(轻量本地守卫,两构建
-// 一致)。
-void note_exchange_round_open();
-void note_exchange_round_closed();
+// finalize 存储集合守卫钩子(步骤 4d:会话层不再直引 memory):
+// 由 runtime 侧适配器(MemoryPayloadPort)登记 sets_empty 实现;
+// 未登记时视为集合为空(独立会话/无适配器路径)。交换轮计数声明
+// 已移至 mpi_internal.hpp。
+void install_memory_sets_empty_hook(bool (*hook)());
+bool memory_sets_empty();
 
 }  // namespace detail
 

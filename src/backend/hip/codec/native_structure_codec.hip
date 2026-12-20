@@ -1,3 +1,4 @@
+#include "compression/quality/pitch_nomination.hpp"
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/codec/planar_bound.hpp"
 #include "backend/hip/codec/native_real_codec.hpp"
@@ -5,6 +6,7 @@
 #include "backend/hip/codec/native_template_hip.hpp"
 #include "compression/envelope_format.hpp"
 #include "compression/native_real_wire.hpp"
+#include "backend/hip/codec/engine/dither_entropy.hpp"
 #include "compression/quality/moments.hpp"
 
 #include <algorithm>
@@ -76,7 +78,7 @@ double real_nominal_allowance(NativeStructureCodec::Offer offer,double n) {
 bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer offer,float& half) {
   if (!(n>0. && active>0.)) return false;
   const double budget=real_nominal_allowance(offer,n);
-  const auto second_moment=active/3.L+std::sqrt(19.L*4.L*active/45.L);
+  const auto second_moment=compression::dither_second_moment(active);
   return budget>0. && normalize_bound(double(std::sqrt(budget/second_moment)),half) &&
       std::sqrt(n)/(2.*double(half))<double((1u<<22)-2u);
 }
@@ -98,12 +100,11 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   Impl(std::size_t count,hipStream_t queue,
-       std::vector<compression::TemplateHintRecipe> template_hints,
        bool dither_key_replay,unsigned amplitudes,WorkspaceLayout layout)
       : count(count), amplitudes_(amplitudes), layout_(layout),
         real_workspace(count,queue,dither_key_replay,amplitudes,layout),
         prekey_route(count,queue,amplitudes), packed_source(count*amplitudes),
-        results(count), template_hints(std::move(template_hints)) {}
+        results(count) {}
 
   const std::size_t count;
   const unsigned amplitudes_;
@@ -114,11 +115,9 @@ struct NativeStructureCodec::Impl {
   pinned::Device<float2> packed_source;
   Offer offer{0.,1.,1.,-1.L,0.L,{}};
   std::vector<PlanarEncodeResult> results;
-  std::vector<compression::TemplateHintRecipe> template_hints;
   // 编排子步骤间状态(screen 写入,propose/pack/real 尾部消费)。
   const float2* encode_source_=nullptr;
   unsigned encode_blocks_=0;
-  RealPrekeyRoute::Screen screened;
   Initial screen_input_{};  // whole-window screen aggregate (Real probe pitch)
   // Per-block screen rows and Real nominations from the shared probe:
   // hints never gate these (they only nominate Phase template fits).
@@ -132,9 +131,8 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
                                            std::vector<compression::TemplateHintRecipe> template_hints,
                                            bool dither_key_replay,unsigned amplitudes,
                                            WorkspaceLayout layout)
-    : impl_(std::make_unique<Impl>(capacity,stream,std::move(template_hints),
-                                   dither_key_replay,amplitudes,layout)) {
-  impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(impl_->template_hints),
+    : impl_(std::make_unique<Impl>(capacity,stream,dither_key_replay,amplitudes,layout)) {
+  impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(template_hints),
                                                     amplitudes,layout);
 }
 NativeStructureCodec::~NativeStructureCodec()=default;
@@ -166,7 +164,7 @@ std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::gen
   screen(views, consecutive);
   const auto bytes=propose_templates(ids);
   if (!bytes) return std::nullopt;
-  return TemplateCandidate{*bytes, p.templates->candidate_blocks(), views.size()};
+  return TemplateCandidate{*bytes, p.templates->candidate_blocks()};
 }
 
 std::optional<PlanarEncodeResult> NativeStructureCodec::template_fact(
@@ -206,7 +204,7 @@ std::vector<char> NativeStructureCodec::nominate_real(
       rows[i] = {};
     }
   }
-  const auto quoted = p.prekey_route.quote_per_block(
+  const auto quoted = p.prekey_route.quote_real_window(
       p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_, rows, all_unmasked);
   for (unsigned i=0;i<p.encode_blocks_ && i<quoted.size();++i)
     selected[i]=char(mask[i] && quoted[i]);
@@ -256,7 +254,6 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views,
                                   std::size_t consecutive) {
   auto& p=*impl_;
   p.encode_source_=nullptr;
-  p.screened={};
   p.features_.clear();
   p.scanned_.clear();
   p.scanned_contiguous_aos_=false;
@@ -309,9 +306,9 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views,
   // deferred to nominate_real(), after template nomination, and reads
   // the route's own energy buffer (never a template-owned scratch the
   // proposal kernels overwrite).
-  p.screened=p.prekey_route.screen(source, blocks, contiguous ? consecutive : 0);
-  p.screen_input_=p.screened.input;
-  p.features_=std::move(p.screened.rows);
+  auto screened=p.prekey_route.screen(source, blocks, contiguous ? consecutive : 0);
+  p.screen_input_=screened.input;
+  p.features_=std::move(screened.rows);
   p.scanned_contiguous_aos_ = contiguous && p.features_.size() == blocks;
   if (p.scanned_contiguous_aos_) {
     p.scanned_.resize(blocks);

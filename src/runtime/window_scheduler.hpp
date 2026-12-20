@@ -43,7 +43,6 @@ class WindowSchedule {
   int executor_at(std::uint64_t i) const { return schedule_.executor(group_at(i)); }
   // 绝对组号 → executor rank(对任意组号良定义;窗口内组由驱动保证)。
   int executor(std::uint64_t group) const noexcept { return schedule_.executor(group); }
-  std::uint64_t first_group() const { return schedule_.group_at(visit_begin_); }
 
   // 窗内由 rank 执行的唯一位置与物理组号(O(1) 计算,不在窗内返回 nullopt):
   // 窗口绝不跨越 StageSchedule 相位边界,相位内相邻组 executor 按 (rank+1)%R 递增。

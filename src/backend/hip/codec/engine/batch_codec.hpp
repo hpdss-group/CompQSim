@@ -62,6 +62,10 @@ class BatchCodecF32 final {
   BatchCodecF32& operator=(const BatchCodecF32&) = delete;
 
   BatchMemoryRequirements memory_requirements() const noexcept;
+  // Deterministic dither key replay (COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY):
+  // when enabled, dither keys come from the splitmix counter stream instead
+  // of kernel entropy, making quantized encodes byte-reproducible.
+  void set_dither_replay(bool enabled);
   void submit_compression(const float* input, void* packets, std::size_t count, float bound);
   // The optional device preview is disjoint and uses the decoded slot stride.
   // enable_dither_grid is the per-submit dithered-grid choice (only takes

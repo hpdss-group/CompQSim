@@ -18,6 +18,7 @@
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "support/block_fixture.hpp"
 
 namespace comm = compqsim::communication;
@@ -25,10 +26,12 @@ namespace cf = compqsim::compression;
 
 namespace {
 
+compqsim::runtime::MemoryPayloadPort wire_port;
+
 bool expect_decode_throw(const std::vector<std::byte>& bytes, const char* marker,
                          int rank) {
   try {
-    static_cast<void>(comm::decode_message(bytes.data(), bytes.size()));
+    static_cast<void>(comm::decode_message(bytes.data(), bytes.size(), wire_port));
     std::fprintf(stderr, "[rank %d] fault: scenario '%s' did NOT throw\n", rank, marker);
     return false;
   } catch (const std::runtime_error& e) {
@@ -53,7 +56,7 @@ int main(int argc, char** argv) {
 
   const cf::CompressedBlock sample = compqsim::test::raw_block(7, std::byte{0x5A}, 64);
   const std::vector<std::byte> good =
-      comm::encode_message(comm::MessageType::kBlockBatch, {&sample});
+      comm::encode_message(comm::MessageType::kBlockBatch, {&sample}, {}, wire_port);
   if (good.size() != 13 + 20 + 64) {
     std::fprintf(stderr, "[rank %d] fault: unexpected sample size %zu\n", info.rank,
                  good.size());

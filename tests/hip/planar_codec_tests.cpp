@@ -1482,3 +1482,44 @@ TEST_CASE("batched encode scan does not misclassify pure imaginary blocks as zer
     CHECK(residual <= budget.direction * output_energy);
   }
 }
+
+TEST_CASE("quantized dither keys replay byte-identically across codec instances",
+          "[hip][codec][native][replay]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 10;
+  CodecBuffer source(n, WorkspaceLayout::kAoS);
+  std::vector<C> values(n);
+  for (std::size_t i = 0; i < n; ++i)
+    values[i] = C(float(int(i % 13) - 6) / 32, float(int(i % 5) - 2) / 64);
+  source.upload(values, context.stream());
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+
+  const auto encode_with = [&](bool replay) {
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 2, replay);
+    REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) == 1);
+    const auto encoded = codec.encode_prepared(0);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+    DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+    REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                           hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+    REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+    return packet.read(context.stream());
+  };
+
+  const auto first = encode_with(true);
+  const auto second = encode_with(true);
+  REQUIRE(!first.empty());
+  // 旧实现(无透传)下两次编码的抖动键来自系统熵,载荷几乎必不同;
+  // 重放开启后键流确定,逐字节可复现(与 kReal 路径一致的契约)。
+  CHECK(first == second);
+  // 重放关闭仍可编码(合法载荷;内容由熵键决定,不做相等断言)。
+  const auto entropy_keyed = encode_with(false);
+  CHECK(!entropy_keyed.empty());
+}

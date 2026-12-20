@@ -1,3 +1,4 @@
+#include "compression/quality/pitch_nomination.hpp"
 #include "compression/quality/moments.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "compression/native_packet.hpp"
@@ -21,7 +22,6 @@
 #include <vector>
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
-#include "backend/hip/codec/engine/dither_grid.hpp"
 
 namespace compqsim::backend::hip {
 

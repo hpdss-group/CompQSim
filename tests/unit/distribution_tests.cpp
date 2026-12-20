@@ -11,7 +11,7 @@
 #include <set>
 #include <vector>
 
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "core/layout.hpp"
 #include "core/schedule_math.hpp"
 #include "runtime/distribution.hpp"

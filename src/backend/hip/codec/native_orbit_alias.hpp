@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "backend/hip/codec/native_orbit_reload.hpp"
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"

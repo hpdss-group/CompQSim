@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"

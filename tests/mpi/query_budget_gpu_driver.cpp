@@ -22,7 +22,9 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
-#include "runtime/result_factory.hpp"
+#include "runtime/result_parts.hpp"
+using compqsim::detail::SimulationResultParts;
+using compqsim::detail::make_simulation_result;
 #include "runtime/runtime.hpp"
 
 using namespace compqsim;
@@ -136,9 +138,9 @@ int main(int argc, char** argv) {
 
   // The persistent state fits and the decoded block cache exceeds the quota.
   check_host_budget(options, 0, 0);
-  SimulationResult result = make_simulation_result(
+  SimulationResult result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0,
-      RunStats{}, options, run_id);
+      RunStats{}, options, run_id});
 
   std::fprintf(stderr, "[rank %d] QUERY-BUDGET-GPU-DRIVER mode=%s query needs an "
                        "unadmitted cache\n", info.rank, mode.c_str());

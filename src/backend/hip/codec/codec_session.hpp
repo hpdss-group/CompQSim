@@ -24,7 +24,11 @@ class CodecSession {
     codec_ = std::move(codec);
   }
   void ensure_encoded_io(std::uint64_t bytes) {
-    if (encoded_io_.data == nullptr) encoded_io_.allocate(bytes);
+    // Capacity-checked growth: a later request larger than the installed
+    // buffer must reallocate, not silently keep the undersized buffer.
+    if (bytes <= encoded_io_.bytes) return;
+    encoded_io_.reset();
+    encoded_io_.allocate(bytes);
   }
   void release() noexcept {
     codec_.reset();

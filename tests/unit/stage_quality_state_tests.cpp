@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "backend/hip/session/stage_quality_state.hpp"
+#include "compression/quality/stage_quality_state.hpp"
 
 namespace {
 

@@ -68,7 +68,7 @@
     // K*h^2/3 and variance 4*K*h^4/45. The nomination includes the
     // one-sided 5% second-moment allowance. The packet still has to pass
     // both actual quality checks, including the FP32 reconstruction.
-    const long double second_moment = support/3.L + std::sqrt(19.L*4.L*support/45.L);
+    const long double second_moment = compression::dither_second_moment(support);
     float half = 0.f, safe = 0.f;
     normalize_bound(double(std::sqrt(nominal_cap/support)), safe);
     if (!(error_cap > 0.L) ||
@@ -153,7 +153,7 @@
     normalize_bound(terms.credit_safe_request, credit_safe_half);
     const long double nominal_cap = target * energy * window_budget.norm_lo;
     const long double error_cap = std::min(nominal_cap, unified_window_budget);
-    const long double second_moment = support / 3.L + std::sqrt(19.L * 4.L * support / 45.L);
+    const long double second_moment = compression::dither_second_moment(support);
     float half = 0.f, safe = 0.f;
     normalize_bound(double(std::sqrt(nominal_cap / support)), safe);
     if (!(error_cap > 0.L) ||

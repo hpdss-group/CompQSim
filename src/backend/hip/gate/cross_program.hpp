@@ -157,7 +157,7 @@ struct CountedMix : MixProgram {
   struct PhaseCount {
     std::uint32_t controls, flip;
     unsigned low, size;
-    float2 factor;
+    ComplexF32 factor;
   };
   PhaseCount phases[axes];
 };

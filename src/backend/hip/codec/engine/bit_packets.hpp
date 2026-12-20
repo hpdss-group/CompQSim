@@ -44,12 +44,6 @@ template <class T> struct Device {
   Device& operator=(const Device&) = delete;
 };
 
-__device__ inline float decode_label(std::uint32_t label, float bound) {
-  if (label >= kEscape) return __uint_as_float(label);
-  const int value = int(label >> 1) ^ -int(label & 1u);
-  return value * (2.f * bound);
-}
-
 // Dense blocks omit the exact-zero tag. Escapes keep their original FP32 bits.
 __device__ inline unsigned stored_label(unsigned word, bool dense) {
   return word - unsigned(dense && word < kEscape);

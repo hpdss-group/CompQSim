@@ -9,6 +9,7 @@
 
 #include "backend/execution_context.hpp"
 #include "backend/gate_group.hpp"
+#include "planner/execution_plan.hpp"
 #include "planner/pauli_orbit_plan.hpp"
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
@@ -61,6 +62,7 @@ struct StageRunContext {
   const WindowScheduler& scheduler;
   std::size_t si = 0;
   StageMode mode = StageMode::kRaw;
+  WorkspaceMode workspace = WorkspaceMode::kAuto;
   const pauli_orbit::StageScheduleDecision& decision;
   const OwnerRegistry* registry = nullptr;
   const std::vector<std::pair<BlockId, BlockId>>* alias_table = nullptr;

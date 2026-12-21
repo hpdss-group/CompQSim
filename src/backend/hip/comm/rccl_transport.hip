@@ -248,6 +248,12 @@ class RcclTransport final : public DeviceBulkTransport {
       --submit_delay_left_;
       return false;  // 测试缝:模拟提交未接受
     }
+    if (counters_.waves > cfg_.async_error_after_submits_for_test) {
+      submitting_ = false;
+      throw std::runtime_error(
+          "compqsim: rccl: injected asynchronous fault (test seam) at rank " +
+          std::to_string(cfg_.rank));
+    }
     ncclResult_t async = ncclInProgress;
     rccl_check(ncclCommGetAsyncError(comm_, &async), "ncclCommGetAsyncError", cfg_.rank);
     if (async == ncclInProgress) return false;

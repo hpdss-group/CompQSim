@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 
 namespace compqsim {
@@ -53,6 +54,9 @@ struct BulkTransportConfig {
   // 测试缝:令前 N 次 poll_submit 返回 false(模拟 GroupEnd InProgress 观察);
   // 生产配置恒 0。仅测试工厂注入使用。
   std::uint64_t submit_poll_delay_for_test = 0;
+  // 测试缝:第 N 次提交后 poll_submit 抛注入异步错误(默认 UINT64_MAX=不注入)。
+  std::uint64_t async_error_after_submits_for_test =
+      std::numeric_limits<std::uint64_t>::max();
 };
 
 class DeviceBulkTransport {

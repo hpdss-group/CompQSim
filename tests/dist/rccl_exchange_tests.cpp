@@ -350,6 +350,80 @@ TEST_CASE("rccl exchange tolerates empty ranks in nonempty rounds", "[rccl][exch
   }
 }
 
+TEST_CASE("rccl exchange 256MiB block across small arena waves", "[rccl][exchange]") {
+  // b=25 单块 256MiB 跨 rank(小 arena 64KiB 注入 → 数千波),逐块校验和。
+  const World w = world();
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable && w.size > 1) return;
+  auto* transport = comm::detail::session_bulk_transport();
+  if (w.size > 1) REQUIRE(transport != nullptr);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+  const std::uint64_t id = 777000 + static_cast<std::uint64_t>(w.rank);
+  const std::uint32_t len = std::uint32_t{1} << 28;  // 256 MiB (b=25)
+  auto& mgr = mem::MemoryManager::instance();
+  Block block;
+  block.id = id;
+  block.meta = compqsim::test::raw_meta(len / 8, len);
+  const bool on_device = dev >= 0 && (w.rank % 2 == 0);
+  std::vector<std::byte> chunk(std::size_t{1} << 20);
+  const auto fill_chunk = [&](std::uint64_t seed, std::size_t off) {
+    for (std::size_t i = 0; i < chunk.size(); ++i) chunk[i] = pattern_at(seed, off + i);
+  };
+  if (on_device) {
+    auto handle = mgr.try_allocate_device(len, dev, 0, 1);
+    REQUIRE(!handle.null());
+    block.payload = handle;
+    auto* alloc = mgr.device_allocator(dev);
+    for (std::size_t off = 0; off < len; off += chunk.size()) {
+      fill_chunk(id, off);
+      alloc->copy_h2d(chunk.data(),
+                      static_cast<std::byte*>(mgr.device_write(handle, len)) + off,
+                      chunk.size());
+    }
+  } else {
+    block = mem::make_block(id, block.meta, std::byte{0}, len);
+    std::byte* dst = mgr.host_write(block.payload, len);
+    for (std::size_t off = 0; off < len; off += chunk.size()) {
+      fill_chunk(id, off);
+      std::copy(chunk.begin(), chunk.end(), dst + off);
+    }
+  }
+  std::deque<Block> storage;
+  storage.push_back(std::move(block));
+  comm::OutboundBlocks out;
+  out.dst = (w.rank + 1) % w.size;
+  out.blocks.push_back(&storage.back());
+  auto received = exchange.begin({std::move(out)}).complete();
+  const int src = (w.rank + w.size - 1) % w.size;
+  REQUIRE(received.size() == 1);
+  CHECK(received[0].id == 777000ULL + static_cast<std::uint64_t>(src));
+  const std::uint64_t seed = 777000ULL + static_cast<std::uint64_t>(src);
+  std::vector<std::byte> got(chunk.size());
+  for (std::size_t off = 0; off < len; off += chunk.size()) {
+    fill_chunk(seed, off);
+    if (received[0].payload.tier == compqsim::MemoryTier::kDevice) {
+      auto* alloc = mgr.device_allocator(dev);
+      alloc->copy_d2h(static_cast<const std::byte*>(mgr.device_read(received[0].payload)) + off,
+                      got.data(), got.size());
+    } else {
+      std::copy(mgr.host_read(received[0].payload, len) + off,
+                mgr.host_read(received[0].payload, len) + off + got.size(), got.begin());
+    }
+    if (got != chunk) {
+      std::size_t bad = 0;
+      while (bad < got.size() && got[bad] == chunk[bad]) ++bad;
+      std::fprintf(stderr,
+                   "[rank %d] 256MiB chunk mismatch at off=%zu+%zu got=%02x want=%02x "
+                   "tier=%d\n",
+                   w.rank, off, bad, (unsigned char)got[bad], (unsigned char)chunk[bad],
+                   (int)received[0].payload.tier);
+      CHECK(got == chunk);
+      break;
+    }
+  }
+}
+
 TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][async]") {
   const World w = world();
   if (w.size < 2) return;

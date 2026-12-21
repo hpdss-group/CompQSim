@@ -430,7 +430,9 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
   op->round_open = true;
   op->seq = st.round_seq;
   st.op_open = true;
-  if (st.transport != nullptr) {
+  // 占用令牌仅约束会话 transport 的重建(工厂直建的测试 transport 不取令牌)。
+  if (st.transport != nullptr &&
+      st.transport == detail::session_bulk_transport()) {
     op->lease.emplace();
   }
   const std::uint64_t seq = st.round_seq;

@@ -8,10 +8,10 @@
 | FP32 SoA 门与缓冲边界 | hip_executor_kernel |
 | 组质量绑定与结算、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
-| 多节点执行（拓扑块/交错映射、np16 数值矩阵、通信隔离/借用会话、线协议故障、GHZ/别名跨节点解析与存储闭合） | `multinode_*` ctest 腿（`COMPQSIM_MULTINODE_HOSTS` 注入端点，未配置时 SKIP）与 `scripts/run_dist_multinode.sh` 完整验收矩阵 |
+| 多节点执行（拓扑块/交错映射、np16 数值矩阵、通信隔离/借用会话、RCCL 故障、GHZ/别名跨节点解析与存储闭合） | `multinode_*` ctest 腿（`COMPQSIM_MULTINODE_HOSTS` 注入端点，未配置时 SKIP）与 `scripts/run_dist_multinode.sh` 完整验收矩阵 |
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
-| AoS-only v5 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |
+| AoS-only v5 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `rccl_directory_tests`、`bulk_wave_plan_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*`、`rccl_exchange_np*` |
 | 数值界与阶段 `Bmax` 矩阵、20/30/40 MiB 内存单调性 | `numeric_bound_tests`、`memory_device_tests` |
 | 启动失败全体一致可达 + 会话复用、Raw/Native 混用、预算/准入参与不一致 | `dist_exec_np2` 的 startup 负例、`collective_probe_tests` |
 | 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
@@ -54,8 +54,8 @@
 
 - fast ≈ 16 s（Release 构建，仅必要目标 + 138 项；第 4 轮净 -2 删重
   /+5 补 backend_info/errors 覆盖）
-- premerge 两构建全绿（Release 154 / Debug 157 项；Debug 含契约门控
-  wire_fault 等 3 项，np5 注册已删）
+- premerge 两构建全绿（Release 421 / Debug 423 项注册；RCCL 迁移后
+  注册数以 run_tests.sh 注册数核验行/fixture 日志为准，np5 注册已删）
 - extended 全档 160 项注册（其中 legacy 冻结基线腿单独复跑 522.9 s 全绿。
   首轮 extended 中基线 release 遍 3 例超时 rc=124——三分法"资源类"失败：
   当时 release 分片慢 ~10×（系统态 37%）而 profiling 分片正常、单例直跑正常，
@@ -193,8 +193,8 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   正常返回路径);两级 best-fit(一线 ≤2× 恒借、余量不足时二级复用已入账
   大槽)契约由同文件 B1-B6 与"tight device budget"回归承载(恰好 2× 可借、
   常规路径超 2× 不借、紧预算兑现 Raw 准入槽、精确优先、跨设备不借、
-  准入-租出一致、变尺寸连续生命周期配额不变量),IPC slab 峰值准入与
-  工作区扩容峰值由同文件 slab/scratch 回归承载,真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result
+  准入-租出一致、变尺寸连续生命周期配额不变量),RCCL staging 峰值/读租约与
+  工作区扩容峰值由同文件 scratch 回归承载,真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result
   共存,双向断言不超卖/不误拒)由 `memory_device_tests.cpp` "best-fit
   borrow across block sizes" 承载。真机边界由 `memory_device_tests.cpp` "incompatible idle
   under tight user budget"(配额不被物理突破)与 "external registration
@@ -221,7 +221,9 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
 | unit simulate 的 Bell/identity-barrier 用例（真实 simulate 调用） | 3b | Bell 为 simulate_public 纯重复（吸收 real/imag 拆分断言后删除）;identity/barrier 迁入 simulate_public（E2E 档）;CPU-only stub 负例保留原位 |
-| wire_fault 四类本地解码变异（bad-length/unknown-codec/truncated/bad-magic） | 3d | 与 unit/wire_format_tests 恶意报文逐字节相同,回归单元层;MPI 可执行只留 corrupt-transfer 真线增量;生产 exchange 协同失败由 exchange_tests 覆盖 |
+| RCL1 目录恶意输入（截断/坏魔数/版本/条数/重复/乱序/长度和/尾随） | Step1 | `tests/unit/rccl_directory_tests.cpp` 逐前缀与变异回归;生产交换协同失败由 `mpi_rccl_bad-directory` 故障驱动覆盖（准备失败一致清理+复用） |
+| RCCL 故障矩阵（staging 预算耗尽、异步提交错误、提交后放弃、占用中重建） | Step4 | `mpi_rccl_staging-budget` / `mpi_rccl_async-error` / `mpi_rccl_abandon` / `mpi_rccl_rebuild`（tests/mpi/rccl_fault_driver.cpp） |
+| 大块溢出边界（256MiB 组件级、2GiB 驱动级） | Step2/4 | `rccl_exchange_np2` 256MiB 用例、`mpi_rccl_large_2gib`（extended） |
 
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|

@@ -613,6 +613,42 @@ if(COMPQSIM_WITH_TESTS)
     compqsim_add_dist_driver(compqsim_hang_driver tests/mpi/hang_driver.cpp)
     # 查询 Host 预算拒绝:独立的失败路径驱动 + 反相验收脚本(必须 Abort,
     # 不能成功返回)。缓存分配前拒绝,不引入新的跨 rank 协调通信。
+    # RCCL 故障矩阵(计划 Step 4):坏目录/预留一致清理、异步错误与放弃走作业级中止。
+    # RCCL 大块(2GiB,b=28)extended 腿:窄溢出边界全长校验。
+    compqsim_add_dist_driver(compqsim_rccl_large_driver
+      tests/mpi/rccl_large_driver.cpp)
+    add_test(NAME mpi_rccl_large_2gib
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_rccl_large_driver>)
+    set_tests_properties(mpi_rccl_large_2gib PROPERTIES
+      LABELS "extended;mpi;rccl;large" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 900
+      SKIP_RETURN_CODE 77
+      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=300;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    compqsim_add_dist_driver(compqsim_rccl_fault_driver
+      tests/mpi/rccl_fault_driver.cpp)
+    foreach(_fault_ok bad-directory staging-budget)
+      add_test(NAME mpi_rccl_${_fault_ok}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+                $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_ok})
+      set_tests_properties(mpi_rccl_${_fault_ok} PROPERTIES
+        LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 120
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    endforeach()
+    foreach(_fault_abort async-error abandon)
+      add_test(NAME mpi_rccl_${_fault_abort}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+                $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_abort} --
+                "did not abort" "rccl exchange")
+      set_tests_properties(mpi_rccl_${_fault_abort} PROPERTIES
+        LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 60
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    endforeach()
+    add_test(NAME mpi_rccl_rebuild
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_rccl_fault_driver> rebuild)
+    set_tests_properties(mpi_rccl_rebuild PROPERTIES
+      LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 120
+      SKIP_RETURN_CODE 77 ENVIRONMENT "${_compqsim_mpi_test_env20}")
     compqsim_add_dist_driver(compqsim_mpi_rc_driver
       tests/mpi/mpi_rc_abort_driver.cpp)
     add_test(NAME mpi_rc_abort

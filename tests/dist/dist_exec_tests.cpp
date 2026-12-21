@@ -393,6 +393,41 @@ TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dis
   CHECK_FALSE(std::signbit(result.amplitude(1).real()));  // 对照:+0.0 保持
 }
 
+TEST_CASE("fp64 reference: asymmetric phase-sensitive circuit matches per amplitude",
+          "[dist][fp64]") {
+  // 独立 FP64 参考逐振幅核对(计划 Step 4):非对称相位敏感电路(含 rz/t 数值
+  // 角、跨块 cnot、swap),Raw 精确路径,显式断言有限性/范数/max 误差/L2/保真度。
+  const Circuit circuit = CircuitBuilder(10)
+                              .h(0).rz(0.7, 1).t(2).cnot(0, 3).rz(-1.3, 4)
+                              .h(5).cnot(5, 9).t(9).rz(2.1, 7).swap(1, 8)
+                              .cnot(3, 6).rz(0.31, 9).h(4).cnot(9, 2).t(5)
+                              .build();
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 3;
+  options.group_qubits = 5;
+  auto result = compqsim::simulate(circuit, options);
+  const auto got = result.amplitudes(compqsim::test::all_indices(10));
+  const auto want = compqsim::test::reference_statevector(circuit);
+  const auto tol = compqsim::test::fp32_tolerance(circuit.ops.size());
+  REQUIRE(got.size() == want.size());
+  double max_err = 0.0, err_sq = 0.0;
+  std::complex<double> overlap{};
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    CHECK(std::isfinite(got[i].real()));
+    CHECK(std::isfinite(got[i].imag()));
+    const double e = std::abs(got[i] - want[i]);
+    max_err = std::max(max_err, e);
+    err_sq += e * e;
+    overlap += std::conj(want[i]) * got[i];
+  }
+  CHECK(max_err <= tol.atol);
+  CHECK(std::sqrt(err_sq) <= tol.l2);
+  CHECK(std::abs(result.norm() - 1.0) <= tol.l2);
+  CHECK(std::abs(overlap) >= 1.0 - 1e-5);  // Raw 精确:保真度 ≈ 1
+  compqsim::test::require_fp32_amplitudes_close(got, want, tol);
+}
+
 TEST_CASE("window budget activation preserves results across ranks (np>=2)",
           "[dist][window]") {
   // 集体准入增量(np≥2):非零预算走足迹 + Allreduce 集体准入,结果仍与

@@ -59,6 +59,7 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.u64(plan.config.group_qubits);
   h.byte(static_cast<std::uint8_t>(plan.config.workspace));
   h.byte(static_cast<std::uint8_t>(plan.config.alias_mode));
+  h.byte(plan.config.codec_batch_cap);
   h.u64(plan.stage_decisions.size());
   for (const StageScheduleDecision& decision : plan.stage_decisions)
     digest_decision(h, decision);

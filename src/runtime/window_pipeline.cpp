@@ -102,7 +102,7 @@ struct ComputedGroup {
   bool executed = false;
 };
 
-template<class PrepareNext, class PollNext>
+template<class PrepareNext, class PollNext, class StartExchange>
 ComputedGroup compute_window_group(
     std::size_t stage_index, const PreparedGateGroup& prep,
     const BlockGroupIterator& it, std::optional<std::uint64_t> group, const Options& options,
@@ -110,10 +110,11 @@ ComputedGroup compute_window_group(
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     bool allow_zero_skip, std::optional<GroupOperation>& group_op,
     bool prefetched_zero, const char* trace_path,
-    PrepareNext&& prepare_next, PollNext&& poll_next,
+    PrepareNext&& prepare_next, PollNext&& poll_next, StartExchange&& start_exchange,
     std::function<void()> retire = {}) {
   ComputedGroup result;
   auto& outputs = result.outputs;
+  if (!group) start_exchange();
   if (group) {
     const auto g = *group;
     const bool prepared = group_op.has_value();
@@ -124,6 +125,7 @@ ComputedGroup compute_window_group(
     const bool all_zero =
         !prepared && allow_zero_skip && (prefetched_zero || all_zero_inputs(group_inputs));
     if (all_zero) {
+      start_exchange();
       outputs.reserve(group_inputs.size());
       // Linear gates preserve an all-zero group. Keep the same Zero packets and
       // quality order as the lossy encoder; exact trials must retain Raw output.
@@ -153,6 +155,7 @@ ComputedGroup compute_window_group(
       if (prepared && op.gates_prelaunched())
         trace_group("S3_GATE", stage_index, g, me, trace_path);
       op.start_gates();
+      start_exchange();
       auto* successor = prepare_next(1u - op.workspace_bank());
       // The retire callback is consumed inside the first advance() call
       // (its local guard clears it after firing); move it exactly once and
@@ -324,9 +327,15 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     if (controlled) source_retirement.emplace(state, current, me, alias_table);
     std::uint64_t cursor = 0;
     // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。
-PrefetchController prefetch;
+    PrefetchController prefetch;
     const bool overlap_groups = controlled && !proposal_exact &&
         context.stage_pipeline_enabled();
+
+    // In unbounded lossy execution, launch gates before negotiating the next
+    // exchange. Keep bounded admission and local-only stages in original order.
+    const bool gates_first = !no_wire_traffic && mode == StageMode::kNativeLossy &&
+        !admission_participates(options.window_host_budget_mb, options.host_memory_budget_mb,
+                                kContractChecks);
 
     // Fixed admission parameters (constant for the whole stage) are kept
     // apart from this window's coexistence demand (per-admission values):
@@ -578,9 +587,10 @@ PrefetchController prefetch;
         }
       };
 
-      // Every rank participates in admission before computation, including
-      // ranks without a local group in a shortened window.
-      prepare_window();
+      // Every rank submits exactly once, even on a short window or a zero group.
+      // The successor still waits for poll() and the IPC completion guard.
+      if (!gates_first) prepare_window();
+      auto start_exchange = [&] { if (gates_first) prepare_window(); };
       // A prelaunched group has joined its validated reload. The previous
       // producer fence and the completed exchange cover all packet readers.
       // SourceRetirement still holds owners needed by later aliases.
@@ -612,7 +622,7 @@ PrefetchController prefetch;
           si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
           controlled && !proposal_exact, group_op, prefetched_zero,
-          trace_path, prepare_next, poll_next, std::move(before_output));
+          trace_path, prepare_next, poll_next, start_exchange, std::move(before_output));
       auto outputs = std::move(computed.outputs);
       if (decision.trial_active && local_group) {
         // 同卡配对/组内统一 Trial 收尾:Owner 包由流水线解析(配对组取已发布

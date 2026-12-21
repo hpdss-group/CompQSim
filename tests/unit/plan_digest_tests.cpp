@@ -58,6 +58,9 @@ TEST_CASE("Ranks must agree on the selected workspace policy", "[plan][digest][p
   auto p = compqsim::plan(circuit, options, 2);
   p.config.workspace = compqsim::WorkspaceMode::kSingle;
   const auto single = compqsim::plan_fingerprint(circuit, p, options);
+  p.config.codec_batch_cap = 8;
+  CHECK(single != compqsim::plan_fingerprint(circuit, p, options));
+  p.config.codec_batch_cap = 0;
   p.config.workspace = compqsim::WorkspaceMode::kPipeline;
   CHECK(single != compqsim::plan_fingerprint(circuit, p, options));
 }

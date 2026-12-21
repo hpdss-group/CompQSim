@@ -956,6 +956,23 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     if (remaining > 1 && capacity <= (512u << 10) &&
         usage.room_bytes() >= (128u << 20))
       count = std::min<std::size_t>({remaining, kMaxPacketSlots, (2u << 20) / capacity});
+    // Only replace a new multi-slot allocation that already fits with
+    // ample headroom. Ordinary borrowing and low-budget admission still
+    // treat a completely idle page as reclaimable, never as both credits.
+    if (count > 1) {
+      const auto bin = device_free_.find(capacity);
+      if (bin != device_free_.end()) {
+        for (auto* slot = bin->second.first; slot; slot = slot->next) {
+          const auto& page = slot->page;
+          if (!page || page->leased || page->members.size() != count ||
+              !slot->reusable(capacity, device_id)) continue;
+          // A retired generation must not reduce the usable page size.
+          if (std::all_of(page->members.begin(), page->members.end(),
+                          [&](const Slot* s) { return s->reusable(capacity, device_id); }))
+            return borrow_found(*slot, MemoryTier::kDevice);
+        }
+      }
+    }
     return activate(create_slot(MemoryTier::kDevice, capacity, device_id, count));
   } catch (const DeviceOOMError&) {
     // OOM 恢复(低频慢路径,全量回收可接受):刷新实际状态(失效 free

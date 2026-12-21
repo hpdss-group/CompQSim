@@ -584,8 +584,8 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     // Query-owned heap, exactly: output vector plus (for unordered requests)
     // one position index; counting also owns one offset per block. The sparse
     // path reads indices through the position index directly (no locals
-    // vector). The lease admits this peak before any allocation, and each
-    // branch allocates only these vectors.
+    // vector). The lease admits these vectors before allocation. The optional
+    // packed buffer and local decode scratch have separate leases below.
     const std::uint64_t query_bytes =
         indices.size() * sizeof(std::complex<double>) +
         (ordered ? 0
@@ -614,6 +614,26 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     }
 
     const auto position = [&](std::size_t at) { return ordered ? at : order[at]; };
+    // One rank owns each intermediate block. Let these ranks decode in
+    // parallel and exchange just the selected FP32 pairs, in sorted order.
+    // Bound the extra buffer by one block and keep the quota/remote-alias
+    // paths on their original admission and resolution protocol.
+    // Shape and alias routing are global. Quotas may differ by rank, so
+    // decide eligibility collectively before changing the MPI sequence.
+    const bool sparse_batch = impl_->state.shard_size() > 1 && !impl_->has_remote_aliases &&
+                              indices.size() > 2 && indices.size() < block_count &&
+                              indices.size() <= layout.block_amplitudes() &&
+                              indices.size() <= std::size_t(std::numeric_limits<int>::max());
+    const bool parallel = sparse_batch && communication::allreduce_and(
+        !impl_->options.host_memory_budget_mb && !impl_->options.window_host_budget_mb &&
+        !impl_->options.device_memory_budget_mb);
+    std::optional<memory::HostLease> packed_lease;
+    if (parallel) {
+      packed_lease.emplace(impl_->reservation_key("packed"), indices.size() * sizeof(std::uint64_t));
+      check_host_budget(impl_->options, 0, 0);
+    }
+    std::vector<std::uint64_t> packed(parallel ? indices.size() : 0, 0);
+    static_assert(sizeof(StateAmplitude) == sizeof(std::uint64_t));
     for (std::size_t at = 0; at < indices.size();) {
       const BlockId block = block_at(position(at));
       auto lo = local_of(indices[position(at)], layout);
@@ -628,6 +648,38 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       // full for subsequent scalar queries and the cache budget contract.
       const std::uint64_t span = std::uint64_t(hi) - lo + 1;
       const std::size_t count = end - at;
+      if (parallel && end < indices.size()) {
+        if (impl_->state.is_held(block)) {
+          const auto pack = [&](const StateAmplitude* values) {
+            for (auto cur = at; cur < end; ++cur) {
+              const auto offset = local_of(indices[position(cur)], layout) - lo;
+              std::memcpy(&packed[cur], values + offset, sizeof(std::uint64_t));
+            }
+          };
+          if (impl_->cached_block == block) {
+            pack(impl_->cache.data() + lo);
+          } else {
+            memory::HostLease scratch(impl_->reservation_key("cache"),
+                                      span * sizeof(StateAmplitude));
+            check_host_budget(impl_->options, 0, 0);
+            const auto values = decode_state_block(impl_->state.read_held(block), impl_->state,
+                                                    impl_->options, impl_->query_context, lo, span);
+            pack(values.data());
+          }
+        }
+        at = end;
+        continue;
+      }
+      if (parallel && at) {
+        // Unsigned MAX copies the sole contributing bit pattern verbatim.
+        // Other ranks supply zero. No FP summation or loss of signed zero.
+        communication::allreduce_max_u64_span(packed.data(), at);
+        for (std::size_t cur = 0; cur < at; ++cur) {
+          StateAmplitude value;
+          std::memcpy(static_cast<void*>(&value), &packed[cur], sizeof(value));
+          out[position(cur)] = promote(value) * phase;
+        }
+      }
       const bool sparse_candidate = end < indices.size() &&
                                     impl_->state.shard_size() > 1 &&
                                     impl_->cached_block != block;

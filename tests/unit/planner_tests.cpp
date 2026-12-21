@@ -24,6 +24,7 @@
 #include "planner/planner.hpp"
 #include "support/circuit_compare.hpp"
 #include "runtime/schedule_cost.hpp"
+#include "runtime/parity_selection.hpp"
 
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
@@ -615,6 +616,122 @@ TEST_CASE("validate_plan_against_circuit checks per-branch effect semantics",
   }
 }
 
+TEST_CASE("Width alternatives must save scratch without introducing transfers or stages",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  ExecutionPlan base;
+  base.layout = compqsim::StateLayout(32, 16);
+  base.config.workspace = compqsim::WorkspaceMode::kSingle;
+  base.stages.resize(2);
+  base.stages[0].inner.resize(8);
+  base.stages[1].inner.resize(11);
+  auto trial = base;
+  trial.stages[1].inner.resize(8);
+  Cost before, after;
+  before.work = 4096.;
+  after.work = 4130.;
+  before.gate_passes = after.gate_passes = 500.;
+  CHECK(probe_narrower(base));
+  CHECK_FALSE(probe_narrower(trial));
+  CHECK(prefer_narrower(trial, after, base, before));
+  after.exchange[1] = 1.;
+  CHECK_FALSE(prefer_narrower(trial, after, base, before));
+  after.exchange[1] = 0.;
+  after.movement[0] = 1.;
+  CHECK_FALSE(prefer_narrower(trial, after, base, before));
+  after.movement[0] = 0.;
+  after.gate_passes = 900.;
+  CHECK_FALSE(prefer_narrower(trial, after, base, before));
+  after.gate_passes = 500.;
+  trial.stages.pop_back();
+  CHECK_FALSE(prefer_narrower(trial, after, base, before));
+}
+
+TEST_CASE("A split must repay its extra passes and cannot buy scratch savings with spill",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  ExecutionPlan full;
+  full.layout = compqsim::StateLayout(32, 16);
+  full.config.workspace = compqsim::WorkspaceMode::kSingle;
+  full.stages.resize(1);
+  full.stages[0].inner.resize(16);
+  auto split = full;
+  split.config.workspace = compqsim::WorkspaceMode::kPipeline;
+  split.stages[0].inner.resize(8);
+  split.stages.resize(4, split.stages.front());
+  Cost wide, small;
+  wide.work = 55000.;
+  wide.gate_passes = 41000.;
+  small.work = 83000.;
+  small.gate_passes = 27000.;
+  CHECK(scratch_units(full) == 2048.);
+  CHECK(scratch_units(split) == 16.);
+  CHECK(prefer_split(split, small, full, wide));
+  small.movement[1] = 1.;
+  CHECK_FALSE(prefer_split(split, small, full, wide));
+  small.movement[1] = 0.;
+  small.work = 104000.;
+  CHECK_FALSE(prefer_split(split, small, full, wide));
+  small.work = 83000.;
+  small.gate_passes = wide.gate_passes;
+  CHECK_FALSE(prefer_split(split, small, full, wide));
+}
+
+TEST_CASE("Remote alias tie-break needs material savings with no extra pressure",
+          "[planner][alias]") {
+  using compqsim::schedule_cost::Cost;
+  using compqsim::schedule_cost::prefer_remote_savings;
+  Cost base, trial;
+  base.work = 1000.;
+  trial.work = 1100.;
+  base.remote = {4., 5.};
+  trial.remote = {2., 5.};
+  base.exchange = {16., 20.};
+  trial.exchange = {8., 20.};
+  CHECK(prefer_remote_savings(trial, base));
+  auto worse = trial;
+  worse.work += 100.;
+  CHECK_FALSE(prefer_remote_savings(worse, base));
+  worse = trial;
+  worse.remote[1] += 1.;
+  CHECK_FALSE(prefer_remote_savings(worse, base));
+  worse = trial;
+  worse.movement[0] += .1;
+  CHECK_FALSE(prefer_remote_savings(worse, base));
+  worse = trial;
+  worse.remote[0] = 3.;
+  CHECK_FALSE(prefer_remote_savings(worse, base));
+  trial.remote[0] = .25;
+  base.remote[0] = .5;
+  CHECK_FALSE(prefer_remote_savings(trial, base));
+}
+
+TEST_CASE("Pipeline choice counts useful successors per rank, not global state size",
+          "[planner][workspace-choice]") {
+  using compqsim::schedule_cost::PipelineReuse;
+  using compqsim::schedule_cost::Cost;
+  PipelineReuse reuse;
+  // Many tiny groups and many isolated runs both fail to hide a handoff.
+  reuse.observe(1024., 1024., 2.);
+  reuse.observe(512., 1., 64.);
+  CHECK(reuse.transitions == 0.);
+  reuse.observe(32., 2., 8.);
+  CHECK(reuse.transitions == 16.);
+  Cost single, dual;
+  single.work = 2000.;
+  dual.work = 100.;
+  CHECK_FALSE(reuse.worthwhile(single, dual, 8.));
+  reuse.observe(2., 2., 8.);
+  CHECK(reuse.worthwhile(single, dual, 8.));
+  // A wide peak can erase the exact same useful overlap.
+  CHECK_FALSE(reuse.worthwhile(single, dual, 128.));
+  for (unsigned k : {0u, 1u}) {
+    dual.movement[k] = 1.;
+    CHECK_FALSE(reuse.worthwhile(single, dual, 8.));
+    dual.movement[k] = 0.;
+  }
+}
+
 TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") {
   using compqsim::schedule_cost::pipeline_cost;
   CHECK(pipeline_cost(1, 2, 10, 8, true) == 20);
@@ -642,6 +759,56 @@ TEST_CASE("Unaffordable cuts do not prune admissible multi-stage plans", "[plann
 }
 
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Final native cut only uses a second bank for sustained overlap",
+          "[planner][workspace-choice]") {
+  using compqsim::WorkspaceMode;
+  const auto choose = [](unsigned n, unsigned width, unsigned ranks, unsigned actual) {
+    CircuitBuilder cb(n);
+    for (unsigned layer = 0; layer < 3; ++layer)
+      for (unsigned q = 0; q < n; ++q) cb.ry(.27, q);
+    const auto circuit = cb.build();
+    Options options;
+    options.group_qubits = width;
+    auto p = compqsim::schedule_cost::select(circuit, options, ranks, {60ull << 30, 32, 16});
+    compqsim::validate_plan_against_circuit(circuit, p);
+    REQUIRE(p.config.group_qubits == width);
+    REQUIRE(compqsim::workspace_shape(p).qubits == actual);
+    return p.config.workspace;
+  };
+  // Same qubits, different per-rank opportunities and scratch costs.
+  CHECK(choose(32, 22, 2, 22) == WorkspaceMode::kSingle);
+  CHECK(choose(32, 24, 2, 24) == WorkspaceMode::kPipeline);
+  // A 30-bit cap gives a 28-bit bank here. More ranks split the
+  // same groups into shorter local runs, so the decision can change.
+  CHECK(choose(32, 30, 2, 28) == WorkspaceMode::kPipeline);
+  CHECK(choose(32, 30, 4, 28) == WorkspaceMode::kSingle);
+}
+
+TEST_CASE("Compact codec scratch requires small support at every stage", "[planner][compact]") {
+  using compqsim::schedule_cost::select;
+  Options o;
+  o.group_qubits = 22;
+  const auto choose = [&](const compqsim::Circuit& c) {
+    return select(c, o, 1, {8ull << 30, 32});
+  };
+  const auto small = CircuitBuilder(28).h(0).h(1).h(2).build();
+  const auto p = choose(small);
+  REQUIRE(p.config.workspace == compqsim::WorkspaceMode::kSingle);
+  CHECK(p.config.codec_batch_cap == 8);
+  CHECK(choose(CircuitBuilder(28).h(0).h(1).h(2).h(3).build()).config.codec_batch_cap == 0);
+
+  // Expand and uncompute. Even though the final state is |0>, an earlier
+  // stage must persist a wide superposition.
+  CircuitBuilder cb(28);
+  for (unsigned q = 0; q < 28; ++q) cb.h(q);
+  for (unsigned q = 0; q < 28; ++q) cb.h(q);
+  const auto expanded = choose(cb.build());
+  REQUIRE(expanded.stages.size() > 1);
+  CHECK(expanded.config.codec_batch_cap == 0);
+  o.fidelity_error_budget = 0.;
+  CHECK(choose(small).config.codec_batch_cap == 0);
+}
+
 TEST_CASE("Tight scratch and exact persistence use one shared scheduling decision", "[planner]") {
   CircuitBuilder cb(24);
   cb.h(0);
@@ -1515,3 +1682,74 @@ TEST_CASE("schedule_cost::select handles wide native blocks and tight device bud
   }
 }
 #endif
+
+TEST_CASE("Parity orientation preserves P and RZ phases and respects closed runs",
+          "[planner][parity-orientation]") {
+  using compqsim::orient_parity_phases;
+  for (bool rz : {false, true}) {
+    CircuitBuilder cb(4, 1);
+    cb.cnot(0, 3);
+    if (rz) cb.rz(.73, 3);
+    else cb.p(-.51, 3);
+    cb.cnot(0, 3).barrier({0, 3}).measure(3, 0);
+    auto c = cb.build();
+    c.global_phase = .32;
+    auto alt = orient_parity_phases(c, 2);
+    REQUIRE(alt);
+    CHECK(alt->global_phase == c.global_phase);
+    CHECK(alt->readout.at(0).qubit == 3);
+    CHECK(alt->barriers.at(0).before_op_index == 3);
+    CHECK(alt->ops.at(0).qubits.at(1) == 0);
+    CHECK(c.ops.at(0).qubits.at(1) == 3);
+    for (unsigned bits = 0; bits < 16; ++bits) {
+      unsigned state = bits;
+      std::complex<double> phase{1., 0.};
+      for (const auto& op : alt->ops) {
+        const auto bit = (state >> op.qubits.at(0)) & 1u;
+        if (op.type == GateType::CX) state ^= bit << op.qubits.at(1);
+        else phase *= bit ? compqsim::diagonal_factor_hi(op) : compqsim::diagonal_factor_lo(op);
+      }
+      const auto parity = (bits ^ (bits >> 3)) & 1u;
+      const double angle = rz ? .73 * (double(parity) - .5) : -.51 * parity;
+      CHECK(state == bits);
+      CHECK(std::abs(phase - std::polar(1., angle)) < 1.e-14);
+    }
+  }
+  const auto fence = CircuitBuilder(4).cnot(0, 3).barrier({3}).p(.3, 3).cnot(0, 3).build();
+  const auto wrong = CircuitBuilder(4).cnot(0, 3).p(.3, 0).cnot(0, 3).build();
+  const auto open = CircuitBuilder(4).cnot(0, 3).rz(.3, 3).cnot(1, 3).build();
+  const auto mixed = CircuitBuilder(4).cnot(0, 3).rx(.3, 3).cnot(0, 3).build();
+  const auto local = CircuitBuilder(4).cnot(3, 0).p(.3, 0).cnot(3, 0).build();
+  for (const auto* c : {&fence, &wrong, &open, &mixed, &local})
+    CHECK_FALSE(orient_parity_phases(*c, 2));
+}
+
+TEST_CASE("Parity orientation requires fewer stages and savings without extra traffic or scratch",
+          "[planner][parity-orientation]") {
+  using namespace compqsim::schedule_cost;
+  ExecutionPlan base;
+  base.layout = compqsim::StateLayout(32, 16);
+  base.config.workspace = compqsim::WorkspaceMode::kSingle;
+  base.stages.resize(2);
+  base.stages[0].inner.resize(8);
+  auto trial = base;
+  Cost before, after;
+  before.work = 100.;
+  after.work = 80.;
+  CHECK_FALSE(prefer_orientation(trial, after, base, before));
+  trial.stages.pop_back();
+  CHECK(prefer_orientation(trial, after, base, before));
+  after.work = 97.;
+  CHECK_FALSE(prefer_orientation(trial, after, base, before));
+  after.work = 80.;
+  after.movement[0] = .01;
+  CHECK_FALSE(prefer_orientation(trial, after, base, before));
+  after.movement[0] = 0.;
+  after.exchange[1] = .01;
+  CHECK_FALSE(prefer_orientation(trial, after, base, before));
+  after.exchange[1] = 0.;
+  trial.config.workspace = compqsim::WorkspaceMode::kPipeline;
+  CHECK_FALSE(prefer_orientation(trial, after, base, before));
+  trial.stages[0].inner.resize(7);
+  CHECK(prefer_orientation(trial, after, base, before));
+}

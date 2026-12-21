@@ -74,7 +74,8 @@
       if (structure_capacity_)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
             structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay,
-            static_cast<unsigned>(block_amplitudes_), workspace_layout_);
+            static_cast<unsigned>(block_amplitudes_), workspace_layout_,
+            workspace_layout_ == WorkspaceLayout::kAoS);
       staging_ = std::make_unique<PinnedStaging>(context_planning::staging_slot_bytes(raw_block_bytes_), stream_);
       orbit_alias_trial_.reserve(profile.alias_slots, profile.alias_blocks,
                                  static_cast<std::size_t>(block_amplitudes_),

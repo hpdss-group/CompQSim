@@ -14,6 +14,7 @@
 #include "memory/memory_manager.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/group_operation.hpp"
+#include "runtime/reload_group.hpp"
 
 namespace {
 
@@ -201,3 +202,74 @@ TEST_CASE("GroupOperation leaves begin_group rollback to the execution context",
   CHECK(fake.synchronize_calls >= 1);  // Release drains before unwinding
 }
 #endif
+
+TEST_CASE("Mixed alias reload transforms only the decoded prefix", "[group-operation][alias]") {
+  using compqsim::BlockId;
+  using compqsim::compression::OrbitAliasParams;
+  using compqsim::compression::Representation;
+  struct Context : FakeContext {
+    CompressedBlock owner;
+    std::vector<std::size_t> offers;
+    std::vector<BlockId> decoded;
+    std::vector<std::pair<std::uint64_t, unsigned>> phases;
+    std::size_t orbit_alias_batch_width() const override { return 5; }
+    const CompressedBlock* remote_alias_owner(BlockId id) const override {
+      return id == owner.id ? &owner : nullptr;
+    }
+    std::size_t reload_group_native(std::uint64_t rank, const CompressedBlock* const* blocks,
+                                    std::size_t n) override {
+      CHECK(rank == decoded.size());
+      offers.push_back(n);
+      const auto used = n > 2 ? 2u : n;
+      for (std::size_t i = 0; i < used; ++i) decoded.push_back(blocks[i]->id);
+      return used;
+    }
+    void apply_orbit_alias(std::uint64_t rank, const OrbitAliasParams& params) override {
+      CHECK(rank < decoded.size());
+      phases.emplace_back(rank, params.phase);
+      if (params.phase == 0) {
+        CHECK(params.local_xor == 0);
+        CHECK(params.parity == 0);
+      }
+    }
+  } ctx;
+  ctx.owner.id = 7;
+  ctx.owner.meta.representation = Representation::kQuantized;
+  CompressedBlock a, b, c, d, e;
+  for (auto* block : {&ctx.owner, &a, &b, &c, &d, &e}) block->meta.amplitude_count = 16;
+  a.id = 0; b.id = 1; c.id = 2; d.id = 3; e.id = 4;
+  a.meta.representation = c.meta.representation = Representation::kAlias;
+  a.meta.params = OrbitAliasParams{7, 1, 3, 1};
+  c.meta.params = OrbitAliasParams{7, 2, 4, 3};
+  b.meta.representation = d.meta.representation = Representation::kQuantized;
+  e.meta.representation = Representation::kReal;
+  const auto ids = compqsim::submit_group_reload(ctx, {&a, &b, &c, &d, &e}, nullptr);
+  CHECK(ids == std::vector<BlockId>{0, 1, 2, 3, 4});
+  CHECK(ctx.offers == std::vector<std::size_t>{4, 2, 1});
+  CHECK(ctx.decoded == std::vector<BlockId>{7, 1, 7, 3, 4});
+  using Turns = std::vector<std::pair<std::uint64_t, unsigned>>;
+  CHECK(ctx.phases == Turns{{0, 1}, {1, 0}, {2, 3}, {3, 0}});
+
+  Context ordinary;
+  ordinary.owner.meta.amplitude_count = ctx.owner.meta.amplitude_count;
+  ordinary.owner.id = ctx.owner.id;
+  ordinary.owner.meta.representation = ctx.owner.meta.representation;
+  compqsim::submit_group_reload(ordinary, {&b, &a, &d, &c}, nullptr);
+  CHECK(ordinary.offers == std::vector<std::size_t>{4, 2});
+  CHECK(ordinary.decoded == std::vector<BlockId>{1, 7, 3, 7});
+  CHECK(ordinary.phases == Turns{{1, 1}, {3, 3}});
+
+  // The first accepted prefix ends immediately before the alias.
+  Context deferred;
+  deferred.owner.meta.amplitude_count = ctx.owner.meta.amplitude_count;
+  deferred.owner.id = ctx.owner.id;
+  deferred.owner.meta.representation = ctx.owner.meta.representation;
+  compqsim::submit_group_reload(deferred, {&b, &d, &a, &b}, nullptr);
+  CHECK(deferred.offers == std::vector<std::size_t>{4, 2});
+  CHECK(deferred.decoded == std::vector<BlockId>{1, 3, 7, 1});
+  CHECK(deferred.phases == Turns{{2, 1}, {3, 0}});
+
+  // A cached owner in a mixed batch still has to match the logical block.
+  ctx.owner.meta.amplitude_count = 8;
+  CHECK_THROWS_AS(compqsim::submit_group_reload(ctx, {&b, &a}, nullptr), std::invalid_argument);
+}

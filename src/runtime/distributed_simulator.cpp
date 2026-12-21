@@ -49,7 +49,7 @@
 #include "runtime/window_admission.hpp"
 #include "runtime/window_driver.hpp"
 #if COMPQSIM_HAS_HIP
-#include "runtime/schedule_cost.hpp"
+#include "runtime/parity_selection.hpp"
 #endif
 
 namespace compqsim {
@@ -330,7 +330,13 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     if (limits && first_bad >= ranks) {
       try {
         limits->usable = first_bad - ranks;
-        execution_plan = schedule_cost::select(*effective_circuit, options, R, *limits);
+        std::optional<Circuit> reoriented;
+        execution_plan = schedule_cost::select_native(
+            *effective_circuit, options, R, *limits, reoriented);
+        if (reoriented) {
+          simplified_circuit = std::move(*reoriented);
+          effective_circuit = &*simplified_circuit;
+        }
         check_plan();
       } catch (const std::exception& e) {
         startup_error = e.what();

@@ -642,6 +642,37 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
 #endif
 }
 
+TEST_CASE("Sparse batch preserves scalar results, query order, duplicates and last block cache",
+          "[dist][query][parallel-read]") {
+  const auto w = world();
+  CircuitBuilder cb(10);
+  for (unsigned q = 0; q < 10; ++q) cb.h(q).p(.11 * (q + 1), q);
+  auto c = cb.build();
+  c.global_phase = -.412;
+  for (bool quota : {false, true}) {
+    Options o;
+    o.codec = "raw";
+    o.block_qubits = 4;
+    o.group_qubits = 6;
+    if (quota && w.rank == 0) o.device_memory_budget_mb = 4096;
+    auto result = compqsim::simulate(c, o);
+    const auto first = result.amplitude(7);
+    for (const auto& indices : {std::vector<std::uint64_t>{963, 7, 18, 17, 7, 525, 30, 18, 169},
+                                std::vector<std::uint64_t>{7, 17, 22, 523, 524, 534, 963, 964},
+                                std::vector<std::uint64_t>{9, 8, 9, 7}}) {
+      const auto out = result.amplitudes(indices);
+      REQUIRE(out.size() == indices.size());
+      for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto expected = result.amplitude(indices[i]);
+        CHECK(out[i] == expected);
+        CHECK(std::signbit(out[i].real()) == std::signbit(expected.real()));
+        CHECK(std::signbit(out[i].imag()) == std::signbit(expected.imag()));
+      }
+    }
+    CHECK(result.amplitude(7) == first);
+  }
+}
+
 TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
   // Result 查询边界(普通构建可见;越界/重复 z qubit 由实现抛
   // std::invalid_argument,空批次为合法空结果)。

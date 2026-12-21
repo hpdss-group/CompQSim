@@ -904,6 +904,28 @@ TEST_CASE("ipc scratch admission is per-round and budgets are caller-scoped",
   fx.fake->meta_peak_b = {};
 }
 
+TEST_CASE("A repeated multi-slot packet reuses an idle page with headroom",
+          "[memory][contract][packet-reuse]") {
+  Fixture fx(kAutoTotal);
+  auto& m = fx.mgr;
+  const auto before = m.device_meters(kDev).device_pool_allocs;
+  for (int pass = 0; pass < 4; ++pass) {
+    {
+      HandleGuard a(m, m.try_allocate_device(256 * KIB, kDev, 0, 4));
+      HandleGuard b(m, m.try_allocate_device(256 * KIB, kDev, 0, 3));
+      REQUIRE_FALSE(a.handle.null());
+      REQUIRE_FALSE(b.handle.null());
+      CHECK(m.device_occupied_bytes(kDev) == MIB);
+      CHECK(m.reclaimable_bytes(kDev) == 0);
+    }
+    CHECK(m.reclaimable_bytes(kDev) == MIB);
+    CHECK(m.device_meters(kDev).device_pool_allocs == before + 1);
+    fx.check_identity();
+  }
+  CHECK(m.reclaim_device_idle(kDev) == MIB);
+  CHECK(m.device_occupied_bytes(kDev) == 0);
+}
+
 // P1 回归(混合长度顺序):准入按 Raw 上界(512K×2)计价整页可回收字节;
 // 实际先小后大(256K→512K)不得因小包借用页内段钉住整页而令大包溢出。
 // 未发布页段不借用,小包经回收整页后精确分配,大包在余量内续配。

@@ -369,11 +369,19 @@ void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
     descriptors[i] = {static_cast<const byte*>(item.device_payload), item.meta->payload_len,
         float(std::get<compression::RealParams>(item.meta->params).error_bound), item.output};
   }
-  pinned::check(hipMemcpyAsync(p.reload.data, descriptors, count * sizeof(Reload),
-                              hipMemcpyHostToDevice, queue));
   pinned::check(hipMemsetAsync(p.failures.data, 0, sizeof(unsigned), queue));
-  real::decode_real_aos(p.reload.data, count, p.failures.data, queue, g, p.layout_,
-                        p.decode_chunks.data, p.decode_packets.data);
+  if (count == 1 && p.layout_ == WorkspaceLayout::kAoS && g.amplitudes == (1u << 16)) {
+    // Reuse the b=16 resident decoder for single-block queries. A by-value
+    // descriptor avoids a separate upload and directory parsing launch.
+    real::RealBatch batch{};
+    batch.items[0] = descriptors[0];
+    real::decode_real_resident(batch, count, p.failures.data, queue, g);
+  } else {
+    pinned::check(hipMemcpyAsync(p.reload.data, descriptors, count * sizeof(Reload),
+                                hipMemcpyHostToDevice, queue));
+    real::decode_real_aos(p.reload.data, count, p.failures.data, queue, g, p.layout_,
+                          p.decode_chunks.data, p.decode_packets.data);
+  }
   unsigned failures = 0;
   pinned::check(hipMemcpyAsync(&failures, p.failures.data,
                               sizeof(unsigned), hipMemcpyDeviceToHost, queue));

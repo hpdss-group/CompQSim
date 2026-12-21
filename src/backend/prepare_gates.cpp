@@ -42,6 +42,19 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
     case GateType::SWAP:
       return;  // 置换类：无系数
     case GateType::U3: {
+      // Exact H and X in U3 notation. Keep the gate and its phase, without
+      // introducing sin(pi) residues into otherwise sparse states.
+      if (params[1] == 0.0 && params[2] == frontend::kPi) {
+        if (params[0] == frontend::kPi / 2.0) {
+          const double h = 1.0 / std::sqrt(2.0);
+          store_matrix(g, C(h), C(h), C(h), C(-h));
+          return;
+        }
+        if (params[0] == frontend::kPi) {
+          store_matrix(g, C(0.0), C(1.0), C(1.0), C(0.0));
+          return;
+        }
+      }
       const double c = std::cos(params[0] / 2.0);
       const double s = std::sin(params[0] / 2.0);
       store_matrix(g, C(c, 0.0), -std::polar(1.0, params[2]) * s,

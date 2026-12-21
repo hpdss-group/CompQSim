@@ -127,6 +127,26 @@ TEST_CASE("Fusion traffic follows mask capacity across wide workspaces",
   CHECK(traffic(ladder, 33) == 10);
 }
 
+TEST_CASE("Adjacent XOR gates preserve a closed phase suffix", "[hip][executor][fusion]") {
+  test::HipContext context;
+  using G = GateType;
+  const auto check = [&](const std::vector<GateOp>& ops, std::uint64_t traffic) {
+    const auto prepared = prepare_gates(ops, 4);
+    CHECK(backend::hip::fused_gate_traffic(prepared.data(), prepared.size(), 4) == traffic);
+    compare(4, ops, context.stream());
+    compare(4, ops, context.stream(), true, 8);
+  };
+  const auto a = gate(G::CX, {0, 3});
+  const auto b = gate(G::CX, {1, 2});
+  const auto c = gate(G::CX, {0, 2});
+  const auto rz = gate(G::RZ, {2});
+  // A single CX costs half a pass. The closed parity phases share one full pass.
+  check({a, b, rz, b}, 6);
+  check({a, b, rz, b, c, rz, c}, 6);
+  // With no closing CX the leading X and CX must still fuse (one pass + half a P).
+  check({gate(G::X, {0}), b, gate(G::P, {2})}, 6);
+}
+
 TEST_CASE("Workspace scales preserve outer phases and their FP32 rounding",
           "[hip][executor][scale]") {
   test::HipContext context;

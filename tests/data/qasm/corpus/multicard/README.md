@@ -2,7 +2,7 @@
 
 Source: the reviewer's isolated validation session on HPDPS-6 (2026-12-14),
 produced by `compqsim_reference_export` from the committed qasm files. The
-qasm, hints and reference metadata (`*.ref-info`) are committed; the FP64
+qasm and reference metadata (`*.ref-info`) are committed; the FP64
 reference payloads (`*.ref`) are not (4–64 MiB each). Regenerate them with:
 
     compqsim_reference_export --qasm <file>.qasm --out <file>.ref
@@ -16,7 +16,7 @@ circuit changed; investigate instead of accepting a different oracle.
 | `h17/h18/h19.qasm` | 17/18/19q all-H | analytic all-H states; bpg 1/2/4 |
 | `low.qasm` | 18q, H on 16 qubits | zero-block + interleaved path |
 | `real.qasm` | 20q RY + X | Real-projection trigger |
-| `phase.qasm`, `phase.hints` | 20q | Phase-template trigger (hints use a 28-bit mask with zero high bits) |
+| `phase.qasm` | 20q | separable-phase circuit; circuit-derived Product prior trigger (no hint file) |
 | `alias.qasm` | 20q H + CX + X | Orbit-alias trigger |
 | `sparse.qasm` | 20q, 4 H | sparse-template trigger |
 | `flat.qasm` | 20q, shifted RY | flat/constant-template trigger |

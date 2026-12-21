@@ -1,7 +1,7 @@
 // HipExecutionContext 分节片段:生命周期、双工作区选择、块上传/解码、原生重载与门应用缩放。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
-                      const std::vector<compression::TemplateHintRecipe>& template_hints,
+                      const std::vector<StageProductPrior>& stage_priors,
                       const compression::RuntimeSwitches& runtime_switches,
                       std::size_t rank_count = 1)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
@@ -67,13 +67,12 @@
                             batch_width_, dither_key_replay_));
         verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
         // A single full-width group can hide lazy queue setup behind its gates.
-        // A known phase template can bypass the workers entirely.
-        prime_workers_ = width && geometry.workspace.max_groups == 1 &&
-                         (template_hints.empty() || template_hints.front().terms.empty());
+        prime_workers_ = width && geometry.workspace.max_groups == 1;
       }
+      prior_accounting_bytes_ = profile.prior_host_bytes;
       if (structure_capacity_)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
-            structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay,
+            structure_capacity_, stream_, stage_priors, runtime_switches.dither_key_replay,
             static_cast<unsigned>(block_amplitudes_), workspace_layout_);
       staging_ = std::make_unique<PinnedStaging>(context_planning::staging_slot_bytes(raw_block_bytes_), stream_);
       orbit_alias_trial_.reserve(profile.alias_slots, profile.alias_blocks,
@@ -270,7 +269,18 @@
         compression::is_native_structure_path(blocks[0]->meta.representation);
     const auto packet_codec = structure ? blocks[0]->meta.representation
         : compression::representation_for_options_codec(options_.codec);
-    while (count < limit && blocks[count]->meta.representation == packet_codec) ++count;
+    // Template packets (exact structural and lossy product) share one
+    // decoder and one batch; Real packets batch only with Real.
+    const bool template_run =
+        compression::is_template_representation(blocks[0]->meta.representation);
+    const bool real_run = compression::is_real_representation(blocks[0]->meta.representation);
+    while (count < limit &&
+           ((template_run &&
+             compression::is_template_representation(blocks[count]->meta.representation)) ||
+            (real_run && compression::is_real_representation(blocks[count]->meta.representation)) ||
+            (!template_run && !real_run &&
+             blocks[count]->meta.representation == packet_codec)))
+      ++count;
     if (!count) return 0;
     // Batch by subpacket count, not logical blocks: one wide generic block
     // (chunk_count >= 2, e.g. the single b=21 block at width 1) already
@@ -326,7 +336,8 @@
       const compression::CompressedBlock* block;
       backend::hip::ComplexView view;
     };
-    std::vector<Pending> structure_items;
+    std::vector<Pending> template_items;
+    std::vector<Pending> real_items;
     std::vector<Pending> planar_items;
     std::vector<Pending> raw_items;
     for (const auto& [block, view] : items) {
@@ -352,8 +363,15 @@
         continue;
       }
       ensure_payload_codec(block->meta);
-      (compression::is_native_structure_path(rep) ? structure_items : planar_items)
-          .push_back({block, view});
+      // Real and template packets go through different decoders; they
+      // must never share a batch dispatched on its first item.
+      if (compression::is_real_representation(rep)) {
+        real_items.push_back({block, view});
+      } else if (compression::is_template_representation(rep)) {
+        template_items.push_back({block, view});
+      } else {
+        planar_items.push_back({block, view});
+      }
     }
     const auto io_blocks = static_cast<std::size_t>(std::max<std::uint64_t>(
         1, codecs_.capacity() / std::max<std::uint64_t>(raw_block_bytes_, 1)));
@@ -396,10 +414,11 @@
         begin += count;
       }
     };
-    if (!structure_items.empty()) {
+    for (auto* bucket : {&template_items, &real_items}) {
+      if (bucket->empty()) continue;
       if (!structure_codec_)
         throw std::invalid_argument("compqsim: native structure reload needs its runtime");
-      decode_bucket(structure_items,
+      decode_bucket(*bucket,
                     structure_capacity_ ? structure_capacity_ : io_blocks, true);
     }
     if (!planar_items.empty()) {
@@ -483,7 +502,7 @@
       }
       if (block.payload.tier != MemoryTier::kDevice) break;
       if (meta.representation != compression::Representation::kQuantized) {
-        if (!structure_codec_ || !compression::is_real_representation(meta.representation)) break;
+        if (!structure_codec_ || !compression::is_native_structure_path(meta.representation)) break;
         clear_status = true;
       }
       validate_upload(ranks ? ranks[count] : first_rank + count, meta, meta.payload_len);
@@ -513,7 +532,8 @@
     const auto launch_width = std::min(batch_width_, native::batch_max_packets);
     native::ResidentBatch batch;
     backend::hip::NativeDecodeItem real[native::batch_max_packets];
-    unsigned n = 0, r = 0;
+    backend::hip::NativeDecodeItem tmpl[native::batch_max_packets];
+    unsigned n = 0, r = 0, t = 0;
     auto submit = [&] {
       native::submit_resident(batch, n, static_cast<int>(raw_block_bytes_),
                               reinterpret_cast<float*>(slot_view(0).aos), scratch, reported, queue);
@@ -527,8 +547,15 @@
       reported += r;
       r = 0;
     };
+    auto submit_template = [&] {
+      structure_codec_->enqueue_template(tmpl, t, reinterpret_cast<unsigned*>(reported), queue);
+      record_batch_width(t, t);
+      reported += t;
+      t = 0;
+    };
     if (clear_status)
-      hip_check(hipMemsetAsync(reported, 0, count * sizeof(int), queue), "clear resident status");
+      hip_check(hipMemsetAsync(reported + begin, 0, (count - begin) * sizeof(int), queue),
+                "clear resident status");
     reported += begin;
     const auto end = released ? released : count;
     std::size_t zeros = 0;
@@ -546,9 +573,12 @@
       }
       const auto* data = static_cast<const unsigned char*>(manager.device_read(block.payload));
       const auto slot = ranks ? ranks[i] : first_rank + i;
-      if (block.meta.representation != compression::Representation::kQuantized) {
+      if (compression::is_real_representation(block.meta.representation)) {
         real[r++] = {&block.meta, data, slot_view(slot)};
         if (r == launch_width) submit_real();
+      } else if (compression::is_template_representation(block.meta.representation)) {
+        tmpl[t++] = {&block.meta, data, slot_view(slot)};
+        if (t == launch_width) submit_template();
       } else {
         batch.packets.data[n] = data;
         batch.packets.ranks[n] = slot;
@@ -560,6 +590,7 @@
     }
     if (n) submit();
     if (r) submit_real();
+    if (t) submit_template();
     stats_.native_batched_reload_streams += end - begin - zeros;
     if (complete) {
       if (released) refill_.issued = end;
@@ -627,7 +658,7 @@
     const auto classify = [&](const compression::BlockMeta& meta) -> Kind {
       if (meta.representation == compqsim::compression::Representation::kQuantized) return pfpl;
       if (compression::is_real_representation(meta.representation)) return real;
-      if (meta.representation == compqsim::compression::Representation::kStructural) return pattern;
+      if (compression::is_template_representation(meta.representation)) return pattern;
       return scalar;
     };
     const auto capacity = [&](Kind kind) { return kind == pfpl ? batch_width_ : structure_capacity_; };

@@ -4,10 +4,10 @@
 // 模板可产生 Zero/Structural)。后端只提供候选事实(精确报价 + 预览质量矩)
 // 并执行选中的来源;会话按计划只为实际需要的槽位准备编码包。
 //
-// 结构候选只在精确重建时成立(Commit 1 准入),其预览恒等矩必然通过
-// 逐槽规范,但仍须参与整窗聚合(预算分配以整窗计)。窗口失败处理是
-// 固定阶梯:首选 → Real 替换 Generic → Raw;胜出的精确结构槽位在
-// 回退中保持不变。不做剪枝、修复或组合搜索。
+// 结构候选在精确重建时以恒等矩成立;有损 Product 以实测矩经单块预
+// 准入后发布,仍须参与整窗聚合(预算分配以整窗计)。窗口失败处理是
+// 固定阶梯:首选 → 有损特殊候选(Real/有损 Product)替换 Generic → Raw;
+// 胜出的精确结构与全零槽位在回退中保持不变。不做剪枝、修复或组合搜索。
 #pragma once
 
 #include <cstdint>
@@ -25,7 +25,7 @@ namespace compqsim::compression {
 // 逐槽来源:下一步从哪里取得结果(与最终 BlockMeta.representation 分离)。
 enum class SlotSource : std::uint8_t {
   kZero,      // 结构后端确认的全零块(模板零矩;取结构包的 Zero 结果)
-  kTemplate,  // 模板后端(Constant/Sparse/Phase,精确准入)
+  kTemplate,  // 模板后端(Constant/Sparse/Product;表示区分精确与有损)
   kReal,      // 结构后端的实数投影编码(有损)
   kPlanar,    // Planar Generic 已备包(最终表示可为 Zero/Quantized/Raw)
   kRaw,       // 显式精确 Raw 独立编码(阶梯末级)
@@ -110,7 +110,7 @@ inline std::optional<unified_window::Moments> aggregate_sources(
 
 }  // namespace detail
 
-// 首选计划(不做整窗认证):全零直接 kZero;结构精确字节严格小于 Generic
+// 首选计划(不做整窗认证):全零直接 kZero;特殊事实精确字节严格小于 Generic
 // 可证明下界直接采用(无需备 Generic);Generic 已备包时按精确字节比较
 // (相等优先 Generic);其余标记 need_generic(会话按掩码准备后重算)。
 // 无结构候选且 Generic 未备包同样标记 need_generic;绝不以预测报价冒充下界。
@@ -173,8 +173,9 @@ inline std::optional<unified_window::Moments> certify_sources(
   return aggregate;
 }
 
-// Raw 末级(固定变换,不做认证):胜出的 Zero/Template 槽保持原来源,
-// 其余槽位(含败给 Generic 的结构候选槽)转 Raw;全零事实槽保持 kZero。
+// Raw 末级(固定变换,不做认证):胜出的精确 Template/Zero 槽保持原来源,
+// 其余槽位(含败给 Generic 的结构候选槽与有损特殊候选)转 Raw;全零事实
+// 槽保持 kZero。来源本身不证明精确:模板槽须按事实表示的精确性判定。
 // Raw 无预览矩,最终以写回实测矩整窗结算一次。
 inline WindowPlan raw_fallback_plan(const std::vector<SlotCandidates>& slots,
                                     const std::vector<SlotSource>& chosen) {
@@ -187,7 +188,10 @@ inline WindowPlan raw_fallback_plan(const std::vector<SlotCandidates>& slots,
         i < chosen.size() ? chosen[i] : SlotSource::kRaw;
     const bool zero_fact = slots[i].structure &&
                            slots[i].structure->source == SlotSource::kZero;
-    if (held == SlotSource::kZero || held == SlotSource::kTemplate || zero_fact) {
+    const bool exact_template =
+        held == SlotSource::kTemplate && slots[i].structure &&
+        exactness(slots[i].structure->representation) == Exactness::kExact;
+    if (held == SlotSource::kZero || exact_template || zero_fact) {
       plan.sources[i] = zero_fact && held != SlotSource::kTemplate
                             ? SlotSource::kZero
                             : held;
@@ -198,24 +202,16 @@ inline WindowPlan raw_fallback_plan(const std::vector<SlotCandidates>& slots,
   return plan;
 }
 
-// 纯 Real 窗口:每槽都有结构事实且来源仅 kReal/kZero,至少一个 kReal。
-// 会话据此跳过首轮 Generic 备包直接认证(认证失败仍走 Real→Generic 阶梯)。
-inline bool pure_real_window(const std::vector<SlotCandidates>& slots) noexcept {
-  bool has_real = false;
-  for (const auto& slot : slots) {
-    if (!slot.structure) return false;
-    if (slot.structure->source == SlotSource::kReal) {
-      has_real = true;
-    } else if (slot.structure->source != SlotSource::kZero) {
-      return false;
-    }
-  }
-  return has_real;
-}
-
-inline bool plan_needs_generic(const WindowPlan& plan) noexcept {
-  for (char need : plan.need_generic)
-    if (need) return true;
+// 首轮是否需要准备 Generic:只有 Real 享受未比价先认证的例外。任一
+// 标记 need_generic 且首选来源不是 kReal 的槽位(无特殊事实、模板或
+// 其他来源)就触发按完整 need_generic 掩码备包;全部待比价槽位均为
+// Real(或无待备槽位)时跳过首轮 Generic 直接认证。本判据只用于首轮
+// 备包决策,不用于认证失败后的补备;调用方须保证此时尚无已备 Generic
+// 且已发布的特殊事实均带有效报价与预览(缺失是契约错误)。
+inline bool first_round_needs_generic(const WindowPlan& plan) noexcept {
+  for (std::size_t i = 0; i < plan.need_generic.size(); ++i)
+    if (plan.need_generic[i] && plan.sources[i] != SlotSource::kReal)
+      return true;
   return false;
 }
 
@@ -225,23 +221,42 @@ inline bool plan_uses_source(const WindowPlan& plan, SlotSource source) noexcept
   return false;
 }
 
-// 首选为 Real 的槽位是否都已备好 Generic 包(阶梯 b 复用判定)。
-inline bool real_slots_generic_prepared(const std::vector<SlotCandidates>& slots,
-                                        const std::vector<SlotSource>& sources) noexcept {
+// 被选中的有损特殊候选:来源为结构后端(Real/Template)且事实表示按
+// exactness 为有损。精确性以事实表示为准,不从来源推断——Real 产出的
+// 精确 Zero 事实不按有损替换,模板来源的有损 Product 必须替换。
+inline bool selected_lossy_special(const SlotCandidates& slot, SlotSource source) noexcept {
+  if (source != SlotSource::kReal && source != SlotSource::kTemplate) return false;
+  return slot.structure &&
+         exactness(slot.structure->representation) == Exactness::kLossy;
+}
+
+inline bool plan_uses_lossy_special(const std::vector<SlotCandidates>& slots,
+                                    const std::vector<SlotSource>& sources) noexcept {
   if (slots.size() != sources.size()) return false;
   for (std::size_t i = 0; i < slots.size(); ++i)
-    if (sources[i] == SlotSource::kReal && !slots[i].generic_prepared()) return false;
+    if (selected_lossy_special(slots[i], sources[i])) return true;
+  return false;
+}
+
+// 首选有损特殊槽位是否都已备好 Generic 包(阶梯 b 复用判定)。
+inline bool lossy_special_slots_generic_prepared(
+    const std::vector<SlotCandidates>& slots,
+    const std::vector<SlotSource>& sources) noexcept {
+  if (slots.size() != sources.size()) return false;
+  for (std::size_t i = 0; i < slots.size(); ++i)
+    if (selected_lossy_special(slots[i], sources[i]) && !slots[i].generic_prepared())
+      return false;
   return true;
 }
 
-// 阶梯 b 的尝试计划:Real 槽转 Planar;重备换了全部 Generic 事实
+// 阶梯 b 的尝试计划:有损特殊槽转 Planar;重备换了全部 Generic 事实
 // (新随机抽取),故所有 Planar 槽的期望字节须从当前事实刷新(stale 报价
 // 会与写回核对冲突),缺事实记 0 并在认证时因无预览落空。预览不沿用。
-inline WindowPlan real_to_generic_attempt(const WindowPlan& plan,
-                                          const std::vector<SlotCandidates>& slots) {
+inline WindowPlan lossy_special_to_generic_attempt(
+    const WindowPlan& plan, const std::vector<SlotCandidates>& slots) {
   WindowPlan attempt = plan;
   for (std::size_t i = 0; i < attempt.sources.size(); ++i)
-    if (attempt.sources[i] == SlotSource::kReal)
+    if (i < slots.size() && selected_lossy_special(slots[i], attempt.sources[i]))
       attempt.sources[i] = SlotSource::kPlanar;
   for (std::size_t i = 0; i < attempt.sources.size() && i < slots.size(); ++i) {
     if (attempt.sources[i] != SlotSource::kPlanar) continue;

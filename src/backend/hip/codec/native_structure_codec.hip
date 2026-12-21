@@ -63,6 +63,24 @@ compression::BlockQuality quality(Initial input) {
   return out;
 }
 
+// The single proposal-acceptance rule shared by Real candidates and
+// lossy Product candidates: both map their measured moments into the
+// same guarded window check against the same current offer. Callers
+// must have checked the nonfinite flag of the raw input separately;
+// here a flagged or non-finite moment set never accepts.
+bool unified_proposal_accepts(const compression::QualityMoments& m,
+                              NativeStructureCodec::Offer offer) {
+  if (!(m.n > 0. && m.o > 0.) || m.nonfinite || !std::isfinite(m.d_re) ||
+      !std::isfinite(m.d_im))
+    return false;
+  compression::unified_window::Moments u;
+  u.n = m.n;
+  u.q = m.o;
+  u.error = m.e;
+  return compression::unified_window::guarded_proposal_accepts(
+      u, offer.credit, offer.residual_cap, nullptr, offer.bound);
+}
+
 namespace real_codec {
 double real_residual_allowance(NativeStructureCodec::Offer offer,double n) {
   return double(compression::unified_window::allowance(offer.residual_cap,n,offer.credit));
@@ -84,10 +102,9 @@ bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer o
 }
 
 bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
-  if (!std::isfinite(m.m.mr) || !std::isfinite(m.m.mi)) return false;
-  // Use the same outward-rounded residual and incoming credit as the stage.
-  return m.n>0. && m.m.q>0. && compression::unified_window::guarded_proposal_accepts(
-      {m.n,m.m.q,m.m.e},offer.credit,offer.residual_cap,nullptr,offer.bound);
+  // Same outward-rounded residual and incoming credit as the stage,
+  // through the shared moment-mapping entry (no copied formula).
+  return unified_proposal_accepts({m.n, m.m.q, m.m.mr, m.m.mi, m.m.e, 0}, offer);
 }
 }
 
@@ -120,7 +137,7 @@ struct NativeStructureCodec::Impl {
   unsigned encode_blocks_=0;
   Initial screen_input_{};  // whole-window screen aggregate (Real probe pitch)
   // Per-block screen rows and Real nominations from the shared probe:
-  // hints never gate these (they only nominate Phase template fits).
+  // Product priors never gate these (they only nominate Product fits).
   std::vector<pattern::BlockFeatures> features_;
   std::vector<NativeInputStats> scanned_;
   bool scanned_contiguous_aos_ = false;
@@ -128,11 +145,11 @@ struct NativeStructureCodec::Impl {
 };
 
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
-                                           std::vector<compression::TemplateHintRecipe> template_hints,
+                                           std::vector<StageProductPrior> stage_priors,
                                            bool dither_key_replay,unsigned amplitudes,
                                            WorkspaceLayout layout)
     : impl_(std::make_unique<Impl>(capacity,stream,dither_key_replay,amplitudes,layout)) {
-  impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(template_hints),
+  impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(stage_priors),
                                                     amplitudes,layout);
 }
 NativeStructureCodec::~NativeStructureCodec()=default;
@@ -154,6 +171,7 @@ void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
   p.offer=offer;
   p.templates->stage=stage;
+  p.templates->offer=offer;
   p.prekey_route.reset();
 }
 
@@ -175,8 +193,7 @@ std::optional<PlanarEncodeResult> NativeStructureCodec::template_fact(
   return p.templates->preview(unsigned(index));
 }
 
-std::vector<char> NativeStructureCodec::nominate_real(
-    const std::vector<char>* eligible) {
+std::vector<char> NativeStructureCodec::nominate_real() {
   auto& p=*impl_;
   std::vector<char> selected(p.encode_blocks_, 0);
   if (!p.encode_source_ || !p.prekey_route.can_quote() ||
@@ -190,8 +207,7 @@ std::vector<char> NativeStructureCodec::nominate_real(
   for (unsigned i=0;i<p.encode_blocks_;++i) {
     const bool ok = i<p.features_.size() && !p.templates->candidate(i) &&
         p.features_[i].finite && p.features_[i].active_components && p.features_[i].is_real &&
-        p.features_[i].norm>0. && std::isfinite(p.features_[i].norm) &&
-        (!eligible || (i<eligible->size() && (*eligible)[i]));
+        p.features_[i].norm>0. && std::isfinite(p.features_[i].norm);
     mask[i]=char(ok);
     any = any || ok;
   }
@@ -299,11 +315,10 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views,
   p.encode_source_=source;
   p.encode_blocks_=blocks;
   // The shared screen always runs: it produces the per-block rows both
-  // routes nominate from. A phase hint only adds Phase fits inside
-  // propose(); it must not disable the screen or the Real nomination
-  // (previously any hint skipped this whole block, so a non-matching
-  // hint silently closed the Real route). Real probing itself is
-  // deferred to nominate_real(), after template nomination, and reads
+  // routes nominate from. The stage Product prior only adds Product
+  // fits inside propose(); it must not disable the screen or the Real
+  // nomination. Real probing itself is deferred to nominate_real(),
+  // after template nomination, and reads
   // the route's own energy buffer (never a template-owned scratch the
   // proposal kernels overwrite).
   auto screened=p.prekey_route.screen(source, blocks, contiguous ? consecutive : 0);
@@ -343,6 +358,14 @@ void NativeStructureCodec::enqueue_real(const NativeDecodeItem* items, std::size
   real_codec::enqueue_real(p.real_workspace, items, static_cast<unsigned>(count), failures, queue);
 }
 
+void NativeStructureCodec::enqueue_template(const NativeDecodeItem* items, std::size_t count,
+                                            unsigned* reported, hipStream_t queue) {
+  auto& p = *impl_;
+  if (!count || count > p.count || !reported)
+    throw std::invalid_argument("compqsim: invalid structure codec reload batch");
+  p.templates->enqueue_template(items, count, reported, queue);
+}
+
 std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const BlockId* ids) {
   auto& p=*impl_;
   if (!p.encode_source_) return std::nullopt;
@@ -358,24 +381,31 @@ const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {
 void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t count) {
   auto& p=*impl_;
   if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid structure codec reload batch");
-  if (compression::is_real_representation(items[0].meta->representation)) {
+  const bool real_batch = compression::is_real_representation(items[0].meta->representation);
+  const bool template_batch = compression::is_template_representation(items[0].meta->representation);
+  if (!real_batch && !template_batch)
+    throw std::invalid_argument("compqsim: unsupported structure codec reload");
+  // One decoder per batch: mixing Real and template items behind a
+  // first-item dispatch would silently misdecode the tail.
+  for (std::size_t i = 1; i < count; ++i) {
+    if (compression::is_real_representation(items[i].meta->representation) != real_batch ||
+        compression::is_template_representation(items[i].meta->representation) != template_batch)
+      throw std::invalid_argument("compqsim: mixed structure codec reload batch");
+  }
+  if (real_batch) {
     real_codec::decode(p.real_workspace, items, unsigned(count));
     return;
   }
-  if (items[0].meta->representation == compression::Representation::kStructural) {
-    p.templates->decode(items,count);
-    return;
-  }
-  throw std::invalid_argument("compqsim: unsupported structure codec reload");
+  p.templates->decode(items,count);
 }
 
-void NativeStructureCodec::configure_budget_route_window(long double direction) {
-  impl_->prekey_route.stock_affine_direction=direction;
-}
-
-void NativeStructureCodec::configure_real_residual(long double cap, long double credit) {
-  impl_->offer.residual_cap=cap;
+void NativeStructureCodec::configure_window_budget(long double direction,
+                                                   long double stage_gain_cap,
+                                                   long double credit) {
+  impl_->offer.residual_cap=stage_gain_cap;
   impl_->offer.credit=credit;
+  impl_->prekey_route.stock_affine_direction=direction;
+  impl_->templates->offer=impl_->offer;
 }
 
 void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint64_t amplitudes) {

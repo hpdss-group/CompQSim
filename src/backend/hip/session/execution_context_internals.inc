@@ -217,7 +217,7 @@
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
            std::uint64_t(resident_status_.capacity()) * sizeof(int) +
            refill_.inputs.capacity() * sizeof(const compression::CompressedBlock*) +
-           quality_state_.host_bytes() + orbit_alias_trial_.host_bytes() +
+           quality_state_.host_bytes() + orbit_alias_trial_.host_bytes() + prior_accounting_bytes_ +
            (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(
                                  structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
   }
@@ -348,6 +348,7 @@
   // erasure of other owners; entries are erased only after their last read.
   std::unordered_map<BlockId, compression::CompressedBlock> remote_alias_owners_;
   std::size_t structure_capacity_ = 0;
+  std::uint64_t prior_accounting_bytes_ = 0;
   std::size_t batch_width_ = 0;
   bool pace_encode_ = false;
   bool prime_workers_ = false;

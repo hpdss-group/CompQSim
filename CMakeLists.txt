@@ -100,6 +100,7 @@ set(COMPQSIM_CORE_SOURCES
   src/planner/circuit_simplifier.cpp
   src/planner/gate_semantics.cpp
   src/planner/plan_validation.cpp
+  src/planner/product_prior.cpp
   src/planner/planner.cpp
   src/runtime/device_binding.cpp
   src/runtime/plan_digest.cpp
@@ -449,6 +450,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/options_tests.cpp
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
+    tests/unit/product_prior_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
     tests/unit/source_retirement_tests.cpp

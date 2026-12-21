@@ -10,11 +10,11 @@
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
-| AoS-only v3 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |
+| AoS-only v5 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |
 | 数值界与阶段 `Bmax` 矩阵、20/30/40 MiB 内存单调性 | `numeric_bound_tests`、`memory_device_tests` |
-| 启动失败全体一致可达 + 会话复用、Raw/Native 混用、hints 内容不一致 | `dist_exec_np2` 的 startup 负例、`collective_probe_tests` |
+| 启动失败全体一致可达 + 会话复用、Raw/Native 混用、预算/准入参与不一致 | `dist_exec_np2` 的 startup 负例、`collective_probe_tests` |
 | 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
-| Phase 模板解析相位与 hints 几何约束 | `dist_exec_np*` 的 phase-template 用例 |
+| 电路先验 Product 传播（17 门/随机电路 FP64 核对）与单项拟合/有损准入/残差直测、驻留模板异步重载 | `product_prior_tests`、`hip_codec_operators`（structure/product 用例）、`dist_exec_np*` 的 phase 电路用例 |
 | >28q 解析参考（GHZ/Clifford 与均匀态） | `dist_exec_np1` 的 30q analytic 用例 |
 | 同卡配对 Alias（任意块宽/布局，np1/2/4，精确复用+解码后 GPU 实测+整组信用、全局表与远程 owner 退休/复用）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例、`orbit_alias_trial` 设备用例 |
 | 20q 多卡验收流程（synth b16/g18、np1/2/4、两种策略、30 次） | `benchmark/circuit/scripts/multicard_acceptance.py` |
@@ -22,7 +22,7 @@
 
 ## 多卡压缩分支（feat/multicard-compression）
 
-- 风险→测试：AoS-only v3/子包目录 → `tests/unit/wire_format_tests.cpp` 的
+- 风险→测试：AoS-only v5/子包目录 → `tests/unit/wire_format_tests.cpp` 的
   b>16 目录/边界拒绝与 `tests/hip/planar_codec_tests.cpp` 的 b<16、SoA、
   b>16 多子包往返；几何能力矩阵与启动拒绝 → `dist_exec_np2` startup 负例；
   数值界/阶段上界 → `tests/unit/numeric_bound_tests.cpp`（含 >25,000 组合）；

@@ -577,10 +577,12 @@ TEST_CASE("orbit alias does not depend on SWAP/CZ spelling at b=12",
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
 TEST_CASE("real projection fires at every accepted block width and layout",
           "[simulate][public][geometry][real]") {
-  // RY product state on 20 qubits: dense, purely real amplitudes that are
-  // neither constant nor sparse, so the structure route must commit Real
-  // packets at the actual block geometry. Before generalization only
-  // b=16+AoS produced them.
+  // RY product state on 20 qubits plus a closing CZ(0,1): dense, purely
+  // real amplitudes that are neither constant nor sparse. The free-bit
+  // CZ dependency revokes the stage Product prior (without it the
+  // separable RY state would legitimately publish Product packets),
+  // so the structure route must commit Real packets at the actual
+  // block geometry. Before generalization only b=16+AoS produced them.
   const double pi = std::acos(-1.0);
   std::vector<double> angles(20);
   CircuitBuilder builder(20);
@@ -588,11 +590,13 @@ TEST_CASE("real projection fires at every accepted block width and layout",
     angles[q] = pi * (0.37 + 0.017 * double(q));
     builder.ry(angles[q], q);
   }
+  builder.cz(0, 1);
   const Circuit circuit = builder.build();
   const auto expected = [&](std::uint64_t index) {
     double value = 1.0;
     for (std::uint32_t q = 0; q < 20; ++q)
       value *= ((index >> q) & 1u) ? std::sin(angles[q] / 2) : std::cos(angles[q] / 2);
+    if ((index & 1u) && (index & 2u)) value = -value;  // closing CZ(0,1)
     return value;
   };
   for (std::uint32_t b = 12; b <= 18; ++b) {
@@ -713,10 +717,12 @@ TEST_CASE("generic b=22 keeps a dense pure imaginary state end to end",
 TEST_CASE("mixed window keeps the template block at b=12 end to end",
           "[simulate][public][geometry][batched]") {
   // H^13 then RY(q12) then CZ(q12,q0): block 0 (q12=0) is an exact
-  // constant, block 1 carries the CZ sign pattern. Per-block nomination
-  // must keep block 0 on the template route while block 1 takes a
-  // generic/real route, instead of losing the template candidate for
-  // the whole window. Amplitudes pin both reloads analytically.
+  // constant, block 1 carries the CZ sign pattern as a single-bit
+  // product factor. Per-block nomination must keep block 0 on the
+  // template route and publish block 1 through the circuit-derived
+  // Product prior (its cross-boundary CZ sign specializes per block),
+  // instead of losing the template candidate for the whole window.
+  // Amplitudes pin both reloads analytically.
   const double theta = 0.7;
   CircuitBuilder builder(13);
   for (unsigned q = 0; q < 13; ++q) builder.h(q);
@@ -746,9 +752,8 @@ TEST_CASE("mixed window keeps the template block at b=12 end to end",
     auto result = compqsim::simulate(circuit, options);
     const auto storage = result.storage_summary();
     REQUIRE(storage.block_count == 2);
-    CHECK(storage.template_blocks >= 1);
+    CHECK(storage.template_blocks == 2);
     CHECK(storage.alias_blocks == 0);
-    CHECK(storage.generic_blocks + storage.real_blocks >= 1);
     CHECK(storage.zero_blocks == 0);
     const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
     for (const std::uint64_t index :
@@ -818,6 +823,10 @@ TEST_CASE("orbit alias runs at the widest native block width",
   options.fidelity_error_budget = 1e-3;
   options.block_qubits = 28;
   options.group_qubits = 29;
+  // Pin the fixed widest geometry: a nonzero host budget disables the
+  // adaptive planner, which would otherwise legitimately choose a
+  // narrower width where both blocks are constant templates.
+  options.host_memory_budget_mb = 65536;
   auto result = compqsim::simulate(circuit, options);
   const auto storage = result.storage_summary();
   REQUIRE(storage.block_count == 2);

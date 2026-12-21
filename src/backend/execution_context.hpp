@@ -36,6 +36,7 @@
 #include "compression/numeric_bound.hpp"
 #include "core/schedule_math.hpp"
 #include "planner/execution_plan.hpp"
+#include "planner/product_prior.hpp"
 #include "backend/native_plan_limits.hpp"
 
 namespace compqsim {
@@ -214,7 +215,7 @@ class ExecutionContext : public QueryContext {
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
-    const std::vector<compression::TemplateHintRecipe>& template_hints,
+    const std::vector<StageProductPrior>& stage_priors,
     const compression::RuntimeSwitches& runtime_switches,
     std::size_t rank_count = 1);
 

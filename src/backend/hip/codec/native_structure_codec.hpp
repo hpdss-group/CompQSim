@@ -9,7 +9,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/hip/codec/native_codec_types.hpp"
-#include "compression/compression_env.hpp"
+#include "planner/product_prior.hpp"
 #include "compression/numeric_bound.hpp"
 #include "core/layout.hpp"
 
@@ -17,7 +17,7 @@ namespace compqsim::backend::hip {
 
 // Structure (template/real) geometry support is bounded by the wire
 // formats and subchunk staging: at least one 4096-scalar Real subchunk
-// and at most 2^28 amplitudes (u32 amplitude counts, 28 phase factors).
+// and at most 2^28 amplitudes (u32 amplitude counts, 28 product factors).
 // The block width itself is otherwise a runtime parameter everywhere.
 inline constexpr std::uint32_t kStructureMinAmplitudes = 4096;
 inline constexpr std::uint32_t kStructureMaxAmplitudes = 1u << 28;
@@ -36,7 +36,7 @@ class NativeStructureCodec {
   };
 
   NativeStructureCodec(std::size_t capacity, hipStream_t stream,
-                       std::vector<compression::TemplateHintRecipe> template_hints,
+                       std::vector<StageProductPrior> stage_priors,
                        bool dither_key_replay, unsigned amplitudes,
                        WorkspaceLayout layout);
   ~NativeStructureCodec();
@@ -60,9 +60,9 @@ class NativeStructureCodec {
       std::size_t consecutive = 0);
   // 未打包的模板候选事实(最终 meta + 精确字节 + 预览质量);无候选为 nullopt。
   std::optional<PlanarEncodeResult> template_fact(std::size_t index) const;
-  // Real 提名(模板提名之后):仅未命中模板的非零纯实槽有资格;eligible
-  // 为会话标记的待选槽位掩码(空指针表示全部),返回逐槽提名掩码。
-  std::vector<char> nominate_real(const std::vector<char>* eligible);
+  // Real 提名(模板提名之后):仅未命中模板的非零纯实槽有资格,按模板
+  // 引擎的已发布候选位与共享扫描行判定,返回逐槽提名掩码。
+  std::vector<char> nominate_real();
   // 按掩码打包已选模板候选(零候选不启动打包核,不改动未选槽结果)。
   void pack_templates(const std::vector<char>& mask);
   // 按掩码编码 Real 提名运行,返回逐槽可用性(编码不可行槽为 0)。
@@ -76,10 +76,18 @@ class NativeStructureCodec {
   // Queue a validated AoS resident Real decode batch on a caller stream.
   void enqueue_real(const NativeDecodeItem* items, std::size_t count,
                     unsigned* failures, hipStream_t queue);
+  // Queue a validated template reload batch on a caller stream; failures
+  // land in the caller's reported segment (one slot per submitted item).
+  void enqueue_template(const NativeDecodeItem* items, std::size_t count,
+                        unsigned* reported, hipStream_t queue);
   void decode(const NativeDecodeItem* items, std::size_t count);
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);
-  void configure_budget_route_window(long double direction);
-  void configure_real_residual(long double cap, long double credit);
+  // One window-budget installation (before generate_candidate): the
+  // affine route direction, the stage gain cap and the currently
+  // available ledger credit. The stage-configured dynamic NumericBound
+  // in the Offer is retained, not overwritten here.
+  void configure_window_budget(long double direction, long double stage_gain_cap,
+                               long double credit);
 
  private:
   void screen(const std::vector<ConstComplexView>& views, std::size_t consecutive);

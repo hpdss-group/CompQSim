@@ -138,6 +138,7 @@ void validate_block_meta(const BlockMeta& meta) {
     case Representation::kQuantized:
     case Representation::kReal:
     case Representation::kAlias:
+    case Representation::kLossyProduct:
       break;
     default:
       throw_invalid("unknown block representation");
@@ -164,11 +165,14 @@ void validate_block_meta(const BlockMeta& meta) {
       throw_invalid("invalid zero-block metadata");
     return;
   }
-  if (meta.representation == Representation::kStructural) {
+  if (is_template_representation(meta.representation)) {
+    const bool lossy_product = meta.representation == Representation::kLossyProduct;
     if (!template_wire::detail::valid_amplitude_count(meta.amplitude_count) ||
         !std::holds_alternative<StructuralParams>(meta.params) ||
         meta.payload_len < template_wire::kConstantPacketBytes ||
-        meta.payload_len > template_wire::phase_packet_bytes(2, meta.amplitude_count))
+        meta.payload_len > template_wire::max_template_packet_bytes(meta.amplitude_count) ||
+        (lossy_product &&
+         meta.payload_len != template_wire::product_packet_bytes(1, meta.amplitude_count)))
       throw_invalid("invalid template metadata");
     return;
   }
@@ -210,9 +214,12 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
   validate_block_meta(meta);
   if (length != meta.payload_len || (length && !payload))
     throw_invalid("invalid host block payload length or pointer");
-  if (meta.representation == Representation::kStructural) {
-    if (!template_wire::valid_packet(reinterpret_cast<const unsigned char*>(payload), length,
-                                    meta.amplitude_count))
+  if (is_template_representation(meta.representation)) {
+    template_wire::PacketView packet;
+    if (!template_wire::parse_packet(reinterpret_cast<const unsigned char*>(payload), length,
+                                    meta.amplitude_count, packet) ||
+        (meta.representation == Representation::kLossyProduct &&
+         packet.kind != template_wire::Kind::Product))
       throw_invalid("invalid template payload");
     return;
   }
@@ -229,7 +236,7 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
 }
 
 std::uint64_t max_encoded_bytes(Representation representation, std::uint32_t block_qubits) {
-  if (static_cast<std::uint8_t>(representation) > static_cast<std::uint8_t>(Representation::kAlias))
+  if (static_cast<std::uint8_t>(representation) > static_cast<std::uint8_t>(Representation::kLossyProduct))
     throw_invalid("max_encoded_bytes: unknown representation");
   if (block_qubits > 59) throw_invalid("block width exceeds byte-count range");
   if (representation == Representation::kAlias) return 0;  // Owner reference has no payload.

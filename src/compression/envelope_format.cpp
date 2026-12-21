@@ -23,6 +23,7 @@ std::uint8_t representation_to_code(Representation representation) {
     case Representation::kQuantized:
     case Representation::kReal:
     case Representation::kAlias:
+    case Representation::kLossyProduct:
       return static_cast<std::uint8_t>(representation);
   }
   throw_registry("unknown representation id " +
@@ -37,6 +38,7 @@ Representation representation_from_code(std::uint8_t code) {
     case static_cast<std::uint8_t>(Representation::kQuantized): return Representation::kQuantized;
     case static_cast<std::uint8_t>(Representation::kReal): return Representation::kReal;
     case static_cast<std::uint8_t>(Representation::kAlias): return Representation::kAlias;
+    case static_cast<std::uint8_t>(Representation::kLossyProduct): return Representation::kLossyProduct;
     default:
       throw_registry("unknown representation code " + std::to_string(static_cast<int>(code)));
   }
@@ -72,6 +74,7 @@ std::size_t envelope_header_size(const BlockMeta& meta) {
     case Representation::kRaw:
     case Representation::kZero:
     case Representation::kStructural:
+    case Representation::kLossyProduct:
       return kEnvelopePrefixSize;
     case Representation::kQuantized:
     case Representation::kReal:

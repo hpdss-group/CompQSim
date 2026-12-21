@@ -38,6 +38,12 @@ ExecutionPlan workspace_plan() {
   Stage stage;
   stage.inner = {8, 9};
   plan.stages.push_back(stage);
+  // Hand-built plans carry aligned stage decisions (ExecutionPlan
+  // contract); alias mode is off for this raw-workspace fixture.
+  plan.config.alias_mode = AliasMode::kOff;
+  plan.stage_decisions.assign(plan.stages.size(), StageScheduleDecision{});
+  plan.stage_decisions[0].schedule.group_count = 1;
+  plan.stage_decisions[0].schedule.ranks = 1;
   return plan;
 }
 

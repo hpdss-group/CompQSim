@@ -1,4 +1,4 @@
-// 线格式 v4:块消息的显式序列化(AoS 单载荷;b>16 子包目录)。小端、版本化;
+// 线格式 v5:块消息的显式序列化(AoS 单载荷;b>16 子包目录)。小端、版本化;
 // 进程内 BlockMeta 原生对象不得直接充当协议,
 // 跨进程序列化只经本模块。聚合保持逻辑块边界(核心约定四):一条消息
 // 可含多块,块信封自描述,聚合不改变逻辑块大小、不重新压缩。
@@ -28,15 +28,15 @@ enum class MessageType : std::uint8_t {
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)
-constexpr std::uint16_t kWireVersion = 4;
+constexpr std::uint16_t kWireVersion = 5;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
-// IPC1 包头:固定 90 字节(magic u32, version u16, generation u64, handle 64B,
+// IPC 包头:固定 90 字节(magic u32, version u16, generation u64, handle 64B,
 // total_slab u64, count u32)。封包(mpi_exchange)与长度上界共用此定义,
 // 两套线格式不得各自维护包头尺寸。
 inline constexpr std::size_t kIpcPacketHeaderSize = 90;
-// IPC1 单条目最大额外开销:storage kind 1B + slab 偏移 8B(内联 Host 条目
+// IPC 单条目最大额外开销:storage kind 1B + slab 偏移 8B(内联 Host 条目
 // 以载荷字节取代偏移,上界取两者最大)。
 inline constexpr std::size_t kIpcEntryMaxOverheadBytes = 9;
 // 块信封前缀尺寸与 codec 注册表见 compression/envelope_format.hpp。
@@ -44,7 +44,7 @@ inline constexpr std::size_t kIpcEntryMaxOverheadBytes = 9;
 // 最大信封尺寸(别名表示:前缀 + 别名参数;其余表示皆不超过)。
 inline constexpr std::size_t kMaxEnvelopeBytes =
     compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
-// 窗口准入统一单块包开销上界(两线格式共用):IPC1 包头 + 最大信封 +
+// 窗口准入统一单块包开销上界(两线格式共用):IPC 包头 + 最大信封 +
 // IPC1 条目最大开销。按块全额计价包头是保守上界(实际每包一份),
 // 保证任意分包与混排下准入不低估收发缓冲;wire 格式的对应项
 // (消息头更小、无条目开销)由同一最大式覆盖。封包、消息上界校验与
@@ -57,7 +57,7 @@ inline constexpr std::size_t kPacketBlockOverheadBytes =
 std::uint64_t single_block_upper_bound(compression::Representation representation,
                                        std::uint32_t block_qubits);
 
-// IPC1 单块包上界 = IPC1 包头 + 信封 + 条目开销 + 同上载荷上界。同一目标
+// IPC1 单块包上界 = IPC 包头 + 信封 + 条目开销 + 同上载荷上界。同一目标
 // 混有 Device 与 Host 块时 Host 块也可能走 IPC1 内联封装,其长度必须由
 // 本式覆盖 —— 与 wire 上界共同决定消息上界。
 std::uint64_t ipc_single_block_upper_bound(compression::Representation representation,

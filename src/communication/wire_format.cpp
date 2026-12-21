@@ -64,7 +64,8 @@ std::pair<std::uint64_t, std::uint64_t> envelope_and_block_bound(
   const std::uint64_t envelope =
       representation == compqsim::compression::Representation::kAlias
           ? kMaxEnvelopeBytes
-          : (compression::is_lossy_representation(representation)
+          : (representation == compression::Representation::kQuantized ||
+                     representation == compression::Representation::kReal
                  ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
                  : compression::kEnvelopePrefixSize);
   return {envelope, block_bound};

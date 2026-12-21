@@ -1,5 +1,5 @@
 // 线格式共享编解码原语(仅供 src/communication 内部两个线格式实现
-// wire_format.cpp(v4)与 ipc_wire_format.cpp(IPC1)共用):显式小端
+// wire_format.cpp(v5)与 ipc_wire_format.cpp(IPC v2)共用):显式小端
 // 读写、块信封头写/读。此前两处逐行复制,任一信封字段变更须同步四处;
 // 现统一入口,错误前缀由调用方注入以保持各自诊断文案归属。
 #pragma once
@@ -145,7 +145,7 @@ inline compression::CompressedBlock read_block_envelope(Reader& r) {
   block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
   if (block.meta.representation == compression::Representation::kRaw) {
     block.meta.params = compression::RawParams{};
-  } else if (block.meta.representation == compression::Representation::kStructural) {
+  } else if (compression::is_template_representation(block.meta.representation)) {
     block.meta.params = compression::StructuralParams{};
   } else if (block.meta.representation == compression::Representation::kZero) {
     block.meta.params = compression::ZeroParams{};

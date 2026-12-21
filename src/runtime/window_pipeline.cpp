@@ -535,7 +535,7 @@ PrefetchController prefetch;
           if (block.meta.representation != compression::Representation::kZero &&
               (block.payload.tier != MemoryTier::kDevice ||
                (block.meta.representation != compression::Representation::kQuantized &&
-                !compression::is_real_representation(block.meta.representation))))
+                !compression::is_native_structure_path(block.meta.representation))))
             return;
           blocks.push_back(&block);
         }

@@ -1,12 +1,9 @@
-// Startup configuration validation: retired switches, boolean values, digest
-// stability and template-hint geometry checks.
+// Startup configuration validation: retired switches, boolean values and digest
+// stability.
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <string>
-#include <vector>
 
 #include "compression/compression_env.hpp"
 
@@ -123,118 +120,3 @@ TEST_CASE("experiment identity and MPI digest are separate projections of one ta
   }
 }
 
-TEST_CASE("template hints geometry is checked against the plan", "[env][hints]") {
-  const std::string path =
-      std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.hints";
-  // phase.qasm plan: four stages ending at ops 19, 21, 23, 25 (last_op).
-  const std::vector<std::size_t> cuts{19, 21, 23, 25};
-  const auto good = compqsim::compression::parse_template_hints(path, 20, cuts);
-  REQUIRE(good.ok);
-  CHECK(good.content_hash != 0);
-  CHECK(good.recipes.size() == cuts.size());
-  // Stage-count mismatch in both directions is rejected.
-  CHECK_FALSE(compqsim::compression::parse_template_hints(path, 20, {19, 21}).ok);
-  CHECK_FALSE(compqsim::compression::parse_template_hints(
-                  path, 20, {19, 21, 23, 25, 25})
-                  .ok);
-  // A cut that disagrees with the plan is rejected even with the right count.
-  CHECK_FALSE(compqsim::compression::parse_template_hints(
-                  path, 20, {18, 21, 23, 999999})
-                  .ok);
-  const auto missing = compqsim::compression::parse_template_hints(
-      path + ".missing", 20, cuts);
-  CHECK_FALSE(missing.ok);
-  const auto empty = compqsim::compression::parse_template_hints("", 20, {});
-  CHECK(empty.ok);
-  CHECK(empty.recipes.empty());
-}
-
-TEST_CASE("template hints accept 32-qubit masks without wide shifts", "[env][hints]") {
-  namespace fs = std::filesystem;
-  const auto path = fs::temp_directory_path() / "compqsim_hints_32.txt";
-  const auto write = [&path](const std::string& content) {
-    std::ofstream out(path);
-    REQUIRE(out.good());
-    out << content;
-    out.close();
-    REQUIRE(out.good());
-  };
-  // qubits=32, support uses bit 31 (legal in uint64_t, UB in uint32_t).
-  write("1 18 32 1 2147483648 2147483648 1 4294967296 0.125\n");
-  const auto wide = compqsim::compression::parse_template_hints(
-      path.string(), 32, {18});
-  // phase mask 2^32 is outside the 32-qubit space: rejected, not UB.
-  CHECK_FALSE(wide.ok);
-  write("1 18 32 1 2147483648 2147483648 1 2147483648 0.125\n");
-  const auto ok = compqsim::compression::parse_template_hints(path.string(), 32, {18});
-  REQUIRE(ok.ok);
-  REQUIRE(ok.recipes.size() == 1);
-  CHECK(ok.recipes[0].terms[0].support_mask == (std::uint64_t{1} << 31));
-
-  // 40-qubit recipes: bit 39 is legal, bit 40 is outside, and
-  // qubits=64 exceeds kMaxQubits.
-  write("1 18 40 1 549755813888 549755813888 1 549755813888 0.125\n");
-  const auto ok40 = compqsim::compression::parse_template_hints(path.string(), 40, {18});
-  REQUIRE(ok40.ok);
-  REQUIRE(ok40.recipes.size() == 1);
-  CHECK(ok40.recipes[0].terms[0].support_mask == (std::uint64_t{1} << 39));
-  write("1 18 40 1 1099511627776 1099511627776 1 1099511627776 0.125\n");
-  const auto wide40 = compqsim::compression::parse_template_hints(path.string(), 40, {18});
-  CHECK_FALSE(wide40.ok);
-  write("1 18 64 1 0 0 1 0 0.125\n");
-  const auto over63 =
-      compqsim::compression::parse_template_hints(path.string(), 40, {18});
-  CHECK_FALSE(over63.ok);
-
-  // A mask bit at or beyond the circuit width is rejected even when it fits
-  // the (larger) recipe qubit space: bit 20 does not exist in a 20-qubit
-  // circuit, and neither do support bits there.
-  write("1 19 28 1 0 0 1 1048576 0.125\n");
-  CHECK_FALSE(compqsim::compression::parse_template_hints(path.string(), 20, {19}).ok);
-  write("1 19 28 1 1048576 1048576 0\n");
-  CHECK_FALSE(compqsim::compression::parse_template_hints(path.string(), 20, {19}).ok);
-
-  // A trailing partial record is an error, not silent EOF.
-  write("1 19 28 1 0 0 1 1 0.125\n5 18\n");
-  CHECK_FALSE(compqsim::compression::parse_template_hints(path.string(), 20, {19}).ok);
-  write("1 19 28 1 0 0 1 1\n");
-  CHECK_FALSE(compqsim::compression::parse_template_hints(path.string(), 20, {19}).ok);
-  std::error_code ec;
-  fs::remove(path, ec);
-}
-
-TEST_CASE("template hints judge phase separability at the actual block width",
-          "[env][hints][geometry]") {
-  namespace fs = std::filesystem;
-  using compqsim::compression::parse_template_hints;
-  const auto path = fs::temp_directory_path() / "compqsim_hints_geometry.txt";
-  const auto write = [&path](const std::string& content) {
-    std::ofstream out(path);
-    REQUIRE(out.good());
-    out << content;
-    out.close();
-    REQUIRE(out.good());
-  };
-  const std::vector<std::size_t> cuts{19};
-  // b=12: bits 0 and 12 vary jointly only if the block is wider than 12;
-  // at the actual width bit 12 is a per-block sign and bit 0 is the sole
-  // free bit. The fixed low-16 check formerly rejected this legal hint.
-  write("1 19 20 1 0 0 1 4097 0.125\n");
-  CHECK(parse_template_hints(path.string(), 20, cuts, 12).ok);
-  CHECK(parse_template_hints(path.string(), 20, 12, cuts).ok);
-  CHECK_FALSE(parse_template_hints(path.string(), 20, cuts, 16).ok);
-  CHECK_FALSE(parse_template_hints(path.string(), 20, cuts).ok);
-  // Both bits above a b=12 block: no free bit at all, still legal.
-  write("1 19 20 1 0 0 1 12288 0.125\n");
-  CHECK(parse_template_hints(path.string(), 20, cuts, 12).ok);
-  // b=18: bits 16 and 17 are both free, which the fixed low-16 check used
-  // to pass (specialization then silently kept only the lowest bit).
-  write("1 19 20 1 0 0 1 196608 0.125\n");
-  CHECK_FALSE(parse_template_hints(path.string(), 20, cuts, 18).ok);
-  CHECK(parse_template_hints(path.string(), 20, cuts, 16).ok);
-  // Fixing bit 17 through the support mask leaves a single free bit.
-  write("1 19 20 1 131072 131072 1 196608 0.125\n");
-  CHECK(parse_template_hints(path.string(), 20, cuts, 18).ok);
-  std::error_code ec;
-  fs::remove(path, ec);
-}

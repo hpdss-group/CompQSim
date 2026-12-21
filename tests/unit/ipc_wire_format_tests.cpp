@@ -123,7 +123,7 @@ TEST_CASE("ipc1 malformed packets are rejected branch by branch", "[ipc1][wire]"
   expect_throw(bad_magic);
   // 坏版本(u16 @4)。
   auto bad_version = sample.bytes;
-  bad_version[4] = std::byte{2};
+  bad_version[4] = std::byte{1};  // retired IPC v1
   expect_throw(bad_version);
   // 截断的 inline 条目载荷。
   expect_throw(std::vector<std::byte>(sample.bytes.begin(), sample.bytes.end() - 4));

@@ -26,9 +26,10 @@ namespace compqsim {
 namespace compression {
 
 // 统一表示家族(封闭枚举;精确性是属性而非层级,见 exactness())。
-// Raw / Structural(Zero、Constant/Sparse/Phase)/ Quantized / Alias。
-// Structural 的 Constant/Sparse/Phase 子类由模板载荷头(kind 字节)区分;
-// Zero 无载荷。线格式 id 即枚举序(kFormatVersion=4 起,旧 v3 id 不再读取)。
+// Raw / Structural(Zero、Constant/Sparse/Product)/ Quantized / Alias。
+// Structural 的 Constant/Sparse/精确 Product 子类与有损 Product 由模板
+// 载荷头(kind 字节)+ 外层表示共同区分;Zero 无载荷。
+// 线格式 id 即枚举序(kLossyProduct=6 自 kFormatVersion=5 起;旧版本不读取)。
 enum class Representation : std::uint8_t {
   kRaw = 0,
   kZero = 1,
@@ -36,18 +37,20 @@ enum class Representation : std::uint8_t {
   kQuantized = 3,
   kReal = 4,
   kAlias = 5,
+  kLossyProduct = 6,
 };
 
-// 存储/精确性分组(非编解码路由):kStructural 含 Zero+Structural(精确
-// 结构侧),kQuantized 含 Quantized+Real(有损量化侧)。编解码路由谓词
-// 用 is_native_structure_path(Structural+Real),二者不可互换。
+// 存储分组(非编解码路由):kStructural 含 Zero+模板族(精确与有损
+// Product 同族),kQuantized 含 Quantized+Real。编解码路由谓词用
+// is_native_structure_path(模板族+Real),二者不可互换。
 enum class RepresentationFamily : std::uint8_t { kRaw, kStructural, kQuantized, kAlias };
 
 inline constexpr RepresentationFamily representation_family(Representation representation) noexcept {
   switch (representation) {
     case Representation::kRaw: return RepresentationFamily::kRaw;
     case Representation::kZero:
-    case Representation::kStructural: return RepresentationFamily::kStructural;
+    case Representation::kStructural:
+    case Representation::kLossyProduct: return RepresentationFamily::kStructural;
     case Representation::kQuantized:
     case Representation::kReal: return RepresentationFamily::kQuantized;
     case Representation::kAlias: return RepresentationFamily::kAlias;
@@ -55,8 +58,8 @@ inline constexpr RepresentationFamily representation_family(Representation repre
   return RepresentationFamily::kRaw;
 }
 
-// 精确性属性:Raw/Zero/Structural 精确重建;Quantized/Real 为有损量化
-// (误差界 >0);Alias 的精确性取决于 Owner(派生表示)。
+// 精确性属性:Raw/Zero/Structural 精确重建;Quantized/Real/LossyProduct
+// 为有损(误差界 >0 或实测矩非恒等);Alias 的精确性取决于 Owner。
 enum class Exactness : std::uint8_t { kExact, kLossy, kDerived };
 
 inline constexpr Exactness exactness(Representation representation) noexcept {
@@ -65,7 +68,8 @@ inline constexpr Exactness exactness(Representation representation) noexcept {
     case Representation::kZero:
     case Representation::kStructural: return Exactness::kExact;
     case Representation::kQuantized:
-    case Representation::kReal: return Exactness::kLossy;
+    case Representation::kReal:
+    case Representation::kLossyProduct: return Exactness::kLossy;
     case Representation::kAlias: return Exactness::kDerived;
   }
   return Exactness::kLossy;
@@ -75,10 +79,17 @@ inline constexpr bool is_real_representation(Representation representation) noex
   return representation == Representation::kReal;
 }
 
+// 模板族谓词:精确结构模板(Constant/Sparse/精确 Product)与有损 Product
+// 同属模板载荷,只是精确性不同;存储族与路由据此归类,不能再假设模板必精确。
+inline constexpr bool is_template_representation(Representation representation) noexcept {
+  return representation == Representation::kStructural ||
+         representation == Representation::kLossyProduct;
+}
+
 // 编解码路由谓词:NativeStructureCodec 路径(模板结构包 + 实数投影包)。
 // 与 representation_family 的存储分组不同维度(Zero 不在此列、Real 在此列)。
 inline constexpr bool is_native_structure_path(Representation representation) noexcept {
-  return representation == Representation::kStructural || is_real_representation(representation);
+  return is_template_representation(representation) || is_real_representation(representation);
 }
 
 // 诊断/统计用名称(非线格式契约;线格式只经 Representation 枚举序)。
@@ -90,6 +101,7 @@ inline constexpr const char* representation_name(Representation representation) 
     case Representation::kQuantized: return "native";
     case Representation::kReal: return "real_projection";
     case Representation::kAlias: return "orbit_alias";
+    case Representation::kLossyProduct: return "lossy_product";
   }
   return "unknown";
 }
@@ -97,14 +109,14 @@ inline constexpr const char* representation_name(Representation representation) 
 // Options.codec(公开配置字符串,仅 "native"/"raw")到表示的唯一映射。
 Representation representation_for_options_codec(std::string_view codec);
 
-// 当前编码格式版本(v4;v3 及更早块格式/线格式一律拒绝,不保留读取路径)。
-inline constexpr std::uint16_t kFormatVersion = 4;
+// 当前编码格式版本(v5;v4 及更早块格式/线格式一律拒绝,不保留读取路径)。
+inline constexpr std::uint16_t kFormatVersion = 5;
 
 // 表示私有参数(按表示解释的封闭变体;Raw 无参数)。
 struct RawParams {};
 
-// Structural(模板)参数:Constant/Sparse/Phase 子类在载荷头内区分,
-// 元数据侧无额外参数。
+// Structural(模板)参数:Constant/Sparse/Product 子类在载荷头内区分,
+// 元数据侧无额外参数(精确 Structural 与有损 LossyProduct 共用)。
 struct StructuralParams {};
 
 // Native AoS packets also encode one stream of 2N FP32 scalars. The
@@ -166,10 +178,10 @@ struct CompressedBlock {
 inline bool is_lossy_representation(Representation representation) noexcept {
   return exactness(representation) == Exactness::kLossy;
 }
-// 需要载荷编解码器的表示(非 Raw/Zero/Alias):Structural/Quantized/Real。
+// 需要载荷编解码器的表示(非 Raw/Zero/Alias):模板族/Quantized/Real。
 // 旧 is_lossy_codec 的路由用法由此承接;明确排除 Zero,载荷解码限制用它。
 inline constexpr bool is_encoded_payload_representation(Representation representation) noexcept {
-  return representation == Representation::kStructural ||
+  return is_template_representation(representation) ||
          representation == Representation::kQuantized ||
          representation == Representation::kReal;
 }

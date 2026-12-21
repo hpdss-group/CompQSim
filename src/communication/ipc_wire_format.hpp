@@ -1,4 +1,4 @@
-// IPC1 线格式(纯字节:节点内 GPU 直连交换的封包/解包与协议校验)。
+// IPC 线格式(v2)(纯字节:节点内 GPU 直连交换的封包/解包与协议校验)。
 // 从 mpi_exchange.cpp 抽离为无 MPI/无设备依赖模块,可在 CPU fast 档
 // 单测全部畸形包校验分支;字节布局与既有实现逐字节一致(协议不变)。
 // 载荷字节的解析停留在描述符层:分配、设备 scatter/gather 与远端
@@ -16,14 +16,14 @@ namespace compqsim {
 namespace communication {
 
 inline constexpr std::uint32_t kIpcWireMagic = 0x49504331;  // "IPC1" (little-endian)
-inline constexpr std::uint16_t kIpcWireVersion = 1;
+inline constexpr std::uint16_t kIpcWireVersion = 2;
 inline constexpr std::uint8_t kIpcKindEmpty = 0;
 inline constexpr std::uint8_t kIpcKindSlab = 1;
 inline constexpr std::uint8_t kIpcKindInlineHost = 2;
 
 inline std::uint64_t ipc_align16(std::uint64_t n) { return (n + 15ull) & ~15ull; }
 
-// 解包分发判据:缓冲至少 4 字节且魔数匹配(slab 包与普通 v4 包同 tag
+// 解包分发判据:缓冲至少 4 字节且魔数匹配(slab 包与普通 v5 包同 tag
 // 通道复用,靠魔数分流)。
 inline bool ipc_packet_magic_at(const std::byte* data, std::size_t len) {
   if (len < 4) return false;

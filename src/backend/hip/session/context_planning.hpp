@@ -35,6 +35,7 @@ struct ContextMemoryProfile {
   std::uint64_t diagnostic_device_bytes = 0;
   std::uint64_t alias_device_bytes = 0;
   std::uint64_t alias_host_bytes = 0;
+  std::uint64_t prior_host_bytes = 0;  // frozen stage product-prior table
   std::uint64_t alias_reload_bytes = 0;
   std::size_t alias_blocks = 0;       // 解码/快照存储容量(块数)
   std::size_t alias_slots = 0;        // 比较/测量元数据容量(最大组槽数)
@@ -47,7 +48,7 @@ struct ContextMemoryProfile {
   }
   std::uint64_t host_bytes() const {
     return pinned_host_bytes + codec_host_bytes + structure_host_bytes +
-           alias_host_bytes;
+           alias_host_bytes + prior_host_bytes;
   }
 };
 
@@ -139,6 +140,10 @@ inline ContextMemoryProfile estimate_context_profile(
     profile.structure_host_bytes =
         backend::hip::NativeStructureCodec::host_bytes(
             profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
+    // The frozen stage-prior table lives exactly as long as the
+    // structure codec, so it shares this block's condition.
+    profile.prior_host_bytes = stage_product_prior_accounting_bytes(
+        plan.stages.size(), geometry.block_qubits);
   }
   profile.pinned_host_bytes = staging_slot_bytes(raw_block_bytes) * 4;
   if (norm_audit) profile.diagnostic_device_bytes = kAuditMaxBlocks * sizeof(double);

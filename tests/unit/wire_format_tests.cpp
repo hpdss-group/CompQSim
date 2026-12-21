@@ -143,13 +143,14 @@ std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::Compressed
 
 }  // namespace
 
-TEST_CASE("active packet formats carry v4 wire ids and envelope sizes", "[wire]") {
-  // v4 ids are the Representation enum order; v3 ids (zero=6, template=10,
+TEST_CASE("active packet formats carry v5 wire ids and envelope sizes", "[wire]") {
+  // v5 ids are the Representation enum order; retired v3 ids (template=10,
   // real=11, alias=12) are retired and must be rejected below.
   constexpr struct { cf::Representation representation; std::uint8_t id; std::size_t bytes; } formats[] = {
       {cf::Representation::kRaw, 0, 20}, {cf::Representation::kZero, 1, 20},
       {cf::Representation::kStructural, 2, 20}, {cf::Representation::kQuantized, 3, 28},
-      {cf::Representation::kReal, 4, 28}, {cf::Representation::kAlias, 5, 41}};
+      {cf::Representation::kReal, 4, 28}, {cf::Representation::kAlias, 5, 41},
+      {cf::Representation::kLossyProduct, 6, 20}};
   cf::BlockMeta meta;
   for (const auto& format : formats) {
     CAPTURE(static_cast<int>(format.representation));
@@ -167,7 +168,7 @@ TEST_CASE("active packet formats carry v4 wire ids and envelope sizes", "[wire]"
 TEST_CASE("wire registry rejects retired v3 ids and unknown tags", "[wire]") {
   CHECK_THROWS_AS(cf::representation_to_code(static_cast<cf::Representation>(99)),
                   std::runtime_error);
-  for (const auto code : {6, 10, 11, 12, 99, 255})
+  for (const auto code : {7, 10, 11, 12, 99, 255})
     CHECK_THROWS_AS(cf::representation_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
 }
 

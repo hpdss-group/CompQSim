@@ -34,6 +34,7 @@
 #include "compqsim/execution_session.hpp"
 #include "planner/circuit_simplifier.hpp"
 #include "planner/planner.hpp"
+#include "planner/product_prior.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/memory_payload_port.hpp"
 #include "runtime/result_parts.hpp"
@@ -168,7 +169,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   const int R = info.size;
 
   // ---- 启动校验(所有 rank、Raw/Native 两路径一致执行)----
-  // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
+  // 任何可能因 rank 不同而失败的本地检查(配置/env/计划/支持矩阵)
   // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
   compression::CompressionEnvironmentDescription env;
@@ -182,7 +183,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   std::optional<NativePlanLimits> limits;
   bool adaptive_native = false;
 #endif
-  compression::TemplateHintsParse parsed_hints;
+  std::vector<StageProductPrior> product_priors;
   std::string startup_error;
   std::uint64_t startup_digest = 0;
   const auto check_plan = [&] {
@@ -190,16 +191,15 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         options, effective_circuit->num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != "raw")
+    if (options.codec != "raw") {
       orbit_masks = pauli_orbit::stage_masks(*effective_circuit, execution_plan);
-    std::vector<std::size_t> stage_cuts;
-    stage_cuts.reserve(execution_plan.stages.size());
-    for (const auto& stage : execution_plan.stages)
-      stage_cuts.push_back(stage.last_op);
-    parsed_hints = compression::parse_template_hints(
-        options.template_hints_path, circuit.num_qubits, stage_cuts,
-        execution_plan.layout.block_qubits);
-    if (!parsed_hints.ok) throw UniformConfigError(parsed_hints.error);
+      // Product priors are derived from the simplified circuit and the
+      // final plan, after fixed/adaptive plans converge here. Raw stages
+      // keep the exact bypass and need no prior.
+      product_priors = build_stage_product_priors(*effective_circuit, execution_plan);
+    } else {
+      product_priors.clear();
+    }
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
     // allocator uses, so a budget rejection is a clean collective config error.
@@ -238,8 +238,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 生成的 execution_plan 一同哈希,原始输入差异在摘要层不可见化简。
     startup_digest = compression::combine_startup_digest(
         compression::combine_startup_digest(
-            plan_fingerprint(circuit, execution_plan, options),
-            compression::combine_startup_digest(env.digest, parsed_hints.content_hash)),
+            plan_fingerprint(circuit, execution_plan, options), env.digest),
         admission_participates(options.window_host_budget_mb,
                                options.host_memory_budget_mb, kContractChecks)
             ? 1
@@ -258,21 +257,17 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 电路语义化简(纯 CPU 确定性预处理,各 rank 同输入必然同输出):
     // 化简保持 ops 长度/位置,执行计划、Alias 与验证统一消费化简电路;
     // 启动摘要仍哈希原始电路 + 由化简电路生成的计划,rank 间原始输入差异
-    // 不被化简掩盖。用户显式提供 template hints 时跳过化简:提示文件的
-    // stage_cuts 与实际执行计划严格绑定,化简改变的阶段边界不在首版重绑。
-    if (options.template_hints_path.empty()) {
-      simplified_circuit = simplify_circuit(circuit);
-      if (simplified_circuit) effective_circuit = &*simplified_circuit;
-    }
+    // 不被化简掩盖。Product 先验由化简电路与最终计划在 check_plan 内生成。
+    simplified_circuit = simplify_circuit(circuit);
+    if (simplified_circuit) effective_circuit = &*simplified_circuit;
 #if COMPQSIM_HAS_HIP
-    // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
+    // Bounded host windows use separate admission.
     adaptive_native =
         effective_circuit->num_qubits > kDefaultGroupQubits &&
         options.block_qubits < 29 && options.block_qubits <= effective_circuit->num_qubits &&
         options.codec == "native" &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
-        options.template_hints_path.empty() && !options.window_host_budget_mb &&
-        !options.host_memory_budget_mb;
+        !options.window_host_budget_mb && !options.host_memory_budget_mb;
     if (adaptive_native) {
       Options local = options;
       try {
@@ -434,7 +429,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::unique_ptr<ExecutionContext> context;
     std::string context_error;
     try {
-      context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
+      context = create_execution_context(effective, execution_plan, product_priors,
                                      runtime_switches, static_cast<std::size_t>(R));
     } catch (const std::exception& e) {
       context_error = e.what();

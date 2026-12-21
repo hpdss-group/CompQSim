@@ -51,9 +51,6 @@ struct Options {
   std::size_t aggregate_blocks = 256;
   std::uint64_t aggregate_bytes = std::uint64_t{16} << 20;  // 16 MiB
   std::size_t window_host_budget_mb = 0;
-  // Optional phase-template hints file. Empty = no logical template hints.
-  // The file content participates in the cross-rank startup digest.
-  std::string template_hints_path;
 
   double fidelity_target() const noexcept { return 1.0 - fidelity_error_budget; }
 

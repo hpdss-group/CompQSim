@@ -105,10 +105,8 @@ Circuit layered_random_circuit(std::size_t n, unsigned layers, unsigned seed) {
   return builder.build();
 }
 
-// simulate() 实际消费的电路:与生产入口一致的语义化简结果
-// (显式 template hints 时生产路径跳过化简)。
-Circuit effective_circuit(const Circuit& circuit, const Options& options) {
-  if (!options.template_hints_path.empty()) return circuit;
+// simulate() 实际消费的电路:与生产入口一致的语义化简结果。
+Circuit effective_circuit(const Circuit& circuit, const Options&) {
   const auto simplified = compqsim::simplify_circuit(circuit);
   return simplified ? *simplified : circuit;
 }
@@ -704,11 +702,12 @@ TEST_CASE("startup failures are collective and leave the session reusable",
     if (w.rank == 0) local.block_qubits = 64;
     expect_uniform(local, nullptr);
   }
-  // One rank is missing its hints file.
+  // One rank carries a different fidelity budget (plan fingerprint
+  // digest mismatch, coordinated before any collective execution).
   {
     Options local = base;
-    if (w.rank == 0) local.template_hints_path = "/definitely/missing-hints";
-    expect_uniform(local, "template hints");
+    if (w.rank == 0) local.fidelity_error_budget = base.fidelity_error_budget * 2;
+    expect_uniform(local, "digest mismatch");
   }
   // Raw and Native mixed across ranks (plan/config digest mismatch).
   {
@@ -716,24 +715,12 @@ TEST_CASE("startup failures are collective and leave the session reusable",
     local.codec = (w.rank % 2 == 0) ? "raw" : "native";
     expect_uniform(local, nullptr);
   }
-  // Same hints path string but different file content per process. Each process
-  // sees its own file through the per-process /proc/self/fd link.
+  // Window-host admission participation differs per rank (startup
+  // digest admission term mismatch).
   {
-    char template_path[] = "/tmp/compqsim_hint_XXXXXX";
-    const int fd = ::mkstemp(template_path);
-    REQUIRE(fd >= 0);
-    // One stage (cut = b + inner = 2 + 1); ranks differ only by a trailing
-    // space, so both files parse and the content hash must diverge.
-    const std::string content = (w.rank % 2 == 0) ? "1 3 8 0\n" : "1 3 8 0 \n";
-    REQUIRE(::write(fd, content.data(), content.size()) ==
-            static_cast<ssize_t>(content.size()));
-    ::lseek(fd, 0, SEEK_SET);
-    REQUIRE(::dup2(fd, 101) == 101);
-    ::close(fd);
     Options local = base;
-    local.template_hints_path = "/proc/self/fd/101";
+    local.window_host_budget_mb = (w.rank % 2 == 0) ? 1 : 0;
     expect_uniform(local, "digest mismatch");
-    ::unlink(template_path);
   }
   // The execution session stays reusable after all rejected startups.
   {
@@ -785,13 +772,14 @@ TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
 }
 
 
-TEST_CASE("phase hints admit no approximate template and tight budget preserves state",
-          "[dist][native][phase-template]") {
-  // Scheme B: the FP32 gate-produced phase state is not a bitwise
-  // exact Phase reconstruction, so the hints must not produce any
-  // (approximate) template packet. Analytic accuracy is instead
-  // governed by the fidelity budget, tightened here so the generic
-  // quantization error stays within the FP32 gate tolerance.
+TEST_CASE("phase circuit reproduces its analytic product state without hint files",
+          "[dist][native][product]") {
+  // The circuit-derived Product prior nominates this state; whether a
+  // given stage publishes an exact or admitted-lossy product packet or
+  // falls to the generic route is decided by the measured FP32
+  // reconstruction and the live window budget. Final template counts
+  // mix several template kinds and stage outcomes, so this test pins
+  // the analytic state (tight budget) rather than a packet count.
   const auto circuit = compqsim::load_qasm2(
       std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.qasm");
   Options options;
@@ -799,8 +787,6 @@ TEST_CASE("phase hints admit no approximate template and tight budget preserves 
   options.block_qubits = 16;
   options.group_qubits = 18;
   options.fidelity_error_budget = 1e-7;
-  options.template_hints_path =
-      std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.hints";
   auto result = compqsim::simulate(circuit, options);
   const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
   const double pi = std::acos(-1.0);
@@ -816,7 +802,24 @@ TEST_CASE("phase hints admit no approximate template and tight budget preserves 
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
   const auto storage = result.storage_summary();
   CHECK(storage.block_count == 16);
-  CHECK(storage.template_blocks == 0);
+
+  // Loose budget: the separable state has a present Product prior at
+  // every stage. FP32 gate products are not bitwise exact, so the fit
+  // cannot publish exact products; under this budget the measured
+  // moments are admitted and template packets (lossy products) are
+  // published without any external hint file.
+  Options loose = options;
+  loose.fidelity_error_budget = 1e-3;
+  auto loose_result = compqsim::simulate(circuit, loose);
+  const auto loose_storage = loose_result.storage_summary();
+  CHECK(loose_storage.block_count == 16);
+  CHECK(loose_storage.template_blocks > 0);
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last, last - 1}) {
+    CAPTURE(index);
+    const C expected = (index & 1u) ? expected1 : expected0;
+    CHECK(std::abs(loose_result.amplitude(index) - expected) <= 3e-3);
+  }
+  CHECK(std::abs(loose_result.norm() - 1.0) <= 1e-3);
 }
 
 
@@ -1266,7 +1269,10 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
     o.codec = "native";
     o.block_qubits = 16;
     o.group_qubits = 20;
-    scenarios.push_back({"real", compqsim::load_qasm2(dir + "real.qasm"), o, "real"});
+    // RY product state: separable, so the circuit-derived Product prior
+    // publishes first (exact or admitted lossy); Real no longer fires
+    // for this scenario under Design 2 ordering.
+    scenarios.push_back({"real", compqsim::load_qasm2(dir + "real.qasm"), o, "template"});
   }
   {
     Options o;

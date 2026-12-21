@@ -208,10 +208,10 @@ ContextMemoryEstimate estimate_context_memory(
 
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
-    const std::vector<compression::TemplateHintRecipe>& template_hints,
+    const std::vector<StageProductPrior>& stage_priors,
     const compression::RuntimeSwitches& runtime_switches, std::size_t rank_count) {
   return std::make_unique<HipExecutionContext>(
-      options, plan, template_hints, runtime_switches, rank_count);
+      options, plan, stage_priors, runtime_switches, rank_count);
 }
 
 std::unique_ptr<QueryContext> create_query_context(const Options& options,
@@ -219,7 +219,7 @@ std::unique_ptr<QueryContext> create_query_context(const Options& options,
   ExecutionPlan plan;
   plan.layout = layout;
   return std::make_unique<HipExecutionContext>(
-      options, plan, std::vector<compression::TemplateHintRecipe>{},
+      options, plan, std::vector<StageProductPrior>{},
       compression::RuntimeSwitches{});
 }
 

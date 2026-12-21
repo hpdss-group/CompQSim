@@ -823,7 +823,7 @@ StorageSummary SimulationResult::storage_summary() const {
       if (meta.representation == compqsim::compression::Representation::kRaw) add(counts[4], 1);
       else if (meta.representation == compqsim::compression::Representation::kZero) add(counts[5], 1);
       else if (meta.representation == compqsim::compression::Representation::kQuantized) add(counts[6], 1);
-      else if (meta.representation == compqsim::compression::Representation::kStructural) add(counts[7], 1);
+      else if (compression::is_template_representation(meta.representation)) add(counts[7], 1);
       else if (compression::is_real_representation(meta.representation)) add(counts[8], 1);
       else if (meta.representation == compqsim::compression::Representation::kAlias) add(counts[9], 1);
       else throw_invalid("storage_summary: unknown block codec");

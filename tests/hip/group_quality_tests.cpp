@@ -369,9 +369,35 @@ compqsim::CompressionStageConfig make_b16_config(double budget, std::uint64_t he
   return config;
 }
 
+compqsim::StageProductPrior coset_product_prior(unsigned bits, std::uint64_t support_mask,
+                                                 std::uint64_t support_value) {
+  compqsim::StageProductPrior prior;
+  prior.present = true;
+  prior.block_qubits = bits;
+  prior.support_mask = support_mask;
+  prior.support_value = support_value;
+  const std::uint64_t low = (std::uint64_t{1} << bits) - 1;
+  prior.free_mask = low & ~support_mask;
+  prior.bits.assign(bits, compqsim::ProductBitPrior{});
+  const std::complex<double> quarters[3] = {{0.0, 1.0}, {-1.0, 0.0}, {0.0, -1.0}};
+  for (unsigned bit = 0; bit < bits; ++bit) {
+    auto& row = prior.bits[bit];
+    row.valid = true;
+    if (support_mask & (std::uint64_t{1} << bit)) {
+      const bool value = (support_value & (std::uint64_t{1} << bit)) != 0;
+      row.a = value ? std::complex<double>{0.0, 0.0} : std::complex<double>{1.0, 0.0};
+      row.b = value ? std::complex<double>{1.0, 0.0} : std::complex<double>{0.0, 0.0};
+    } else {
+      row.a = {1.0, 0.0};
+      row.b = bit < 3 ? quarters[bit] : std::complex<double>{1.0, 0.0};
+    }
+  }
+  return prior;
+}
+
 std::unique_ptr<compqsim::ExecutionContext> make_b16_context(
     double budget, unsigned qubits, unsigned group_qubits,
-    std::vector<compqsim::compression::TemplateHintRecipe> hints = {}) {
+    std::vector<compqsim::StageProductPrior> hints = {}) {
   compqsim::Options options;
   options.device_id = 0;
   options.codec = "native";
@@ -397,7 +423,7 @@ void upload_raw_block(compqsim::ExecutionContext& context, std::uint64_t rank,
 
 std::vector<compqsim::StateAmplitude> phase_pattern(
     std::size_t n, long double tail_amplitude = 0.L) {
-  // Exact quarter-turn Phase sample (see structure_candidate_tests):
+  // Exact quarter-turn Product sample (see structure_candidate_tests):
   // rotations are sign/permutation only, so the packet decodes to
   // these values exactly. No renormalization (index ratios only).
   const auto quarter_turn = [](std::complex<float> v, unsigned quarters) {
@@ -410,7 +436,7 @@ std::vector<compqsim::StateAmplitude> phase_pattern(
   };
   std::vector<std::complex<float>> values(n, {0.f, 0.f});
   for (std::size_t i = 0; i < n; ++i) {
-    if ((i & 0xFFF8u) != 0x1230u) continue;
+    if ((i & 0xFFF0u) != 0x1230u) continue;
     std::complex<float> v{0.75f, 0.25f};
     const unsigned quarters[3] = {1u, 2u, 3u};
     for (unsigned bit = 0; bit < 3; ++bit)
@@ -454,16 +480,16 @@ TEST_CASE("all-zero window submits no generic streams", "[group-quality]") {
   CHECK(context->stats().native_batched_encode_streams == 0);
 }
 
-TEST_CASE("inexact phase is rejected at nomination and generic packet is reused",
+TEST_CASE("inexact product is rejected at nomination and generic packet is reused",
           "[group-quality]") {
-  // Phase 图案带尾项而非精确重建:提名期即无 Phase 候选(tiny-budget);
-  // Generic 应恰准备一次并复用其结果,最终零误差包。
+  // Product 图案带大幅尾项:精确拟合不成立,单块有损判据(tiny-budget)
+  // 同样拒绝,提名期无 Product 候选;Generic 应恰准备一次并复用其结果,
+  // 最终零误差包。
   constexpr std::size_t n = 65536;
-  const compqsim::compression::TemplateHintRecipe recipe{
-      16, {{0xFFF8, 0x1230, {{1, 0.25}, {2, 0.5}, {4, 0.75}}}}};
-  auto context = make_b16_context(1e-8, 16, 16, {recipe});
+  const auto prior = coset_product_prior(16, 0xFFF0, 0x1230);
+  auto context = make_b16_context(1e-8, 16, 16, {prior});
   const auto config = make_b16_config(1e-8, 1, 1, n);
-  const auto values = phase_pattern(n, std::sqrt((1.0L - config.offer.norm_lo) * 0.5L));
+  const auto values = phase_pattern(n, 0.5L);
   std::vector<std::byte> payload(n * sizeof(compqsim::StateAmplitude));
   context->begin_compression_stage(config);
   upload_raw_block(*context, 0, values);
@@ -486,13 +512,13 @@ TEST_CASE("inexact phase is rejected at nomination and generic packet is reused"
   CHECK(counters.stock_discarded == 0);
 }
 
-TEST_CASE("real and phase window keeps exact generic comparison", "[group-quality]") {
-  // Real 与 Phase 同窗:整窗采样不得跳过 Generic(Real 保留精确比价),
-  // Generic 备包恰一次并按槽位精确字节选择,两块均整窗结算通过。
+TEST_CASE("real and product window keeps exact generic comparison", "[group-quality]") {
+  // Real 与 Product 同窗:Product 包(184B)不能凭下界直胜,首选仍需
+  // Generic 比价,故首轮按完整掩码备包恰一次(仅 Real 待比价时才会
+  // 跳过);两块均按槽位精确字节选择并整窗结算通过。
   constexpr std::size_t n = 65536;
-  const compqsim::compression::TemplateHintRecipe recipe{
-      17, {{0xFFF8, 0x1230, {{1, 0.25}, {2, 0.5}, {4, 0.75}}}}};
-  auto context = make_b16_context(0.001, 17, 17, {recipe});
+  const auto prior = coset_product_prior(16, 0xFFF0, 0x1230);
+  auto context = make_b16_context(0.001, 17, 17, {prior});
   const auto config = make_b16_config(0.001, 2, 2, n);
   std::vector<compqsim::StateAmplitude> real_values(n);
   double energy = 0;
@@ -527,7 +553,7 @@ TEST_CASE("real and phase window keeps exact generic comparison", "[group-qualit
   CHECK(counters.stock_committed == 1);
   CHECK(context->stats().native_batched_encode_streams > 0);
   // Both structure facts must exist and win their exact comparisons:
-  // Real for the dense pure-real block, Phase template for the phase block.
+  // Real for the dense pure-real block, exact Product template for the product block.
   CHECK(encoded_real.meta.representation == compqsim::compression::Representation::kReal);
   CHECK(encoded_phase.meta.representation ==
         compqsim::compression::Representation::kStructural);

@@ -186,7 +186,7 @@ struct StorageSummary {
   std::uint64_t raw_blocks = 0;
   std::uint64_t zero_blocks = 0;
   std::uint64_t generic_blocks = 0;   // Native generic AoS packets.
-  std::uint64_t template_blocks = 0;
+  std::uint64_t template_blocks = 0;  // exact templates + lossy products (family count)
   std::uint64_t real_blocks = 0;
   std::uint64_t alias_blocks = 0;
   // Logical global state metadata, charged once across ranks. There is no

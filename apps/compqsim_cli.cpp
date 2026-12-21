@@ -50,7 +50,6 @@ void print_help() {
       "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
       "                 [--codec native] [--fidelity-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
-      "                 [--template-hints <path>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Profiles: triangle-aos, triangle-soa, rss-aos, rss-soa.\n"
@@ -141,7 +140,7 @@ std::size_t parse_size(const std::string& flag, const std::string& value) {
 compqsim::Options parse_simulate_options(int argc, char** argv) {
   compqsim::Options options;
   bool profile_set = false, budget_set = false, codec_set = false;
-  bool block_set = false, group_set = false, window_set = false, hints_set = false;
+  bool block_set = false, group_set = false, window_set = false;
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
     if (compqsim::cli_parse::is_retired_compression_option(flag) || flag == "--eb")
@@ -176,12 +175,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
       if (window_set) throw std::invalid_argument("repeated --window-host-budget-mb");
       window_set = true;
       options.window_host_budget_mb = parse_size(flag, value);
-    } else if (flag == "--template-hints") {
-      if (hints_set) throw std::invalid_argument("repeated --template-hints");
-      hints_set = true;
-      options.template_hints_path = value;
-    }
-    else throw std::invalid_argument("unknown simulate option '" + flag + "'");
+    } else throw std::invalid_argument("unknown simulate option '" + flag + "'");
   }
   options.validate();
   return options;

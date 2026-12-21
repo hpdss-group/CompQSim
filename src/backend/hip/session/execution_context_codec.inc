@@ -179,13 +179,13 @@
     std::size_t submitted_streams_total=0;
     if (batch_width_ && structure_codec_) {
       auto& structure=*structure_codec_;
-      structure.configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
-      structure.configure_budget_route_window(budget_ledger_.limits().direction);
+      structure.configure_window_budget(budget_ledger_.limits().direction,
+                                        window.budget.stage_gain_cap, window.budget.credit);
       const std::uint32_t amplitudes=static_cast<std::uint32_t>(block_amplitudes_);
       // 后端只提供候选事实:HIP-free 选择器(window_encoder)决定来源、比价
       // 与固定阶梯,账本只读(accepts 预检 / settle 写回结算一次)。
-      // 1) 模板提名(不打包):事实 = 精确报价 + 预览质量矩(结构候选已
-      //    在编码端通过精确准入,预览为恒等矩)。
+      // 1) 模板提名(不打包):事实 = 精确报价 + 预览质量矩(精确结构候选
+      //    在编码端通过精确重建,预览为恒等矩;有损 Product 携带实测矩)。
       (void)structure.generate_candidate(window.inputs, ids, consecutive);
       const backend::hip::NativeInputStats* screened = structure.scanned_inputs();
       std::vector<compression::SlotCandidates> slots(blocks);
@@ -209,27 +209,22 @@
                   : compression::SlotSource::kTemplate);
         }
       }
-      auto plan=compression::preferred_plan(slots,amplitudes);
-      // 2) Real 提名只对无模板事实且仍需结果的槽位,随后按选择编码:
-      //    首轮保留精确比价(Real 实际字节 vs Generic),不做赢家-only 试验。
-      //    能凭 Generic 下界直胜的 Real 在下面的首选计划中不备 Generic;
-      //    需要精确比价的 Real 首轮即备。
+      // 2) Real 提名只沿单向链运行一次:模板事实已发布后,剩余纯实数
+      //    槽位按模板引擎的候选位与共享扫描行判定资格,随后按选择编码。
+      //    全模板窗跳过本次调用;Real 入口不再接收外部 eligible 掩码,
+      //    也不再为此预先计算一次首选计划。
       {
-        std::vector<char> eligible(blocks,0);
-        bool any_eligible=false;
-        for (std::size_t i=0;i<blocks;++i) {
-          eligible[i]=char(plan.need_generic[i] && !slots[i].structure);
-          any_eligible=any_eligible||eligible[i];
-        }
-        if (any_eligible) {
-          const auto nominated=structure.nominate_real(&eligible);
+        std::size_t published=0;
+        for (std::size_t i=0;i<blocks;++i) published+=slots[i].structure.has_value();
+        if (published<blocks) {
+          const auto nominated=structure.nominate_real();
           const auto available=structure.pack_real_candidates(nominated);
           for (std::size_t i=0;i<blocks;++i)
             if (i<available.size() && available[i])
               attach_structure_fact(i, structure.at(i), compression::SlotSource::kReal);
         }
       }
-      plan=compression::preferred_plan(slots,amplitudes);
+      auto plan=compression::preferred_plan(slots,amplitudes);
       // 3) Generic 准备:只提交计划标记的槽位(掩码);未提交槽位以结构
       //    预览矩外部合入 Planar 认证。串行/拆分多流几何(单块多子流
       //    窗口)保持整窗提交(prepare_generic 内部按既有几何规则处理)。
@@ -307,32 +302,38 @@
         return candidate.preview.has_value();
       };
       // 4) 固定阶梯(线性,无迭代重试):
-      //    a. 首轮备齐 need_generic 后重算首选并整窗认证;非零槽皆已打包
-      //       kReal 候选的纯 Real 窗口跳过首轮冗余 Generic 编码直接认证,
-      //       混含 Template/Complex 槽的窗口仍走首轮 Generic 比价,纯
-      //       Real 认证失败时步骤 b 仍回落 Generic;
-      //    b. 失败且首选含 Real:替代 Generic 已齐则直接复用(零重备),
-      //       缺替代则按「首选 Generic 槽 ∪ 首选 Real 槽」恰重备一轮
-      //       (丢弃旧批后刷新全部将被消费的 Generic 事实),胜出
-      //       Zero/Template 以外部恒等矩参与认证,再以 Real→Planar
-      //       认证;无 Real 槽跳过本步;
-      //    c. 仍失败落 Raw 变换(胜出结构槽保持,其余转 Raw)。
-      if (!compression::pure_real_window(slots) &&
-          compression::plan_needs_generic(plan)) {
+      //    a. 首轮是否备 Generic 只看首选计划:任一待比价槽位首选不是
+      //       Real 就按完整 need_generic 掩码备包;全部待比价槽位均为
+      //       Real(或无待比价槽位)时跳过首轮备包直接认证。本判据不用于
+      //       认证失败后的补备;
+      //    b. 失败且首选含被选中的有损特殊候选(Real 或有损 Product):
+      //       替代 Generic 已齐则直接复用(零重备),缺替代则按「首选
+      //       Generic 槽 ∪ 首选有损特殊槽」恰重备一轮(丢弃旧批后刷新
+      //       全部将被消费的 Generic 事实),胜出精确结构以外部矩参与
+      //       认证,再以有损特殊→Planar 认证;无此槽跳过本步;
+      //    c. 仍失败落 Raw 变换(胜出精确结构保持,其余转 Raw)。
+      for (std::size_t i=0;i<blocks;++i) {
+        if (plan.need_generic[i] && plan.sources[i]==compression::SlotSource::kReal &&
+            (!slots[i].structure || !slots[i].structure->exact ||
+             !slots[i].structure->preview))
+          throw std::logic_error(
+              "compqsim: real candidate without exact quote or preview moments");
+      }
+      if (compression::first_round_needs_generic(plan)) {
         prepare_generic(plan.need_generic);
         plan=compression::preferred_plan(slots,amplitudes);
       }
       bool certified=try_certify(plan);
       if (!certified) {
-        if (compression::plan_uses_source(plan,compression::SlotSource::kReal)) {
-          if (!compression::real_slots_generic_prepared(slots,plan.sources)) {
+        if (compression::plan_uses_lossy_special(slots,plan.sources)) {
+          if (!compression::lossy_special_slots_generic_prepared(slots,plan.sources)) {
             std::vector<char> submit(blocks,0);
             for (std::size_t i=0;i<blocks;++i)
               submit[i]=char(plan.sources[i]==compression::SlotSource::kPlanar ||
-                             plan.sources[i]==compression::SlotSource::kReal);
+                             compression::selected_lossy_special(slots[i],plan.sources[i]));
             prepare_generic(submit);
           }
-          auto attempt=compression::real_to_generic_attempt(plan,slots);
+          auto attempt=compression::lossy_special_to_generic_attempt(plan,slots);
           if (try_certify(attempt)) {
             plan=std::move(attempt);
             certified=true;

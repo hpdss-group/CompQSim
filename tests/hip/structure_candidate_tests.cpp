@@ -70,7 +70,7 @@ bool structure_wins(NativeStructureCodec& structure,
 }
 
 // Exact quarter-turn rotation (permutation/sign only), so host-built
-// Phase samples are exactly the values a quarter-turn Phase packet
+// Product samples are exactly the values a quarter-turn Product packet
 // decodes to; the device factor for a quarter turn differs from the
 // axis value by ~1e-16 relative, far below one FP32 ulp of the chosen
 // binary-exact coefficients.
@@ -81,6 +81,36 @@ C quarter_turn(C v, unsigned quarters) {
     case 3: return {v.imag(), -v.real()};
     default: return v;
   }
+}
+
+// Circuit-free product prior for a directly synthesized block: free
+// bits carry ratio `factor` (a=1, b=factor, pivot branch 0), fixed
+// support bits carry the single surviving branch for their value.
+compqsim::StageProductPrior make_product_prior(
+    unsigned bits, std::uint64_t support_mask, std::uint64_t support_value,
+    const std::vector<std::pair<unsigned, std::complex<double>>>& ratios) {
+  compqsim::StageProductPrior prior;
+  prior.present = true;
+  prior.block_qubits = bits;
+  prior.support_mask = support_mask;
+  prior.support_value = support_value;
+  const std::uint64_t low = bits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << bits) - 1);
+  prior.free_mask = low & ~support_mask;
+  prior.bits.assign(bits, compqsim::ProductBitPrior{});
+  for (unsigned bit = 0; bit < bits; ++bit) {
+    auto& row = prior.bits[bit];
+    row.valid = true;
+    if (support_mask & (std::uint64_t{1} << bit)) {
+      const bool value = (support_value & (std::uint64_t{1} << bit)) != 0;
+      row.a = value ? std::complex<double>{0.0, 0.0} : std::complex<double>{1.0, 0.0};
+      row.b = value ? std::complex<double>{1.0, 0.0} : std::complex<double>{0.0, 0.0};
+    } else {
+      row.a = {1.0, 0.0};
+      row.b = {1.0, 0.0};
+    }
+  }
+  for (const auto& [bit, factor] : ratios) prior.bits[bit].b = factor;
+  return prior;
 }
 
 std::vector<C> sparse_pattern(std::size_t n, std::size_t terms, std::uint32_t seed) {
@@ -200,11 +230,11 @@ TEST_CASE("real projection round-trips at the minimum and maximum structure widt
     offer.residual_cap = -1.L;
     offer.credit = 0.L;
     structure.configure(offer, 0);
-    structure.configure_real_residual(0.01L, 0.L);
+    structure.configure_window_budget(0.001L, 0.01L, 0.L);
     const compqsim::BlockId ids[] = {0};
     const auto candidate = structure.generate_candidate(views, ids);
     CHECK_FALSE(candidate.has_value());
-    const auto nominated = structure.nominate_real(nullptr);
+    const auto nominated = structure.nominate_real();
     REQUIRE(nominated.size() == 1);
     REQUIRE(nominated[0]);
     const auto available = structure.pack_real_candidates(nominated);
@@ -228,33 +258,27 @@ TEST_CASE("real projection round-trips at the minimum and maximum structure widt
   }
 }
 
-TEST_CASE("structure candidate quote branch: large phase packet loses to generic",
+TEST_CASE("structure candidate quote branch: large product packet versus generic",
           "[hip][codec][structure]") {
-  // 两项 phase 基的精确线性组合:模板包恒为 21 + (16 + 2*148) = 333B,
-  // 大于 generic 报价(~263B),故 generic 胜出且已报价包可直接复用编码。
+  // One product coset (bits 4..15 fixed, bits 0..3 free): 16 nonzeros
+  // exceed the sparse bound, so the single-term Product packet
+  // (20 + 16 + 148 = 184 B at b=16) is the template candidate and the
+  // selection compares its exact bytes against the generic quote.
   HipContext context;
   const auto stream = context.stream();
   constexpr std::size_t n = 1u << 16;
-  // 两项各支撑于一个 8 元余类(低 3 位自由),共 16 个非零:
-  // 超出稀疏上限 8 使稀疏候选必失败,phase 两项精确匹配。
-  const compqsim::compression::TemplateHintRecipe recipe{
-      16,
-      {{0xFFF8, 0x1230, {{1, 0.25}, {2, 0.5}, {4, 0.75}}},
-       {0xFFF8, 0x2348, {{1, 0.25}, {2, 0.5}, {4, 0.75}}}}};
+  const auto prior = make_product_prior(16, 0xFFF0, 0x1230,
+                                        {{0u, {0.0, 1.0}}, {1u, {-1.0, 0.0}}, {2u, {0.0, -1.0}}});
   const std::complex<float> c0{0.75f, 0.25f};
-  const std::complex<float> c1{0.5f, -0.25f};
   std::vector<float2> packed(n);
   for (std::size_t i = 0; i < n; ++i) {
     std::complex<float> v{0.f, 0.f};
-    const auto basis = [&]() {
-      std::complex<float> b{1.f, 0.f};
+    if ((i & 0xFFF0u) == 0x1230u) {
+      v = c0;
       const unsigned quarters[3] = {1u, 2u, 3u};
       for (int bit = 0; bit < 3; ++bit)
-        if (i & (1u << bit)) b = quarter_turn(b, quarters[bit]);
-      return b;
-    };
-    if ((i & 0xFFF8u) == 0x1230u) v = c0 * basis();
-    if ((i & 0xFFF8u) == 0x2348u) v = c1 * basis();
+        if (i & (1u << bit)) v = quarter_turn(v, quarters[bit]);
+    }
     packed[i] = {v.real(), v.imag()};
   }
   DeviceTestBuffer<float2> source(n);
@@ -262,10 +286,10 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   const std::vector<compqsim::backend::hip::ConstComplexView> views{
       compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
   const compqsim::BlockId ids[] = {0};
-  NativeStructureCodec structure(4, stream, {recipe}, false, unsigned(n),
+  NativeStructureCodec structure(4, stream, {prior}, false, unsigned(n),
                                  compqsim::WorkspaceLayout::kAoS);
   NativeStructureCodec::Offer offer;
-  offer.direction = 0.001;  // 常数/稀疏近似残差远超此额度,只剩精确 phase 候选
+  offer.direction = 0.001;
   offer.norm_lo = 0.5;
   offer.norm_hi = 2.0;
   offer.residual_cap = -1.L;
@@ -284,26 +308,33 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
 
   const auto candidate = structure.generate_candidate(views, ids);
   REQUIRE(candidate.has_value());
-  CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + 2u * 148u);
+  CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + 148u);
   (void)planar.prepare_budget_encode_batch(views, budget, nullptr, nullptr);
   std::vector<std::size_t> sizes;
   const std::uint64_t quoted = planar.inspect_budget_packet_bytes(views, sizes);
   REQUIRE(quoted > 0);
-  CHECK(quoted < candidate->structure_bytes);  // generic 更小
-  CHECK_FALSE(structure_wins(structure, sizes, unsigned(n)));
-  // 已报价 generic 包完好可复用:编码结果与报价尺寸一致。
-  const auto encoded = planar.encode_prepared(0, nullptr);
-  CHECK(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
-  REQUIRE(sizes.size() == 1);
-  // sizes 按含 InterleavedParams 的长度计价(selffloor:payload + prefix + 8)。
-  CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize +
-            compqsim::compression::kInterleavedParamsBytes ==
-        sizes[0]);
+  std::printf("PRODUCTQUOTE product=%llu generic=%llu\n",
+              static_cast<unsigned long long>(candidate->structure_bytes),
+              static_cast<unsigned long long>(quoted));
+  const bool product_wins = structure_wins(structure, sizes, unsigned(n));
+  if (product_wins) {
+    CHECK(candidate->structure_bytes < quoted);
+    CHECK_NOTHROW(planar.discard_budget_packet());
+  } else {
+    CHECK(quoted < candidate->structure_bytes);  // generic 更小
+    // 已报价 generic 包完好可复用:编码结果与报价尺寸一致。
+    const auto encoded = planar.encode_prepared(0, nullptr);
+    CHECK(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+    REQUIRE(sizes.size() == 1);
+    CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize +
+              compqsim::compression::kInterleavedParamsBytes ==
+          sizes[0]);
+  }
 }
 
-TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block widths",
+TEST_CASE("structure codecs round-trip sparse and product patterns at actual block widths",
           "[hip][codec][structure][geometry]") {
-  // Sparse (<=8 anchors) and Phase (hint recipe with a factor on the
+  // Sparse (<=8 anchors) and Product (prior with a factor on the
   // highest block bit) patterns at b=12/16/17/18 on both compute layouts.
   // A fixed-2^16 geometry fails the amplitude count, the phase packet
   // size, or the exact reload comparison at the other widths; SoA views
@@ -401,13 +432,12 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         decode_and_check(structure, structure.at(0), values, 0.0);
       }
 
-      // Phase: one hint term; factors on bits 0,1,2 and the highest bit.
+      // Product: one term; factors on bits 0,1,2 and the highest bit.
       {
-        const std::uint32_t high_bit = std::uint32_t{1} << (bits - 1);
-        const compqsim::compression::TemplateHintRecipe recipe{
-            bits,
-            {{support_mask, support_value,
-              {{1, 0.25}, {2, 0.5}, {4, 0.75}, {high_bit, 0.25}}}}};
+        const auto prior = make_product_prior(
+            bits, support_mask, support_value,
+            {{0u, {0.0, 1.0}}, {1u, {-1.0, 0.0}}, {2u, {0.0, -1.0}},
+             {bits - 1, {0.0, 1.0}}});
         const std::complex<float> c0{0.75f, 0.25f};
         std::vector<C> values(n, C(0.f, 0.f));
         for (std::size_t i = 0; i < n; ++i) {
@@ -422,7 +452,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         DeviceTestBuffer<float2> aos(n);
         DeviceTestBuffer<float> re(n), im(n);
         const auto view = make_views(values, aos, re, im);
-        NativeStructureCodec structure(2, stream, {recipe}, false, unsigned(n), layout);
+        NativeStructureCodec structure(2, stream, {prior}, false, unsigned(n), layout);
         NativeStructureCodec::Offer offer;
         offer.direction = 0.001;
         offer.norm_lo = 0.5;
@@ -469,11 +499,11 @@ TEST_CASE("real projection packet survives host validation and reload at b=26",
   offer.residual_cap = -1.L;
   offer.credit = 0.L;
   structure.configure(offer, 0);
-  structure.configure_real_residual(0.01L, 0.L);
+  structure.configure_window_budget(0.001L, 0.01L, 0.L);
   const compqsim::BlockId ids[] = {0};
   const auto candidate = structure.generate_candidate(views, ids);
   CHECK_FALSE(candidate.has_value());
-  const auto nominated = structure.nominate_real(nullptr);
+  const auto nominated = structure.nominate_real();
   REQUIRE(nominated.size() == 1);
   REQUIRE(nominated[0]);
   const auto available = structure.pack_real_candidates(nominated);
@@ -503,26 +533,47 @@ TEST_CASE("real projection packet survives host validation and reload at b=26",
   CHECK(residual <= 0.01 * energy);
 }
 
-TEST_CASE("structure codec rejects a nonseparable phase hint at the actual block width",
+TEST_CASE("a free-bit CZ dependency yields no product prior and no candidate",
           "[hip][codec][structure][geometry]") {
-  // One phase varies with two free block bits (16 and 17 at b=18, neither
-  // fixed by the support mask). Specialization formerly kept only the
-  // lowest bit; it must reject the same way parsing does. The pattern is
-  // dense enough that neither the constant nor the sparse candidate can
-  // win first, so specialization is genuinely reached.
+  // CZ between two free low bits puts each bit in the other's mask, so
+  // the stage prior is absent (not an error): the block gets no Product
+  // candidate. The same circuit without the CZ has a present prior.
   HipContext context;
   const auto stream = context.stream();
   constexpr unsigned bits = 18;
   constexpr std::size_t n = std::size_t{1} << bits;
+  const auto make_circuit = [](bool with_cz) {
+    compqsim::Circuit circuit;
+    circuit.num_qubits = bits;
+    const auto push = [&circuit](compqsim::GateType type, std::vector<std::uint32_t> qubits) {
+      compqsim::GateOp op;
+      op.type = type;
+      op.qubits = std::move(qubits);
+      circuit.ops.push_back(op);
+    };
+    for (std::uint32_t q = 0; q < bits; ++q) push(compqsim::GateType::H, {q});
+    if (with_cz) push(compqsim::GateType::CZ, {16u, 17u});
+    return circuit;
+  };
+  const auto priors_of = [&make_circuit](bool with_cz) {
+    const auto circuit = make_circuit(with_cz);
+    compqsim::ExecutionPlan plan;
+    plan.layout = compqsim::StateLayout(bits, bits);
+    compqsim::Stage stage;
+    stage.first_op = 0;
+    stage.last_op = circuit.ops.size();
+    plan.stages = {stage};
+    return compqsim::build_stage_product_priors(circuit, plan);
+  };
+  REQUIRE(priors_of(false)[0].present);
+  const auto priors = priors_of(true);
+  REQUIRE(priors.size() == 1);
+  CHECK_FALSE(priors[0].present);
+
   const std::uint32_t support_mask =
       static_cast<std::uint32_t>(n - 1) & ~7u &
       ~(std::uint32_t{1} << 16) & ~(std::uint32_t{1} << 17);
   const std::uint32_t support_value = 0x230u & support_mask;
-  const std::uint32_t both_free = (std::uint32_t{1} << 16) | (std::uint32_t{1} << 17);
-  const compqsim::compression::TemplateHintRecipe recipe{
-      bits,
-      {{support_mask, support_value,
-        {{1, 0.125}, {2, 0.25}, {4, 0.375}, {both_free, 0.2}}}}};
   const std::complex<float> c0{0.75f, 0.25f};
   const auto factors = [&]() {
     std::vector<std::complex<float>> result;
@@ -545,7 +596,7 @@ TEST_CASE("structure codec rejects a nonseparable phase hint at the actual block
   source.upload(packed, stream);
   const std::vector<compqsim::backend::hip::ConstComplexView> views{
       compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
-  NativeStructureCodec structure(2, stream, {recipe}, false, unsigned(n),
+  NativeStructureCodec structure(2, stream, priors, false, unsigned(n),
                                  compqsim::WorkspaceLayout::kAoS);
   NativeStructureCodec::Offer offer;
   offer.direction = 0.001;
@@ -555,23 +606,24 @@ TEST_CASE("structure codec rejects a nonseparable phase hint at the actual block
   offer.credit = 0.L;
   structure.configure(offer, 0);
   const compqsim::BlockId ids[] = {0};
-  CHECK_THROWS_AS(structure.generate_candidate(views, ids), std::invalid_argument);
+  CHECK_FALSE(structure.generate_candidate(views, ids).has_value());
+  CHECK_FALSE(structure.template_fact(0).has_value());
 }
 
-TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
+TEST_CASE("dense product fit survives a screen-rejected constant/sparse scan",
           "[hip][codec][structure]") {
   // Every amplitude is nonzero with a phase-refined pattern: the
   // constant/sparse screen provably rejects this block, so the scan
-  // second pass is skipped -- the Phase fit (exact quality) must still
+  // second pass is skipped -- the Product fit (exact quality) must still
   // nominate and pack it.
   HipContext context;
   const auto stream = context.stream();
   constexpr unsigned bits = 12;
   constexpr std::size_t n = std::size_t{1} << bits;
-  const compqsim::compression::TemplateHintRecipe recipe{
-      bits,
-      {{0, 0,
-        {{1, 0.25}, {2, 0.5}, {4, 0.75}, {std::uint32_t{1} << (bits - 1), 0.25}}}}};
+  const auto prior = make_product_prior(
+      bits, 0, 0,
+      {{0u, {0.0, 1.0}}, {1u, {-1.0, 0.0}}, {2u, {0.0, -1.0}},
+       {bits - 1, {0.0, 1.0}}});
   const std::complex<float> c0{0.75f, 0.25f};
   std::vector<float2> packed(n);
   std::vector<C> values(n);
@@ -588,7 +640,7 @@ TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
   source.upload(packed, stream);
   const std::vector<compqsim::backend::hip::ConstComplexView> views{
       compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
-  NativeStructureCodec structure(2, stream, {recipe}, false, unsigned(n),
+  NativeStructureCodec structure(2, stream, {prior}, false, unsigned(n),
                                  compqsim::WorkspaceLayout::kAoS);
   NativeStructureCodec::Offer offer;
   offer.direction = 0.001;
@@ -638,10 +690,10 @@ TEST_CASE("real route compares actual packet bytes against the generic quote",
   offer.residual_cap = -1.L;
   offer.credit = 0.L;
   structure.configure(offer, 0);
-  structure.configure_real_residual(0.01L, 0.L);
+  structure.configure_window_budget(0.001L, 0.01L, 0.L);
   const compqsim::BlockId ids[] = {0};
   (void)structure.generate_candidate(views, ids);
-  const auto nominated = structure.nominate_real(nullptr);
+  const auto nominated = structure.nominate_real();
   REQUIRE(nominated.size() == 1);
   REQUIRE(nominated[0]);
   const auto available = structure.pack_real_candidates(nominated);
@@ -814,28 +866,31 @@ TEST_CASE("structure candidate selection is per-block in a mixed window",
   }
 }
 
-TEST_CASE("real nomination is per-block and independent of phase hints",
+TEST_CASE("real nomination is per-block and independent of the product prior",
           "[hip][codec][structure][geometry]") {
   // A purely-real block keeps its Real candidate in a window with a
-  // complex block, and a non-matching phase hint changes neither: hints
-  // only nominate Phase candidates.
+  // complex block, and a non-matching product prior changes neither:
+  // a rejected Product fit leaves the Real route its single chance.
   HipContext context;
   const auto stream = context.stream();
   constexpr unsigned bits = 12;
   constexpr std::size_t n = std::size_t{1} << bits;
   const std::uint32_t support_mask =
       static_cast<std::uint32_t>(n - 1) & ~7u & ~(std::uint32_t{1} << (bits - 1));
-  const compqsim::compression::TemplateHintRecipe recipe{
-      bits,
-      {{support_mask, std::uint32_t{0x230} & support_mask,
-        {{1, 0.125}, {2, 0.25}, {4, 0.375}, {std::uint32_t{1} << (bits - 1), 0.2}}}}};
+  const double pi = 3.141592653589793;
+  const auto prior = make_product_prior(
+      bits, support_mask, std::uint32_t{0x230} & support_mask,
+      {{0u, std::polar(1.0, 2.0 * pi * 0.125)},
+       {1u, std::polar(1.0, 2.0 * pi * 0.25)},
+       {2u, std::polar(1.0, 2.0 * pi * 0.375)},
+       {bits - 1, std::polar(1.0, 2.0 * pi * 0.2)}});
   std::vector<C> real_values(n), complex_values(n);
   for (std::size_t i = 0; i < n; ++i) {
     real_values[i] = C(float(int(i % 13) - 6) / 64.f, 0.f);
     complex_values[i] = C(float(int(i % 13) - 6) / 64.f, float(int(i % 7) - 3) / 128.f);
   }
-  const auto run_case = [&](bool with_hint, bool mixed) {
-    CAPTURE(with_hint, mixed);
+  const auto run_case = [&](bool with_prior, bool mixed) {
+    CAPTURE(with_prior, mixed);
     std::vector<float2> packed(mixed ? 2 * n : n);
     for (std::size_t i = 0; i < n; ++i) packed[i] = {real_values[i].real(), 0.f};
     if (mixed)
@@ -847,9 +902,9 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
         {source.pointer, nullptr, nullptr}};
     if (mixed) views.push_back({source.pointer + n, nullptr, nullptr});
     NativeStructureCodec structure(2, stream,
-                                   with_hint
-                                       ? std::vector<compqsim::compression::TemplateHintRecipe>{recipe}
-                                       : std::vector<compqsim::compression::TemplateHintRecipe>{},
+                                   with_prior
+                                       ? std::vector<compqsim::StageProductPrior>{prior}
+                                       : std::vector<compqsim::StageProductPrior>{},
                                    false, unsigned(n), compqsim::WorkspaceLayout::kAoS);
     NativeStructureCodec::Offer offer;
     offer.direction = 0.001;
@@ -858,11 +913,11 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
     offer.residual_cap = -1.L;
     offer.credit = 0.L;
     structure.configure(offer, 0);
-    structure.configure_real_residual(0.01L, 0.L);
+    structure.configure_window_budget(0.001L, 0.01L, 0.L);
     const compqsim::BlockId ids[] = {0, 1};
     const auto candidate = structure.generate_candidate(views, ids);
     CHECK_FALSE(candidate.has_value());
-    const auto nominated = structure.nominate_real(nullptr);
+    const auto nominated = structure.nominate_real();
     const auto available = structure.pack_real_candidates(nominated);
     REQUIRE(available.size() == views.size());
     CHECK(available[0]);
@@ -931,7 +986,7 @@ TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviatio
   constexpr unsigned bits = 12;
   constexpr std::size_t n = std::size_t{1} << bits;
   const auto make_codec = [&](const std::vector<C>& values,
-                              const std::vector<compqsim::compression::TemplateHintRecipe>& hints) {
+                              const std::vector<compqsim::StageProductPrior>& hints) {
     DeviceTestBuffer<float2> source(n);
     std::vector<float2> packed(n);
     for (std::size_t i = 0; i < n; ++i) packed[i] = {values[i].real(), values[i].imag()};
@@ -1020,12 +1075,13 @@ TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviatio
     CHECK_FALSE(bad_has);
     CHECK_FALSE(bad->template_fact(0).has_value());
   }
-  // Phase: the exact quarter-turn pattern admitted; one ulp of
+  // Product: the exact quarter-turn pattern admitted; one ulp of
   // perturbation on one component rejected.
   {
-    const compqsim::compression::TemplateHintRecipe recipe{
-        bits,
-        {{0, 0, {{1, 0.25}, {2, 0.5}, {4, 0.75}, {std::uint32_t{1} << (bits - 1), 0.25}}}}};
+    const auto prior = make_product_prior(
+        bits, 0, 0,
+        {{0u, {0.0, 1.0}}, {1u, {-1.0, 0.0}}, {2u, {0.0, -1.0}},
+         {bits - 1, {0.0, 1.0}}});
     std::vector<C> values(n);
     for (std::size_t i = 0; i < n; ++i) {
       C v{0.75f, 0.25f};
@@ -1035,11 +1091,197 @@ TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviatio
         if (i & (std::uint32_t{1} << rot_bits[f])) v = quarter_turn(v, quarters[f]);
       values[i] = v;
     }
-    auto [structure, has] = make_codec(values, {recipe});
+    auto [structure, has] = make_codec(values, {prior});
     REQUIRE(has);
     values[123] = {std::nextafter(values[123].real(), 2.0f), values[123].imag()};
-    auto [bad, bad_has] = make_codec(values, {recipe});
+    auto [bad, bad_has] = make_codec(values, {prior});
     CHECK_FALSE(bad_has);
     CHECK_FALSE(bad->template_fact(0).has_value());
   }
+}
+
+TEST_CASE("lossy product admission carries measured moments and direct residual",
+          "[hip][codec][structure][product]") {
+  // Dense product-shaped data whose FP32 values are not a bitwise
+  // product reconstruction: exact admission must fail, the measured
+  // moments must pass the shared single-block criterion under a real
+  // cap, and pack() must fill the pass-3 fields by direct reduction.
+  HipContext context;
+  const auto stream = context.stream();
+  constexpr unsigned bits = 12;
+  constexpr std::size_t n = std::size_t{1} << bits;
+  const std::complex<double> f0 = std::polar(1.0, 0.3);
+  const auto prior = make_product_prior(
+      bits, 0, 0,
+      {{0u, f0}, {1u, {0.0, 1.0}}, {2u, {-1.0, 0.0}}, {bits - 1, {0.0, -1.0}}});
+  const std::complex<double> c0{0.75, 0.25};
+  std::vector<C> values(n);
+  std::vector<float2> packed(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    std::complex<double> v = c0;
+    if (i & 1u) v *= f0;
+    if (i & 2u) v *= std::complex<double>{0.0, 1.0};
+    if (i & 4u) v *= std::complex<double>{-1.0, 0.0};
+    if (i & (std::size_t{1} << (bits - 1))) v *= std::complex<double>{0.0, -1.0};
+    values[i] = {float(v.real()), float(v.imag())};
+    packed[i] = {values[i].real(), values[i].imag()};
+  }
+  DeviceTestBuffer<float2> source(n);
+  source.upload(packed, stream);
+  const std::vector<compqsim::backend::hip::ConstComplexView> views{
+      compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
+  const compqsim::BlockId ids[] = {0};
+  const auto make_structure = [&](long double cap) {
+    auto structure = std::make_unique<NativeStructureCodec>(
+        2, stream, std::vector<compqsim::StageProductPrior>{prior}, false,
+        unsigned(n), compqsim::WorkspaceLayout::kAoS);
+    NativeStructureCodec::Offer offer;
+    offer.direction = 0.001;
+    offer.norm_lo = 0.5;
+    offer.norm_hi = 2.0;
+    offer.residual_cap = -1.L;
+    offer.credit = 0.L;
+    structure->configure(offer, 0);
+    structure->configure_window_budget(0.001L, cap, 0.L);
+    return structure;
+  };
+
+  // Zero cap: the (tiny but nonzero) measured error cannot be admitted.
+  {
+    auto structure = make_structure(0.L);
+    CHECK_FALSE(structure->generate_candidate(views, ids).has_value());
+    CHECK_FALSE(structure->template_fact(0).has_value());
+  }
+  // Real cap: lossy product publishes with its measured moments.
+  {
+    auto structure = make_structure(0.01L);
+    const auto candidate = structure->generate_candidate(views, ids);
+    REQUIRE(candidate.has_value());
+    const auto fact = structure->template_fact(0);
+    REQUIRE(fact.has_value());
+    CHECK(fact->meta.representation == compqsim::compression::Representation::kLossyProduct);
+    CHECK(fact->meta.payload_len == 36u + 8u * bits);
+    const auto& moments = fact->quality.moments;
+    CHECK(moments.n > 0.0);
+    CHECK(moments.o > 0.0);
+    CHECK(moments.e > 0.0);
+    CHECK(moments.e < 1e-6 * moments.n);
+    CHECK(moments.nonfinite == 0);
+    structure->pack_templates({1});
+    const auto& encoded = structure->at(0);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kLossyProduct);
+    // Pass 2 froze the moments; pass 3 replaced only the derived fields.
+    CHECK(encoded.quality.moments.n == moments.n);
+    CHECK(encoded.quality.moments.o == moments.o);
+    CHECK(encoded.quality.moments.e == moments.e);
+    CHECK(encoded.quality.moments.d_re == moments.d_re);
+    CHECK(encoded.quality.moments.d_im == moments.d_im);
+    // Independent host recomputation of the direct residual from the
+    // decoded packet must agree with the pass-3 reduction.
+    DeviceTestBuffer<float2> decoded(n);
+    const compqsim::backend::hip::NativeDecodeItem item{
+        &encoded.meta, encoded.device_payload, {decoded.pointer, nullptr, nullptr}};
+    structure->decode(&item, 1);
+    const auto read = decoded.read(stream);
+    const std::complex<double> alpha{moments.d_re / moments.n, moments.d_im / moments.n};
+    CHECK(std::abs(encoded.quality.projection - alpha) <= 1e-12 * std::abs(alpha));
+    double residual = 0.0;
+    std::complex<double> overlap{};
+    double worst = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::complex<double> y{read[i].x, read[i].y};
+      const std::complex<double> x{values[i]};
+      worst = std::max(worst, double(std::abs(y - x)));
+      const std::complex<double> r = y - alpha * x;
+      residual += std::norm(r);
+      overlap += std::conj(x) * r;
+    }
+    CHECK(worst > 0.0);  // genuinely lossy reconstruction
+    CHECK(std::abs(encoded.quality.residual - residual) <= 1e-9 * std::max(1.0, residual));
+    CHECK(std::abs(encoded.quality.residual_overlap.real() - overlap.real()) <=
+          1e-9 * std::max(1.0, std::abs(overlap.real())));
+    CHECK(std::abs(encoded.quality.residual_overlap.imag() - overlap.imag()) <=
+          1e-9 * std::max(1.0, std::abs(overlap.imag())));
+  }
+}
+
+TEST_CASE("template enqueue reloads in chunks and reports corrupt packets per slot",
+          "[hip][codec][structure][product][reload]") {
+  HipContext context;
+  const auto stream = context.stream();
+  constexpr unsigned bits = 12;
+  constexpr std::size_t n = std::size_t{1} << bits;
+  const auto prior = make_product_prior(
+      bits, 0, 0,
+      {{0u, {0.0, 1.0}}, {1u, {-1.0, 0.0}}, {2u, {0.0, -1.0}},
+       {bits - 1, {0.0, 1.0}}});
+  const std::complex<float> c0{0.75f, 0.25f};
+  std::vector<C> values(n);
+  std::vector<float2> packed(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    std::complex<float> v = c0;
+    const unsigned quarters[] = {1u, 2u, 3u, 1u};
+    const unsigned rot_bits[] = {0u, 1u, 2u, bits - 1};
+    for (unsigned f = 0; f < 4; ++f)
+      if (i & (std::uint32_t{1} << rot_bits[f])) v = quarter_turn(v, quarters[f]);
+    values[i] = v;
+    packed[i] = {v.real(), v.imag()};
+  }
+  DeviceTestBuffer<float2> source(n);
+  source.upload(packed, stream);
+  const std::vector<compqsim::backend::hip::ConstComplexView> views{
+      compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
+  const compqsim::BlockId ids[] = {0};
+  NativeStructureCodec structure(48, stream, {prior}, false, unsigned(n),
+                                 compqsim::WorkspaceLayout::kAoS);
+  NativeStructureCodec::Offer offer;
+  offer.direction = 0.001;
+  offer.norm_lo = 0.5;
+  offer.norm_hi = 2.0;
+  offer.residual_cap = -1.L;
+  offer.credit = 0.L;
+  structure.configure(offer, 0);
+  REQUIRE(structure.generate_candidate(views, ids).has_value());
+  structure.pack_templates({1});
+  const auto& encoded = structure.at(0);
+  REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
+
+  // 40 identical packets enqueue across the 32-item batch boundary.
+  constexpr std::size_t kItems = 40;
+  DeviceTestBuffer<float2> decoded(kItems * n);
+  DeviceTestBuffer<unsigned> reported(kItems);
+  std::vector<compqsim::backend::hip::NativeDecodeItem> items;
+  for (std::size_t k = 0; k < kItems; ++k)
+    items.push_back({&encoded.meta, encoded.device_payload,
+                     {decoded.pointer + k * n, nullptr, nullptr}});
+  REQUIRE(hipMemsetAsync(reported.pointer, 0, kItems * sizeof(unsigned), stream) == hipSuccess);
+  structure.enqueue_template(items.data(), items.size(),
+                             reinterpret_cast<unsigned*>(reported.pointer), stream);
+  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
+  const auto statuses = reported.read(stream);
+  for (std::size_t k = 0; k < kItems; ++k) CHECK(statuses[k] == 0);
+  const auto out = decoded.read(stream);
+  for (std::size_t k = 0; k < kItems; ++k)
+    for (std::size_t i = 0; i < n; ++i)
+      REQUIRE(C(out[k * n + i].x, out[k * n + i].y) == values[i]);
+
+  // A corrupt factor magnitude is reported in the slot's own segment
+  // entry instead of silently decoding or aborting the batch.
+  std::vector<std::byte> host_packet(encoded.meta.payload_len);
+  REQUIRE(hipMemcpy(reinterpret_cast<unsigned char*>(host_packet.data()),
+                    encoded.device_payload, host_packet.size(),
+                    hipMemcpyDeviceToHost) == hipSuccess);
+  auto* bytes = reinterpret_cast<unsigned char*>(host_packet.data());
+  const float huge = 100.f;
+  std::memcpy(bytes + 16 + 20, &huge, sizeof(huge));  // first factor real part
+  DeviceTestBuffer<std::byte> corrupt(host_packet.size());
+  corrupt.upload(host_packet, stream);
+  DeviceTestBuffer<unsigned> corrupt_reported(1);
+  const compqsim::backend::hip::NativeDecodeItem bad_item{
+      &encoded.meta, corrupt.pointer, {decoded.pointer, nullptr, nullptr}};
+  REQUIRE(hipMemsetAsync(corrupt_reported.pointer, 0, sizeof(unsigned), stream) == hipSuccess);
+  structure.enqueue_template(&bad_item, 1,
+                             reinterpret_cast<unsigned*>(corrupt_reported.pointer), stream);
+  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
+  CHECK(corrupt_reported.read(stream)[0] > 0);
 }

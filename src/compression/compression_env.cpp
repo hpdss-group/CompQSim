@@ -3,10 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -111,134 +108,6 @@ CompressionEnvironmentDescription describe_compression_environment() {
   }
   result.digest = fnv_bytes(canonical);
   result.identity_digest = fnv_bytes(identity_canonical);
-  return result;
-}
-
-TemplateHintsParse parse_template_hints(const std::string& path,
-                                        std::size_t num_qubits,
-                                        std::size_t block_qubits,
-                                        const std::vector<std::size_t>& stage_cuts) {
-  return parse_template_hints(path, num_qubits, stage_cuts, block_qubits);
-}
-
-TemplateHintsParse parse_template_hints(const std::string& path,
-                                        std::size_t num_qubits,
-                                        const std::vector<std::size_t>& stage_cuts,
-                                        std::size_t block_qubits) {
-  TemplateHintsParse result;
-  if (path.empty()) return result;
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
-    result.ok = false;
-    result.error = "template hints file cannot be opened: " + path;
-    return result;
-  }
-  const std::string contents((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
-  if (file.bad()) {
-    result.ok = false;
-    result.error = "template hints file cannot be read: " + path;
-    return result;
-  }
-  result.content_hash = fnv_bytes(contents);
-  // Token-cursor parsing: every token must be consumed exactly once, so a
-  // trailing partial record is an error rather than silent EOF.
-  std::vector<std::string> tokens;
-  {
-    std::istringstream in(contents);
-    std::string token;
-    while (in >> token) tokens.push_back(token);
-  }
-  std::size_t pos = 0;
-  const auto next_u64 = [&]() -> std::optional<std::uint64_t> {
-    if (pos >= tokens.size()) return std::nullopt;
-    const std::string& token = tokens[pos];
-    if (token.empty() || token[0] < '0' || token[0] > '9') return std::nullopt;
-    try {
-      std::size_t used = 0;
-      const auto value = std::stoull(token, &used, 10);
-      if (used != token.size()) return std::nullopt;
-      ++pos;
-      return value;
-    } catch (const std::exception&) {
-      return std::nullopt;
-    }
-  };
-  const auto next_double = [&]() -> std::optional<double> {
-    if (pos >= tokens.size()) return std::nullopt;
-    try {
-      std::size_t used = 0;
-      const double value = std::stod(tokens[pos], &used);
-      if (used != tokens[pos].size()) return std::nullopt;
-      ++pos;
-      return value;
-    } catch (const std::exception&) {
-      return std::nullopt;
-    }
-  };
-  const auto within_bits = [](std::uint64_t mask, std::uint64_t bits) {
-    return bits >= 64 || (mask >> bits) == 0;
-  };
-  const auto fail = [&](const std::string& what) {
-    result.ok = false;
-    result.error = what;
-    result.recipes.clear();
-    return result;
-  };
-  std::size_t rows = 0;
-  while (pos < tokens.size()) {
-    ++rows;
-    const auto stage = next_u64();
-    const auto cut = next_u64();
-    const auto qubits = next_u64();
-    const auto count = next_u64();
-    if (stage != rows || !cut || !qubits || !count)
-      return fail("incomplete logical template hints");
-    if (rows > stage_cuts.size() || *cut != stage_cuts[rows - 1] || *count > 2 ||
-        *qubits > kMaxQubits || *qubits < num_qubits)
-      return fail("invalid logical template hint row " + std::to_string(rows));
-    TemplateHintRecipe recipe;
-    recipe.qubits = static_cast<std::uint32_t>(*qubits);
-    for (std::uint64_t j = 0; j < *count; ++j) {
-      TemplateHintTerm term;
-      const auto support_mask = next_u64();
-      const auto support_value = next_u64();
-      const auto terms = next_u64();
-      if (!support_mask || !support_value || !terms || *terms > 128 ||
-          !within_bits(*support_mask, *qubits) ||
-          !within_bits(*support_value, *qubits) ||
-          !within_bits(*support_mask, num_qubits) ||
-          !within_bits(*support_value, num_qubits) ||
-          (*support_value & ~*support_mask) != 0)
-        return fail("invalid logical hint support at row " + std::to_string(rows));
-      term.support_mask = *support_mask;
-      term.support_value = *support_value;
-      for (std::uint64_t k = 0; k < *terms; ++k) {
-        TemplateHintPhase phase;
-        const auto mask = next_u64();
-        const auto turn = next_double();
-        if (!mask || !turn || !within_bits(*mask, *qubits) ||
-            !within_bits(*mask, num_qubits) || !std::isfinite(*turn) ||
-            std::abs(*turn) > .5)
-          return fail("invalid logical phase at row " + std::to_string(rows));
-        phase.mask = *mask;
-        phase.turn = *turn;
-        // Same free-bit rule as template specialization, at the actual
-        // block width: bits above the block and bits fixed by the support
-        // mask contribute a per-block sign only.
-        const auto vary =
-            template_phase_vary_mask(phase.mask, *support_mask, block_qubits);
-        if (vary && (vary & (vary - 1)) != 0)
-          return fail("nonseparable low phase in logical hint at row " +
-                      std::to_string(rows));
-        term.phases.push_back(phase);
-      }
-      recipe.terms.push_back(std::move(term));
-    }
-    result.recipes.push_back(std::move(recipe));
-  }
-  if (rows == 0 || rows != stage_cuts.size())
-    return fail("incomplete logical template hints");
   return result;
 }
 

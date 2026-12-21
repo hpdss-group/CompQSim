@@ -106,7 +106,7 @@ std::vector<std::pair<int, int>> run_scenario(int waits) {
   a.start_gates();
   compqsim::GroupOperation b(prep, it, 1, options, fake, {&y}, false,
                              1.0f, 1);
-  while (!a.advance(&b)) {
+  while (!a.advance([&]() -> compqsim::GroupOperation* { return &b; })) {
   }
   (void)a.take_outputs();
   while (!b.advance()) {

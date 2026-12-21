@@ -81,7 +81,7 @@ void GroupOperation::start_gates() {
   phase_ = Phase::kGatesSubmitted;
 }
 
-bool GroupOperation::advance(GroupOperation* successor,
+bool GroupOperation::advance(SuccessorProvider successor_provider,
                              std::function<void()> before_output) {
   if (phase_ == Phase::kDone) {
     return true;
@@ -112,27 +112,36 @@ bool GroupOperation::advance(GroupOperation* successor,
     };
     outputs_.reserve(ids_.size());
     std::uint64_t cursor = 0;
+    // C5 两阶段:构建(批前安全点;重载须先于本批编码准备提交,否则与
+    // prepared 编码重叠)→ 启动门(批内回调;仅切换 bank 提交门,不触编码器)。
+    auto build_successor = [&] {
+      if (successor_ || !successor_provider) return;
+      successor_ = successor_provider();  // 有界:未就绪返回 nullptr
+      if (successor_) {
+        // 构建已切到后继 bank(构造期选择+重载提交);批准备前恢复本组 bank。
+        context_->select_group_workspace(workspace_bank_);
+      }
+    };
+    auto launch_successor = [&] {
+      if (!successor_ || successor_->gates_prelaunched()) return;
+      retire();
+      if (!context_->successor_ready()) return;  // bank 未被触碰(构建已恢复)
+      successor_->start_gates();
+      context_->select_group_workspace(workspace_bank_);
+    };
     while (cursor < ids_.size()) {
       const auto remaining = ids_.size() - cursor;
-      if (successor && !successor->gates_prelaunched()) {
-        struct Handoff {
-          GroupOperation& current;
-          GroupOperation& next;
-          decltype(retire)& release;
-        };
-        Handoff handoff{*this, *successor, retire};
+      build_successor();
+      if (successor_provider && !(successor_ && successor_->gates_prelaunched())) {
         const auto start_successor = [](void* opaque) {
-          auto& work = *static_cast<Handoff*>(opaque);
-          work.release();
-          if (!work.current.context_->successor_ready()) return;
-          work.next.start_gates();
-          work.current.context_->select_group_workspace(work.current.workspace_bank_);
+          (*static_cast<decltype(launch_successor)*>(opaque))();
         };
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor,
-                                                     start_successor, &handoff);
-        // A scalar batch may skip the callback. A pending reload can
-        // be checked again on the next batch or at normal group entry.
-        if (!successor->gates_prelaunched()) start_successor(&handoff);
+                                                     start_successor,
+                                                     static_cast<void*>(&launch_successor));
+        // A scalar batch may skip the callback: direct launch fallback
+        // (仅启动已构建后继,不在此构建——构建只在批前安全点)。
+        if (!(successor_ && successor_->gates_prelaunched())) launch_successor();
       } else {
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor);
       }
@@ -183,8 +192,8 @@ bool GroupOperation::advance(GroupOperation* successor,
   context_->synchronize();
   // Only the device-side input scan crosses this publication boundary.
   // Gate audit, alias checks and budget commits remain in group order.
-  if (successor && successor->gates_prelaunched()) {
-    context_->select_group_workspace(successor->workspace_bank_);
+  if (successor_ && successor_->gates_prelaunched()) {
+    context_->select_group_workspace(successor_->workspace_bank_);
     context_->prefetch_screen();
     context_->select_group_workspace(workspace_bank_);
   }
@@ -247,6 +256,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       group_open_(std::exchange(other.group_open_, false)),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
+      successor_(other.successor_),
       block_bytes_(other.block_bytes_),
       phase_(std::exchange(other.phase_, Phase::kMoved)) {}
 

@@ -392,14 +392,6 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
                       "MPI_Bcast(bytes payload)");
 }
 
-void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
-  require_active("broadcast_amplitudes");
-  std::uint64_t n = amps.size();
-  check_mpi(MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm), "MPI_Bcast(amplitudes size)");
-  resize_or_abort(amps, static_cast<std::size_t>(n), "broadcast_amplitudes");
-  broadcast_segmented(reinterpret_cast<std::byte*>(amps.data()),
-                      n * sizeof(StateAmplitude), root, "MPI_Bcast(amplitudes payload)");
-}
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {
   require_active("gather_bytes_root");
@@ -438,9 +430,8 @@ std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
     const std::vector<std::pair<int, std::vector<std::byte>>>& outgoing) {
   require_active("exchange_bytes_sparse");
   ExecutionSession& st = session();
-  // Tag range [20, 27] is reserved for this exchange and disjoint from
-  // MpiBlockExchange wire (7..10) and descriptor (11..14) tags. Four
-  // rotating phases keep consecutive rounds from matching stale messages.
+  // Tag range [20, 27] is reserved for this exchange. Four rotating
+  // phases keep consecutive rounds from matching stale messages.
   const int phase =
       static_cast<int>(st.sparse_exchange_seq % detail::kTagPhaseCount);
   ++st.sparse_exchange_seq;

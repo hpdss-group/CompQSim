@@ -75,6 +75,9 @@ class DeviceBulkTransport {
   // 宿主预算由调用方在请求量上把关(见计划 C6)。
   virtual std::uint64_t ensure_staging(std::uint64_t requested_bytes) = 0;
   virtual std::uint64_t staging_in_use() const = 0;  // 当前 pinned 占用(宿主口径)
+  // 动态上限(总量口径):后续 ensure 只授予 min(req, 上限, 构造上限)。
+  // 交换/查询入口按当时的 Host 余量设置(计划 C6/I12)。
+  virtual void set_staging_limit(std::uint64_t total_bytes) = 0;
 
   // 异步拷贝(排队到传输流;host 侧源/目的缓冲须存活到 event_ready)。
   virtual void copy_h2d(void* dst_device, const void* src_host, std::uint64_t bytes) = 0;

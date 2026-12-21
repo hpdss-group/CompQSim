@@ -134,11 +134,11 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
                            const StageLocalIndex* local_index = nullptr,
                            const StageAliasPlan* alias_plan = nullptr);
 
-// 单个阶段起始 owner 传输的峰值增量(共用口径):接收侧帧载荷与解包租约同时
-// 存活至 complete(),计 payload + round(payload) + envelope;发送侧
-// 计发送帧(payload+envelope),Device 驻留还须计 Host 降级拷贝。
+// 单个阶段起始 owner 传输的峰值增量(RCCL 口径,计划 C6):arena 双向容量已在
+// transport 创建时计价一次(不入窗口瞬态);接收侧计落点槽 round(payload) +
+// 信封 + 分帧头;发送侧计信封(Host 临时)+ 分帧头(无 Host 降级拷贝)。
 std::uint64_t owner_transfer_charge(std::uint64_t payload_bytes, std::uint64_t envelope,
-                                    bool receiver, bool sender_device_tier);
+                                    bool receiver);
 
 // 每组瞬态对价:作为旧持有者的发送(实际载荷),作为 executor(至多一组)
 // 的输入接收(上界)+ 输出暂存(capacity_bound,含 Raw 回退,不重复预约)。

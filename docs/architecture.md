@@ -67,10 +67,10 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/state/` | 逻辑块身份与本地持有集合门面 | CompressedState（publish/retract/for_each_held;初始轮转分布仅用于初始化枚举）、BlockPlacement（初始分布） |
 | `src/compression/` | 编码格式与元数据 | BlockMeta+表示变体、容量上界公式、CompressedBlock（move-only 载荷租约持有者）；`quality/` 为质量矩/账本/组重认证/原子安装唯一模块（含 HIP-free 窗口选择器 `window_encoder`） |
 | `src/memory/` | 本地编码存储唯一权威 | MemoryManager（Host/Device 池、按 run_id 存储集合=唯一块表、容量预约、降级/回收、四口径核算）、DeviceAllocator 接口（HIP 实现在 backend/hip） |
-| `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v5、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend 贴出 + poll/Testall 推进；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
+| `src/communication/` | 通信层（MPI 头唯一所在） | RCL1 目录（rccl_directory）、全局波数切片（bulk_wave_plan）、BlockExchange 契约、RcclBlockExchange（MPI 目录 NBX + W 票 → RCCL 双 arena 波次状态机；R=1 本地路径）、LoopbackNetwork（测试回环，新目录/波次语义）、mpi_session（会话唯一持有 DeviceBulkTransport） |
 | `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、GroupOperation（推进式组执行，submit_gates/begin_group/end_group 配对提交）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
-| `src/backend/hip/` | HIP 实现 | `gate/` FP32 apply_gates（28 个 kernel 定义，含融合 tile 路径）；`codec/` 编解码（独立 HIP 量化与打包、内部 Raw/Zero；`engine/` 原生压缩器）；`session/` ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约 |
+| `src/backend/hip/` | HIP 实现 | `gate/` FP32 apply_gates（28 个 kernel 定义，含融合 tile 路径）；`codec/` 编解码（独立 HIP 量化与打包、内部 Raw/Zero；`engine/` 原生压缩器）；`session/` ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约；`comm/` RcclTransport（RCCL 唯一数据面：双 arena、单流、非阻塞 comm、波次状态） |
 
 ## 依赖方向
 
@@ -98,8 +98,8 @@ simulate() 与查询的失败边界（两构建一致）：
 
 ## 扩展点
 
-已落地：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；原生 codec scratch 复用（cmpSize 事件读回）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝）。
+已落地：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；原生 codec scratch 复用（cmpSize 事件读回）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进式后继提供器、交换波次状态机 poll、一窗口预取、安全点协调拒绝）；RCCL 唯一数据面（双 arena/全局波数 W/读租约/查询分块，旧 IPC 与 MPI 块载荷路径已删除，check_deps 旧符号守卫）。
 
-状态归属（88fe71e 后架构收敛）：Group 是计算与压缩的一致性边界。阶段质量按本 rank 物理块序直索引（`begin_group`/`end_group` 成对绑定，不再依赖编码/恢复顺序）；组预算以 `WindowBudgetLedger::GroupCredit` 值快照逐批结算、整组一次提交，Alias 仅决定 owner 预留并以组初始余额重认证；同卡配对与组内两条别名路径共用 `compression/quality` 的整组提案（`apply_alias_proposals`）整组认证与原子安装（非法提案修改前报错，预算拒绝保留普通编码）；Template/Real/Generic 三方决策由 HIP-free 窗口选择器（`compression/quality/window_encoder`）统一：后端只提供候选事实（模板提名一次发布：精确结构候选与经单块预准入的有损 Product 携带精确报价/预览矩；Real 只看剩余纯实槽；generic 已备包的精确报价/预览矩），选择器按固定阶梯（首选→被选中有损特殊候选替换 Generic→Raw，胜出精确槽位保持）整窗认证，后继门回调锚定首次异步提交之后。结构模板提名顺序为 Zero→Constant（首振幅）→Sparse（全部非零）→单项 Product（电路先验逐阶段传播、一次标量最小二乘拟合、FP32 实际重建）：逐分量精确时以恒等矩发布精确 Product，否则仅当本阶段允许有损且实测矩通过同一单块判据时发布有损 Product（获选打包时直测残差）；模板发布后不再补提名 Real，未发布模板的纯实槽仍有 Real 机会，Generic 按首选计划需要备包。旧双项 Phase/外部 hints 已删除，块/线格式 v5 与模板载荷 v2、IPC v2 一次切换，旧包明确拒绝。阶段起始 Owner 请求按 (owner,dest) 去重登记（见 `price_stage_owners`），普通窗口输入命中登记时引用缓存副本，准入按去重后口径计价。
+状态归属（88fe71e 后架构收敛）：Group 是计算与压缩的一致性边界。阶段质量按本 rank 物理块序直索引（`begin_group`/`end_group` 成对绑定，不再依赖编码/恢复顺序）；组预算以 `WindowBudgetLedger::GroupCredit` 值快照逐批结算、整组一次提交，Alias 仅决定 owner 预留并以组初始余额重认证；同卡配对与组内两条别名路径共用 `compression/quality` 的整组提案（`apply_alias_proposals`）整组认证与原子安装（非法提案修改前报错，预算拒绝保留普通编码）；Template/Real/Generic 三方决策由 HIP-free 窗口选择器（`compression/quality/window_encoder`）统一：后端只提供候选事实（模板提名一次发布：精确结构候选与经单块预准入的有损 Product 携带精确报价/预览矩；Real 只看剩余纯实槽；generic 已备包的精确报价/预览矩），选择器按固定阶梯（首选→被选中有损特殊候选替换 Generic→Raw，胜出精确槽位保持）整窗认证，后继门回调锚定首次异步提交之后。结构模板提名顺序为 Zero→Constant（首振幅）→Sparse（全部非零）→单项 Product（电路先验逐阶段传播、一次标量最小二乘拟合、FP32 实际重建）：逐分量精确时以恒等矩发布精确 Product，否则仅当本阶段允许有损且实测矩通过同一单块判据时发布有损 Product（获选打包时直测残差）；模板发布后不再补提名 Real，未发布模板的纯实槽仍有 Real 机会，Generic 按首选计划需要备包。旧双项 Phase/外部 hints 已删除；块格式 v5 与模板载荷 v2 不变，跨 rank 线协议切换为 RCL1 目录 + RCCL 波次（旧线协议明确拒绝，无兼容层）。阶段起始 Owner 请求按 (owner,dest) 去重登记（见 `price_stage_owners`），普通窗口输入命中登记时引用缓存副本，准入按去重后口径计价。
 
-仍预留的接缝（未实现）：门融合与 k 参数；块级自适应压缩；编码直写预留输出（按测量迭代）；局部性调度（executor 选择策略与组计算分离的接缝仍在 —— GPU 驻留与 executor 发布不等于调度优化已实现）；压缩通信聚合 / RDMA、GPU-aware MPI 与 RCCL；跨 Stage 保留稠密工作集 / 跳过重编码（改变编码轮次与误差行为，独立验收）；通用信用框架；传输分片重组与消息校验和；shots 采样。
+仍预留的接缝（未实现）：门融合与 k 参数；块级自适应压缩；编码直写预留输出（按测量迭代）；局部性调度（executor 选择策略与组计算分离的接缝仍在 —— GPU 驻留与 executor 发布不等于调度优化已实现）；压缩通信聚合 / RDMA（RCCL 数据面已落地，见 src/backend/hip/comm）；跨 Stage 保留稠密工作集 / 跳过重编码（改变编码轮次与误差行为，独立验收）；通用信用框架；传输分片重组与消息校验和；shots 采样。

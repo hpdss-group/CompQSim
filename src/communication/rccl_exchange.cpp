@@ -580,16 +580,23 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
         }
       }
       if (host_bytes > 0) {
-        std::uint64_t want = std::min(kStagingCapBytes, host_bytes);
+        const std::uint64_t in_use = st.transport->staging_in_use();
+        const std::uint64_t needed = std::min(kStagingCapBytes, host_bytes);
+        std::uint64_t limit_total = std::max(in_use, needed);
         if (st.cfg.host_memory_budget_mb != 0) {
+          // occupied 已含现存 staging 登记;新增量上限 = 当前余量。
           const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
           const std::uint64_t occupied = st.port->host_occupied_bytes();
           const std::uint64_t room = budget > occupied ? budget - occupied : 0;
-          want = std::min(want, room);
-          if (want == 0) set_error("host budget exhausted for pinned staging");
+          const std::uint64_t growth_want = needed > in_use ? needed - in_use : 0;
+          if (growth_want > room && room == 0 && in_use == 0) {
+            set_error("host budget exhausted for pinned staging");
+          }
+          limit_total = in_use + std::min(growth_want, room);
         }
-        if (local_error.empty() &&
-            st.transport->ensure_staging(want) == 0) {
+        st.transport->set_staging_limit(limit_total);
+        if (local_error.empty() && st.transport->staging_in_use() == 0 &&
+            st.transport->ensure_staging(limit_total) == 0) {
           set_error("pinned staging unavailable");
         }
       }

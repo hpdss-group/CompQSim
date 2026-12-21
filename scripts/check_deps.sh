@@ -96,4 +96,14 @@ then
   echo "check_deps: FAIL - module include direction rules" >&2
   exit 1
 fi
-echo "check_deps: OK (HIP/MPI boundaries, standalone compression, module directions)"
+# 旧符号禁止守卫(RCCL 迁移唯一路径,计划 C11/Step3):已删除的 IPC/打包/
+# 旧交换符号在源码零命中(文档与 exp/ 历史材料不在扫描范围)。
+old_hits=$(grep -rnE '\bIPC1\b|ipc_[a-z_]+\(|enable_device_ipc|kTag(Wire|Desc|IpcAck)Base|aggregate_blocks|aggregate_bytes|complete_may_block|MpiBlockExchange|IpcSlabManager|PackingConfig|message_upper_bound|kPacketBlockOverheadBytes' \
+  "$root/src" "$root/include" "$root/apps" "$root/benchmark" "$root/utils" "$root/tests" 2>/dev/null \
+  --include='*.cpp' --include='*.hpp' --include='*.hip' --include='*.inc' || true)
+if [[ -n "$old_hits" ]]; then
+  echo "check_deps: FAIL - legacy exchange symbols remain:" >&2
+  echo "$old_hits" >&2
+  exit 1
+fi
+echo "check_deps: OK (HIP/MPI boundaries, standalone compression, module directions, legacy-symbol ban)"

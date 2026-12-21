@@ -33,6 +33,7 @@
 #include "core/layout.hpp"
 #include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
 #include "core/fnv1a.hpp"
 #include "runtime/runtime.hpp"
@@ -40,6 +41,7 @@
 #include "state/orbit_alias_owner.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
 #include "runtime/result_parts.hpp"
+#include "runtime/transport_setup.hpp"
 #include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
@@ -152,6 +154,69 @@ struct SimulationResult::Impl {
   RunStats stats;
   Options options;  // 查询上下文延迟创建所需(device_id 已解析)
   std::uint64_t run_id = 0;
+  // 查询 transport(C7):simulate 时已解析设备与最小估算参数(会话取用)。
+  int device_id = -1;
+  std::uint64_t transport_fixed_context_bytes = 0;
+  std::uint64_t transport_min_workspace_bytes = 0;
+
+  // 查询前置:会话 transport 就绪(本地键命中免集体;失配才走 ensure 集体)。
+  // 结果对象不保存 transport 指针(计划 C9:A→B(设备)→查询 A 须通过)。
+  bulk::DeviceBulkTransport* ensure_query_transport() {
+    if (state.shard_size() <= 1) return nullptr;
+    if (device_id < 0) {
+      // 直构结果(测试驱动绕过 simulate 装配)无已解析设备:本地解析回退
+      // (与启动序步骤 2 同口径);解析失败保持 -1,由 ensure 票一致拒绝。
+      try {
+        const int visible = available_device_count();
+        const int local_rank = execution_session_info().local_rank;
+        if (visible > 0) device_id = resolve_device_id(-1, visible, local_rank);
+      } catch (...) {
+      }
+    }
+    const auto key = communication::detail::session_bulk_transport_key();
+    const bool ready = key.installed && key.world_size == state.shard_size() &&
+                       key.device_id == device_id;
+    if (!ready) {
+      runtime::SessionTransportRequest request;
+      request.device_id = device_id;
+      request.device_memory_budget_mb = options.device_memory_budget_mb;
+      request.host_memory_budget_mb = options.host_memory_budget_mb;
+      request.fixed_context_bytes = transport_fixed_context_bytes;
+      request.min_workspace_bytes = transport_min_workspace_bytes;
+      runtime::ensure_session_transport(request);
+    }
+    return communication::detail::session_bulk_transport();
+  }
+
+  // 查询 staging 上限(计划 I12):设预算时查询期不增长 pinned staging
+  // (存量复用;不足走 pageable 直拷回退,账本零新增),防与查询缓存预约
+  // 竞争同一预算;无预算时上限 8MiB 允许按需增长。
+  void apply_query_staging_limit(bulk::DeviceBulkTransport* transport) {
+    std::uint64_t limit_total = std::uint64_t{8} << 20;
+    if (options.host_memory_budget_mb != 0) {
+      limit_total = transport->staging_in_use();
+    }
+    transport->set_staging_limit(limit_total);
+  }
+
+  // 分块广播(C7):长度由调用方显式给出,删除 8B 长度广播;根侧免回拷。
+  void broadcast_amplitudes_tiled(std::vector<StateAmplitude>& amps, int root,
+                                  std::uint64_t count) {
+    if (count == 0 || state.shard_size() <= 1) return;
+    auto* transport = ensure_query_transport();
+    communication::BulkTransportLease lease;
+    apply_query_staging_limit(transport);
+    transport->query_broadcast(root, amps.data(), count * sizeof(StateAmplitude));
+  }
+
+  // 稀疏批量 ncclMax 归约(C7):每位恰一持有者,其余补零;保持位模式。
+  void allreduce_max_u64_tiled(std::uint64_t* values, std::size_t count) {
+    if (count == 0 || state.shard_size() <= 1) return;
+    auto* transport = ensure_query_transport();
+    communication::BulkTransportLease lease;
+    apply_query_staging_limit(transport);
+    transport->query_allreduce_max_u64(values, count);
+  }
   std::unique_ptr<QueryContext> query_context;
   // 单块解码缓存:同块连续查询不重复解码/广播。缓存填充为集体操作,
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
@@ -325,7 +390,8 @@ struct SimulationResult::Impl {
         owner_amps = decode_block(state.read_held(remote.owner), layout, options,
                                   query_context);
       }
-      communication::broadcast_amplitudes(owner_amps, owner_holder);
+      owner_amps.resize(static_cast<std::size_t>(layout.block_amplitudes()));
+      broadcast_amplitudes_tiled(owner_amps, owner_holder, layout.block_amplitudes());
       cache.resize(static_cast<std::size_t>(layout.block_amplitudes()));
       const float gain = state.reconstruction_gain();
       for (std::uint64_t j = 0; j < layout.block_amplitudes(); ++j) {
@@ -364,7 +430,8 @@ struct SimulationResult::Impl {
         cache.reserve(needed / sizeof(StateAmplitude));
       }
     }
-    communication::broadcast_amplitudes(cache, holder_of(id));
+    cache.resize(static_cast<std::size_t>(count));
+    broadcast_amplitudes_tiled(cache, holder_of(id), count);
     // Only a complete block may be reused by a subsequent query.
     cached_block = count == state.layout().block_amplitudes() ? id : ~BlockId{0};
     // Host 查询缓存进同一账本(单块振幅缓存,按实际 capacity 计账)。
@@ -417,7 +484,8 @@ struct SimulationResult::Impl {
       } else {
         picked.reserve(k);
       }
-      communication::broadcast_amplitudes(picked, owner_holder);
+      picked.resize(k);
+      broadcast_amplitudes_tiled(picked, owner_holder, k);
       return picked;
     }
     const int holder = holder_of(id);
@@ -437,7 +505,8 @@ struct SimulationResult::Impl {
     } else {
       picked.reserve(k);
     }
-    communication::broadcast_amplitudes(picked, holder);
+    picked.resize(k);
+    broadcast_amplitudes_tiled(picked, holder, k);
     return picked;
   }
 };
@@ -460,6 +529,9 @@ SimulationResult make_simulation_result(SimulationResultParts&& parts) {
   impl->stats = std::move(parts.stats);
   impl->options = std::move(parts.options);
   impl->run_id = parts.run_id;
+  impl->device_id = parts.device_id;
+  impl->transport_fixed_context_bytes = parts.transport_fixed_context_bytes;
+  impl->transport_min_workspace_bytes = parts.transport_min_workspace_bytes;
   if (impl->options.codec != "raw" && impl->state.shard_size() > 1) {
     const auto local = orbit_alias_table::records_of(impl->state);
     std::vector<orbit_alias_table::Record> local_remote;
@@ -673,7 +745,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       if (parallel && at) {
         // Unsigned MAX copies the sole contributing bit pattern verbatim.
         // Other ranks supply zero. No FP summation or loss of signed zero.
-        communication::allreduce_max_u64_span(packed.data(), at);
+        impl_->allreduce_max_u64_tiled(packed.data(), at);
         for (std::size_t cur = 0; cur < at; ++cur) {
           StateAmplitude value;
           std::memcpy(static_cast<void*>(&value), &packed[cur], sizeof(value));

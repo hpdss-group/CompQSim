@@ -8,7 +8,7 @@
 #include <string>
 
 #include "build_config.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/source_retirement.hpp"
 #include "state/orbit_alias_table.hpp"
@@ -17,6 +17,16 @@
 namespace compqsim {
 
 namespace {
+// RCCL 计价常数(计划 C6):RCL1 目录帧头 36B(保守地按块计价);
+// 未知元数据时信封上界 = 前缀 + 最大参数(alias 21B)= 41B。
+constexpr std::uint64_t kDirectoryFrameBytes = 36;
+constexpr std::uint64_t kMaxEnvelopeBytes =
+    compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
+
+std::uint64_t envelope_of(const compression::BlockMeta& meta) {
+  return compression::envelope_header_size(meta);
+}
+
 bool registry_hit(const OwnerRegistry* registry, BlockId id, int dest) {
   return registry != nullptr && registry->count({id, dest}) != 0;
 }
@@ -425,11 +435,13 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
 // ---- 窗口准入(③口径:瞬态完整预约 + 执行后持久集中)----
 
 std::uint64_t owner_transfer_charge(std::uint64_t payload_bytes, std::uint64_t envelope,
-                                    bool receiver, bool sender_device_tier) {
-  const std::uint64_t rounded =
-      payload_bytes == 0 ? 0 : memory::MemoryManager::round_capacity(payload_bytes);
-  if (receiver) return payload_bytes + rounded + envelope;
-  return payload_bytes + envelope + (sender_device_tier ? rounded : 0);
+                                    bool receiver) {
+  if (receiver) {
+    const std::uint64_t rounded =
+        payload_bytes == 0 ? 0 : memory::MemoryManager::round_capacity(payload_bytes);
+    return rounded + envelope + kDirectoryFrameBytes;
+  }
+  return envelope + kDirectoryFrameBytes;
 }
 
 std::vector<std::uint64_t> transient_footprints(
@@ -438,21 +450,19 @@ std::vector<std::uint64_t> transient_footprints(
     std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, const OwnerRegistry* registry, const StageLocalIndex* local_index,
     const StageAliasPlan* alias_plan) {
-  const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
   WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, local_index,
                                 alias_plan);
   planner.run();
   std::vector<std::uint64_t> footprints(static_cast<std::size_t>(window.group_count()), 0);
   for (const auto& local : planner.local_blocks()) {
     auto& bytes = footprints[static_cast<std::size_t>(local.position)];
-    bytes += capacity_bound + envelope;
+    bytes += capacity_bound + kMaxEnvelopeBytes;
     if (local.held_here && !local.registry_hit) {
-      // Held by me and executed by me: the historical held-block charge
-      // (frame build over the shard copy) applies unless the registry
-      // already delivered this block.
-      bytes += state.read_held(local.id).meta.payload_len + envelope;
+      // Held by me and executed by me: only the RCCL envelope temp is
+      // transient (payload stays in its pool slot; arena pre-charged).
+      bytes += envelope_of(state.read_held(local.id).meta);
     } else if (!local.held_here && !local.registry_hit && !local.local_synthesis) {
-      bytes += capacity_bound + envelope;
+      bytes += capacity_bound + kMaxEnvelopeBytes;
     }
   }
   for (const auto& [key, entry] : planner.entries()) {
@@ -461,16 +471,15 @@ std::vector<std::uint64_t> transient_footprints(
       return footprints[static_cast<std::size_t>(pos)];
     };
     if (entry.outbound && entry.ordinary_outbound) {
-      at(entry.outbound_position) += state.read_held(entry.id).meta.payload_len + envelope;
+      at(entry.outbound_position) += envelope_of(state.read_held(entry.id).meta);
     } else if (entry.outbound && entry.owner_outbound) {
       const auto& block = state.read_held(entry.id);
-      at(entry.owner_position) += owner_transfer_charge(
-          block.meta.payload_len, envelope, false,
-          block.payload.tier == MemoryTier::kDevice);
+      at(entry.owner_position) +=
+          owner_transfer_charge(block.meta.payload_len, envelope_of(block.meta), false);
     }
     if (entry.inbound && entry.owner_inbound && !entry.ordinary_inbound) {
       at(entry.owner_position) +=
-          owner_transfer_charge(capacity_bound, envelope, true, false);
+          owner_transfer_charge(capacity_bound, kMaxEnvelopeBytes, true);
     }
   }
   return footprints;
@@ -485,11 +494,10 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const OwnerRegistry* registry, const StageLocalIndex* local_index,
     const StageAliasPlan* alias_plan) {
   const std::uint64_t rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
-  const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
   const std::uint64_t pending_blocks =
       pending_payload == 0 ? 0 : (pending_payload - 1) / rounded_capacity + 1;
-  const std::uint64_t inbound_host_charge = capacity_bound + envelope + rounded_capacity +
-      sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
+  const std::uint64_t inbound_host_charge = capacity_bound + kMaxEnvelopeBytes +
+      rounded_capacity + sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
   WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, local_index,
                                 alias_plan);
   planner.run();
@@ -510,9 +518,8 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
       const auto& block = state.read_held(entry.id);
       const auto idx = static_cast<std::size_t>(
           entry.ordinary_outbound ? entry.outbound_position : entry.owner_position);
-      if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
-        delta_host[idx] += memory::MemoryManager::round_capacity(block.meta.payload_len);
-      delta_host[idx] += block.meta.payload_len + envelope;
+      // RCCL 发送无 Host 降级拷贝:仅信封临时计入持久 Host 增量。
+      delta_host[idx] += envelope_of(block.meta);
     }
     if (entry.inbound && entry.owner_inbound && !entry.ordinary_inbound) {
       delta_host[static_cast<std::size_t>(entry.owner_position)] += inbound_host_charge;

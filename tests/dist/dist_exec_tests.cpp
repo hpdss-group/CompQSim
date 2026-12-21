@@ -46,7 +46,8 @@
 #include "support/reference_sim.hpp"
 #include "support/sha256.hpp"
 #include "backend/execution_context.hpp"
-#include "communication/mpi_exchange.hpp"
+#include "communication/rccl_exchange.hpp"
+#include "runtime/transport_setup.hpp"
 #include "runtime/memory_payload_port.hpp"
 #include "memory/device_allocator.hpp"
 #include "runtime/device_binding.hpp"
@@ -513,7 +514,7 @@ TEST_CASE("heterogeneous budget kinds still participate together (np>=2)",
 
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
 TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups",
-          "[dist][window][ipc][prefetch]") {
+          "[dist][window][prefetch]") {
   namespace comm = compqsim::communication;
   const auto info = compqsim::execution_session_info();
   if (info.size < 2 || info.size > 8) return;
@@ -522,12 +523,12 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
   // between begin and complete. Make the first poll miss deterministically,
   // irrespective of how fast a peer or GPU happens to be.
   struct ObservedExchange final : comm::BlockExchange {
-    comm::MpiBlockExchange& mpi;
+    comm::RcclBlockExchange& mpi;
     const compqsim::RunStats& stats;
     unsigned started = 0, deferred = 0;
     std::uint64_t last_begin = 0;
     bool saw_lookahead = false;
-    ObservedExchange(comm::MpiBlockExchange& m, const compqsim::RunStats& s)
+    ObservedExchange(comm::RcclBlockExchange& m, const compqsim::RunStats& s)
         : mpi(m), stats(s) {}
     int rank() const override { return mpi.rank(); }
     int size() const override { return mpi.size(); }
@@ -540,7 +541,6 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
         Op(comm::ExchangeOperation inner, ObservedExchange& e)
             : op(std::move(inner)), owner(e), before(e.stats.attempted_groups) {}
         bool poll() override { return !std::exchange(first, false) && op.poll(); }
-        bool complete_may_block() const override { return op.complete_may_block(); }
         std::vector<compqsim::compression::CompressedBlock> complete() override {
           if (owner.stats.attempted_groups != before) ++owner.deferred;
           auto received = op.complete();
@@ -583,10 +583,17 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
   const auto id = comm::allocate_run_id();
   compqsim::CompressedState state(plan.layout, info.rank, info.size, id);
   compqsim::initialize_state(state, options, *context);
-  comm::ExchangeConfig config;
+  {
+    compqsim::runtime::SessionTransportRequest request;
+    request.device_id = options.device_id;
+    request.device_memory_budget_mb = options.device_memory_budget_mb;
+    request.host_memory_budget_mb = options.host_memory_budget_mb;
+    compqsim::runtime::ensure_session_transport(request);
+  }
+  comm::RcclExchangeConfig config;
   config.device_id = options.device_id;
   compqsim::runtime::MemoryPayloadPort port;
-  comm::MpiBlockExchange mpi(config, port);
+  comm::RcclBlockExchange mpi(comm::detail::session_bulk_transport(), &port, config);
   ObservedExchange exchange(mpi, context->stats());
   auto distribution = compqsim::execute_distributed(
       plan, state, options, *context, exchange, compqsim::WindowScheduler(info.size), switches);
@@ -594,17 +601,16 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
   REQUIRE(stats.compression_trials.size() == plan.stages.size());
   for (const auto& trial : stats.compression_trials) CHECK_FALSE(trial.exact);
   CHECK(exchange.started > plan.stages.size());
-  if (info.node_count == 1 &&
-      comm::allreduce_and(mpi.ipc_peer_count() == static_cast<std::size_t>(info.size - 1)))
-    CHECK(comm::allreduce_max_u64(mpi.ipc_packets_sent()) > 0);
+  CHECK(comm::allreduce_max_u64(mpi.waves_submitted()) > 0);
 #if COMPQSIM_CONTRACT_CHECKS
   CHECK(exchange.deferred > 0);
 #else
+  // C5 后继提供器:发布在 complete 前推进(安全点接管),两构建 deferred>0。
   CHECK(exchange.saw_lookahead);
-  CHECK(exchange.deferred == 0);
+  CHECK(exchange.deferred > 0);
 #endif
   auto result = compqsim::detail::make_simulation_result(
-      {std::move(state), std::move(distribution), 0., stats, options, id});
+      {std::move(state), std::move(distribution), 0., stats, options, id, options.device_id});
   // Native compression may change individual amplitudes. Check the entire
   // state against the analytical support, including the cancellation at q8.
   const auto got = result.amplitudes(compqsim::test::all_indices(14));
@@ -660,24 +666,40 @@ TEST_CASE("compressed exchange preserves raw H and complete packets across ranks
 
 TEST_CASE("persistent concentration beyond every completable path is rejected",
           "[dist][admission]") {
-  // ③容量集中:少组多 rank(8 块 × 4 MiB,inner=2 ⇒ 仅 2 个组)时
-  // executor 发布使全部状态集中于 2 个 rank。Host 21 MiB 先容纳
-  // 4 个 pinned 槽(16 MiB)、初始化 seed(4 MiB)及元数据,避免提前
-  // 拒绝上下文。np=4 时设备 26 MiB 扣除工作集 16 MiB 与源分片
-  // 8 MiB 后剩 2 MiB;Host 扣除 pinned 后仅余不足 5 MiB,不足以
-  // 容纳 16 MiB 输出组的持久增量及交换 → 集体一致明确拒绝
-  //(UniformConfigError,普通异常路径,不挂起/不 Abort)。
-  // np ≤ 2 时组数 ≥ rank 数,无集中(每 rank 恰一组,占用不增),紧
-  // 预算路径不触发 —— 仅在 np ≥ 4 断言拒绝;所有 np 断言放开预算正常。
+  // RCCL 固定占用(comm ~478MiB + 双 arena)下紧设备预算在 transport 创建/占用
+  // 复核阶段一致拒绝(计划 C6);通过创建但 Host 不足以容纳集中后持久增量时
+  // 仍在窗口准入拒绝。np>=4 时少组多 rank 集中触发窗口拒绝;np<=2 组数足够,
+  // 紧预算路径不触发。
   const World w = world();
   const Circuit circuit = layered_random_circuit(22, 3, 777u);
 
+  if (w.size >= 2) {
+    // (a) 低于 comm+arena 的创建拒绝(数值按 GATE0 实测重定,不跳过断言)。
+    Options tiny;
+    tiny.codec = "raw";
+    tiny.block_qubits = 19;
+    tiny.group_qubits = 21;
+    tiny.device_memory_budget_mb = 26;
+    tiny.host_memory_budget_mb = 21;
+    bool rejected = false;
+    std::string message;
+    try {
+      auto result = compqsim::simulate(circuit, tiny);
+    } catch (const compqsim::UniformConfigError& error) {
+      rejected = true;
+      message = error.what();
+    }
+    REQUIRE(rejected);
+    CHECK(message.find("budget") != std::string::npos);
+  }
+
   if (w.size >= 4) {
+    // (b) 通过创建、触发窗口准入拒绝:设备自动预算,Host 仅容上下文
+    // (pinned ~16MiB)而非 16MiB 输出组的持久集中增量。
     Options tight;
     tight.codec = "raw";
     tight.block_qubits = 19;
     tight.group_qubits = 21;
-    tight.device_memory_budget_mb = 26;
     tight.host_memory_budget_mb = 21;
     bool rejected_at_window = false;
     try {
@@ -691,7 +713,6 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   }
 
   Options open;
-
   open.codec = "raw";
   open.block_qubits = 19;
   open.group_qubits = 21;
@@ -859,11 +880,18 @@ TEST_CASE("startup failures are collective and leave the session reusable",
     expect_uniform(local, nullptr);
   }
   // Window-host admission participation differs per rank (startup
-  // digest admission term mismatch).
+  // digest admission term mismatch). 契约构建强制共同参与(计划 Step 0.3):
+  // 异预算一起完成且数值正确,随后会话仍可复用。
   {
     Options local = base;
     local.window_host_budget_mb = (w.rank % 2 == 0) ? 1 : 0;
+#if COMPQSIM_CONTRACT_CHECKS
+    auto result = compqsim::simulate(circuit, local);
+    CHECK(std::abs(result.norm() - 1.0) <=
+          compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+#else
     expect_uniform(local, "digest mismatch");
+#endif
   }
   // The execution session stays reusable after all rejected startups.
   {
@@ -1531,329 +1559,4 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
       CHECK(std::abs(result.norm() - 1.0) <= 0.01);
     }
   }
-}
-
-TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]") {
-  // No <hip/...> or <mpi.h> here (check_deps): device access goes through
-  // DeviceAllocator / MemoryManager only. Every rank runs the identical
-  // ring sequence, so all collectives match by construction.
-  const World w = world();
-  const auto info = compqsim::execution_session_info();
-  const int visible = compqsim::available_device_count();
-  // 节点内 IPC + 节点间 Wire 混合验证:单节点目标走 IPC,跨节点目标
-  // 自动回落 wire(各段按 has_ipc_peer 核对 IPC 计数与落点层级),
-  // 整例不再按 node_count 跳过(多节点下 local_size-1 断言照常成立)。
-  bool capable = w.size >= 2 && visible >= 2 && info.local_rank < visible;
-  capable = compqsim::communication::allreduce_and(capable);
-  if (!capable) return;
-  const int dev = compqsim::resolve_device_id(-1, visible, info.local_rank);
-  const int dst = (w.rank + 1) % w.size;
-  const int pred = (w.rank + w.size - 1) % w.size;
-
-  auto& manager = compqsim::memory::MemoryManager::instance();
-  if (manager.device_allocator(dev) == nullptr) {
-    manager.attach_device_allocator(dev, compqsim::memory::create_device_allocator(dev));
-  }
-  auto* alloc = manager.device_allocator(dev);
-  REQUIRE(alloc != nullptr);
-
-  using Block = compqsim::compression::CompressedBlock;
-  const auto pattern_byte = [](std::uint8_t seed, std::size_t i) -> std::byte {
-    return static_cast<std::byte>(static_cast<unsigned char>(seed + 131u * i));
-  };
-  const auto seed_for = [](unsigned tag, std::size_t i) -> std::uint8_t {
-    return static_cast<std::uint8_t>(tag * 17u + i * 29u + 3u);
-  };
-  const auto make_id = [](int sender, std::uint64_t seq) -> std::uint64_t {
-    return static_cast<std::uint64_t>(sender) * 100000 + seq;
-  };
-  const auto make_device_block = [&](std::uint64_t id, std::uint32_t len,
-                                     std::uint8_t seed) -> Block {
-    Block block;
-    block.id = id;
-    block.meta = compqsim::test::raw_meta(len / 8, len);
-    auto handle = manager.try_allocate_device(len, dev, 256, 1);
-    REQUIRE(!handle.null());
-    block.payload = handle;
-    std::vector<std::byte> host(len);
-    for (std::size_t i = 0; i < host.size(); ++i) host[i] = pattern_byte(seed, i);
-    alloc->copy_h2d(host.data(), manager.device_write(block.payload, len), len);
-    return block;
-  };
-  const auto make_host_block = [&](std::uint64_t id, std::uint32_t len,
-                                   std::uint8_t seed) -> Block {
-    Block block = compqsim::test::raw_block(id, std::byte{0}, len);
-    std::byte* dst_ptr = manager.host_write(block.payload, len);
-    for (std::size_t i = 0; i < len; ++i) dst_ptr[i] = pattern_byte(seed, i);
-    return block;
-  };
-  const auto make_zero_block = [&](std::uint64_t id) -> Block {
-    Block block;
-    block.id = id;
-    block.meta.representation = compqsim::compression::Representation::kZero;
-    block.meta.params = compqsim::compression::ZeroParams{};
-    block.meta.amplitude_count = 128;
-    block.meta.payload_len = 0;
-    return block;
-  };
-  const auto ptrs_of = [](const std::vector<Block>& blocks) {
-    std::vector<const Block*> ptrs;
-    ptrs.reserve(blocks.size());
-    for (const auto& b : blocks) ptrs.push_back(&b);
-    return ptrs;
-  };
-  const auto count_mismatch = [&](const std::byte* got, std::size_t len,
-                                  std::uint8_t seed) -> std::size_t {
-    std::size_t mismatches = 0;
-    for (std::size_t i = 0; i < len; ++i) {
-      if (got[i] != pattern_byte(seed, i)) ++mismatches;
-    }
-    return mismatches;
-  };
-  const auto check_device_pattern = [&](const Block& block, std::uint8_t seed) {
-    REQUIRE(block.payload.tier == compqsim::MemoryTier::kDevice);
-    std::vector<std::byte> got(block.meta.payload_len);
-    manager.copy_device_to_host(block.payload, got.data(), got.size());
-    CHECK(count_mismatch(got.data(), got.size(), seed) == 0);
-  };
-  const auto check_any_tier_pattern = [&](const Block& block, std::uint8_t seed) {
-    if (block.payload.tier == compqsim::MemoryTier::kDevice) {
-      check_device_pattern(block, seed);
-    } else {
-      REQUIRE(block.payload.tier == compqsim::MemoryTier::kHost);
-      const std::byte* got = manager.host_read(block.payload, block.meta.payload_len);
-      CHECK(count_mismatch(got, block.meta.payload_len, seed) == 0);
-    }
-  };
-
-  compqsim::communication::ExchangeConfig cfg;
-  cfg.device_id = dev;
-  cfg.device_memory_budget_mb = 256;
-  cfg.enable_device_ipc = true;
-  // One packet per dst so 12-block rounds exercise the >8 gather/scatter kernels.
-  cfg.packing.max_blocks_per_message = 64;
-  cfg.packing.max_message_bytes = std::uint64_t{16} << 20;
-  compqsim::runtime::MemoryPayloadPort payload_port;
-  compqsim::communication::MpiBlockExchange ex(cfg, payload_port);
-  // HIP IPC 仅节点内可达:期望对端数是本节点 local_size-1,而非全局
-  // size-1(多节点下每 rank 至多与同节点 peer 建 IPC,跨节点走 wire)。
-  REQUIRE(ex.ipc_peer_count() == static_cast<std::size_t>(info.local_size - 1));
-
-  // 1) kDevice -> kDevice round-trip (12 blocks > kDirectMemcpyThreshold=8).
-  {
-    std::vector<Block> src;
-    src.reserve(12);
-    for (std::uint32_t i = 0; i < 12; ++i) {
-      src.push_back(make_device_block(make_id(w.rank, i), 64u * 1024, seed_for(1, i)));
-    }
-    const std::uint64_t ipc_before = ex.ipc_packets_sent();
-    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-    auto received = op.complete();
-    REQUIRE(received.size() == 12);
-    // 发送侧看 dst:同节点 IPC 对端本轮必发 IPC 包,跨节点目标零 IPC。
-    // 接收侧看来源 pred:IPC 收到的块必为 Device 落点;wire 落点层级
-    // 由解码侧预算决定,不预设(两条判定不可混用,节点边界处分叉)。
-    if (ex.has_ipc_peer(dst)) {
-      CHECK(ex.ipc_packets_sent() - ipc_before >= 1);
-    } else {
-      CHECK(ex.ipc_packets_sent() == ipc_before);
-    }
-    for (std::uint32_t i = 0; i < 12; ++i) {
-      CHECK(received[i].id == make_id(pred, i));
-      if (ex.has_ipc_peer(pred)) {
-        check_device_pattern(received[i], seed_for(1, i));
-      } else {
-        check_any_tier_pattern(received[i], seed_for(1, i));
-      }
-      CHECK(src[i].payload.tier == compqsim::MemoryTier::kDevice);
-      check_device_pattern(src[i], seed_for(1, i));
-    }
-  }
-
-  // 2) Mixed kDevice + kZero + kHost + kDevice stream, exact order/tiers.
-  {
-    std::vector<Block> src;
-    src.reserve(4);
-    src.push_back(make_device_block(make_id(w.rank, 100), 8192, seed_for(2, 0)));
-    src.push_back(make_zero_block(make_id(w.rank, 101)));
-    src.push_back(make_host_block(make_id(w.rank, 102), 4096, seed_for(2, 2)));
-    src.push_back(make_device_block(make_id(w.rank, 103), 16384, seed_for(2, 3)));
-    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-    auto received = op.complete();
-    REQUIRE(received.size() == 4);
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      CHECK(received[i].id == make_id(pred, 100 + i));
-    }
-    check_device_pattern(received[0], seed_for(2, 0));
-    CHECK(received[1].meta.payload_len == 0);
-    CHECK(received[1].payload.null());
-    check_any_tier_pattern(received[2], seed_for(2, 2));
-    check_device_pattern(received[3], seed_for(2, 3));
-  }
-
-  // 3) begin() snapshot: mutating/releasing sources after begin() returns
-  // must not affect what the receiver gets.
-  {
-    const std::uint32_t len = 32u * 1024;
-    std::vector<Block> src;
-    src.reserve(4);
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      src.push_back(make_device_block(make_id(w.rank, 200 + i), len, seed_for(3, i)));
-    }
-    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-    const std::vector<std::byte> ff(len, std::byte{0xFF});
-    for (auto& block : src) {
-      alloc->copy_h2d(ff.data(), manager.device_write(block.payload, len), len);
-    }
-    src.clear();
-    auto received = op.complete();
-    REQUIRE(received.size() == 4);
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      CHECK(received[i].id == make_id(pred, 200 + i));
-      check_device_pattern(received[i], seed_for(3, i));
-    }
-  }
-
-  // 4) Send-slab growth across consecutive rounds (1 MiB, then 6 MiB > 4 MiB
-  // initial slab): the second round retires and regrows the slab.
-  {
-    {
-      std::vector<Block> src;
-      src.reserve(4);
-      for (std::uint32_t i = 0; i < 4; ++i) {
-        src.push_back(
-            make_device_block(make_id(w.rank, 300 + i), 256u * 1024, seed_for(4, i)));
-      }
-      auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-      auto received = op.complete();
-      REQUIRE(received.size() == 4);
-      for (std::uint32_t i = 0; i < 4; ++i) {
-        CHECK(received[i].id == make_id(pred, 300 + i));
-        check_device_pattern(received[i], seed_for(4, i));
-      }
-    }
-    {
-      std::vector<Block> src;
-      src.reserve(6);
-      for (std::uint32_t i = 0; i < 6; ++i) {
-        src.push_back(
-            make_device_block(make_id(w.rank, 400 + i), std::uint32_t{1} << 20, seed_for(5, i)));
-      }
-      auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-      auto received = op.complete();
-      REQUIRE(received.size() == 6);
-      for (std::uint32_t i = 0; i < 6; ++i) {
-        CHECK(received[i].id == make_id(pred, 400 + i));
-        check_device_pattern(received[i], seed_for(5, i));
-      }
-    }
-  }
-
-  // 5) Tight receiver budget: 2 MiB of kDevice blocks through a 1 MiB-budget
-  // exchange must arrive bit-exact (spilled to Host where budget exhausted).
-  {
-    compqsim::communication::ExchangeConfig tight_cfg = cfg;
-    tight_cfg.device_memory_budget_mb = 1;
-    compqsim::runtime::MemoryPayloadPort payload_port;
-    compqsim::communication::MpiBlockExchange tight_ex(tight_cfg, payload_port);
-    std::vector<Block> src;
-    src.reserve(4);
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      src.push_back(make_device_block(make_id(w.rank, 500 + i), 512u * 1024, seed_for(6, i)));
-    }
-    // P1 regression: slab physical capacity must be admitted before
-    // allocation. Occupied device bytes already exceed the 1 MiB budget
-    // by orders of magnitude at this point, so the 2 MiB slab round has
-    // zero room and must take the wire path — the pre-fix code allocated
-    // the 4 MiB minimum slab unconditionally and sent IPC1 packets.
-    // (Net occupied-delta would be masked by receiver-side idle reclaim.)
-    auto op = tight_ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-    auto received = op.complete();
-    REQUIRE(received.size() == 4);
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      CHECK(received[i].id == make_id(pred, 500 + i));
-      check_any_tier_pattern(received[i], seed_for(6, i));
-    }
-    CHECK(tight_ex.ipc_packets_sent() == 0);
-  }
-
-  // 6) Multi-peer all-to-all: 12 device blocks per peer (> kDirectMemcpyThreshold)
-  // in a single begin(); received order is ascending src, then send order.
-  {
-    const std::uint64_t ipc_before = ex.ipc_packets_sent();
-    std::vector<std::vector<Block>> src_by_dst(static_cast<std::size_t>(w.size));
-    for (int other = 0; other < w.size; ++other) {
-      if (other == w.rank) continue;
-      auto& src = src_by_dst[static_cast<std::size_t>(other)];
-      src.reserve(12);
-      for (std::size_t i = 0; i < 12; ++i) {
-        src.push_back(make_device_block(
-            make_id(w.rank, std::uint64_t{600} +
-                                static_cast<std::uint64_t>(other) * 100 + i),
-            64u * 1024, seed_for(7 + static_cast<unsigned>(other), i)));
-      }
-    }
-    std::vector<compqsim::communication::OutboundBlocks> outbound;
-    outbound.reserve(static_cast<std::size_t>(w.size - 1));
-    for (int other = 0; other < w.size; ++other) {
-      if (other == w.rank) continue;
-      outbound.push_back(compqsim::communication::OutboundBlocks{
-          other, ptrs_of(src_by_dst[static_cast<std::size_t>(other)])});
-    }
-    auto op = ex.begin(std::move(outbound));
-    auto received = op.complete();
-    REQUIRE(received.size() == static_cast<std::size_t>(w.size - 1) * 12);
-    // 混合通信核对:每同节点 IPC 对端恰 1 个 IPC 包(12 块单批),
-    // 跨节点对端零 IPC 包(走 wire)。
-    std::uint64_t expected_ipc_packets = 0;
-    for (int other = 0; other < w.size; ++other) {
-      if (other != w.rank && ex.has_ipc_peer(other)) ++expected_ipc_packets;
-    }
-    CHECK(ex.ipc_packets_sent() - ipc_before == expected_ipc_packets);
-    std::size_t idx = 0;
-    for (int src_rank = 0; src_rank < w.size; ++src_rank) {
-      if (src_rank == w.rank) continue;
-      for (std::size_t i = 0; i < 12; ++i) {
-        CHECK(received[idx].id ==
-              make_id(src_rank, std::uint64_t{600} +
-                                    static_cast<std::uint64_t>(w.rank) * 100 + i));
-        check_device_pattern(received[idx],
-                             seed_for(7 + static_cast<unsigned>(w.rank), i));
-        ++idx;
-      }
-    }
-    REQUIRE(idx == received.size());
-    // IPC 包数已在上方按同节点对端数精确核对(无对端时增量为 0 合法)。
-  }
-
-  // 7) Oversized chunked SDMA: 40 x 1 MiB (= 40 MiB > 32 MiB rx chunk cap)
-  // in a single begin() to the next rank.
-  {
-    const std::uint64_t ipc_before = ex.ipc_packets_sent();
-    std::vector<Block> src;
-    src.reserve(40);
-    for (std::size_t i = 0; i < 40; ++i) {
-      src.push_back(make_device_block(make_id(w.rank, std::uint64_t{1000} + i),
-                                      std::uint32_t{1} << 20, seed_for(7, i)));
-    }
-    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
-    auto received = op.complete();
-    REQUIRE(received.size() == 40);
-    // 发送看 dst(节点边界 rank 的 dst 跨节点时走 wire,增量合法为 0);
-    // 接收看 pred:IPC 来源必 Device 落点,wire 来源不预设层级。
-    if (ex.has_ipc_peer(dst)) {
-      CHECK(ex.ipc_packets_sent() - ipc_before >= 1);
-    } else {
-      CHECK(ex.ipc_packets_sent() == ipc_before);
-    }
-    for (std::size_t i = 0; i < 40; ++i) {
-      CHECK(received[i].id == make_id(pred, std::uint64_t{1000} + i));
-      if (ex.has_ipc_peer(pred)) {
-        check_device_pattern(received[i], seed_for(7, i));
-      } else {
-        check_any_tier_pattern(received[i], seed_for(7, i));
-      }
-    }
-  }
-  // Every Block local above is scoped and destroyed: no lease leaks.
 }

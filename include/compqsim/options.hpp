@@ -20,9 +20,6 @@
 //     临时空间);超限时先回收池空闲保留再判定。0 = 不检查。判定按本
 //     rank 分片,在初始化后、每个窗口提交点及查询分配前检查;0 ⇒ 不检查,
 //     仅统计峰值。
-//   - aggregate_blocks / aggregate_bytes:通信打包阈值(K 块 / 整条消息
-//     字节上限 B,含消息头与全部块信封;单块可超 B 独立成包)。纯性能
-//     参数,不影响数值结果、不进计划指纹。
 //   - window_host_budget_mb:有界组窗口的 Host 缓冲预算(MiB);0 ⇒ 不限
 //     (窗口仅受每 executor 一组的结构性约束)。纯性能参数。
 #pragma once
@@ -48,8 +45,6 @@ struct Options {
   FidelityStrategy fidelity_strategy = FidelityStrategy::kTriangle;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
-  std::size_t aggregate_blocks = 256;
-  std::uint64_t aggregate_bytes = std::uint64_t{16} << 20;  // 16 MiB
   std::size_t window_host_budget_mb = 0;
 
   double fidelity_target() const noexcept { return 1.0 - fidelity_error_budget; }

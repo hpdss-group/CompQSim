@@ -266,8 +266,6 @@ endif()
 # (Loopback transport is test-only; see compqsim_loopback_support below.)
 add_library(compqsim_comm
   src/communication/exchange.cpp
-  src/communication/wire_format.cpp
-  src/communication/ipc_wire_format.cpp
   src/communication/bulk_wave_plan.cpp
   src/communication/rccl_directory.cpp)
 target_link_libraries(compqsim_comm
@@ -299,8 +297,6 @@ if(COMPQSIM_WITH_MPI)
   find_package(MPI REQUIRED)
   add_library(compqsim_dist
     src/communication/mpi_session.cpp
-    src/communication/mpi_exchange.cpp
-    src/communication/ipc_slab_manager.cpp
     src/communication/rccl_exchange.cpp
     src/runtime/transport_setup.cpp
     src/runtime/distributed_result.cpp
@@ -486,8 +482,6 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/window_costs_tests.cpp
     tests/unit/window_encoder_tests.cpp
     tests/unit/window_scheduler_tests.cpp
-    tests/unit/wire_format_tests.cpp
-    tests/unit/ipc_wire_format_tests.cpp
     tests/unit/scratch_peak_math_tests.cpp
     tests/unit/batch_width_selection_tests.cpp
     tests/unit/gate_program_tests.cpp
@@ -570,44 +564,9 @@ if(COMPQSIM_WITH_TESTS)
         LABELS "premerge;cpu;mpi" PROCESSORS 3 TIMEOUT 30
         ENVIRONMENT "${_compqsim_mpi_test_env20}")
     endif()
-    compqsim_add_dist_driver(compqsim_ipc_abandon_abort_driver
-      tests/mpi/ipc_abandon_abort_driver.cpp)
-    add_test(NAME mpi_ipc_abandon_abort
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
-              $<TARGET_FILE:compqsim_ipc_abandon_abort_driver> --
-              "did not abort" "exchange protected region failure")
-    set_tests_properties(mpi_ipc_abandon_abort PROPERTIES
-      LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-      ENVIRONMENT "${_compqsim_mpi_test_env20}")
-    add_test(NAME mpi_ipc_unpack_abort
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
-              $<TARGET_FILE:compqsim_ipc_abandon_abort_driver> unpack-error --
-              "did not abort" "exchange protected region failure")
-    set_tests_properties(mpi_ipc_unpack_abort PROPERTIES
-      LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-      ENVIRONMENT "${_compqsim_mpi_test_env20}")
-    add_test(NAME mpi_ipc_bidir_unpack_abort
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
-              $<TARGET_FILE:compqsim_ipc_abandon_abort_driver> bidirectional-unpack-error --
-              "did not abort" "exchange protected region failure")
-    set_tests_properties(mpi_ipc_bidir_unpack_abort PROPERTIES
-      LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-      ENVIRONMENT "${_compqsim_mpi_test_env20}")
-    if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
-      compqsim_add_dist_driver(compqsim_exchange_abandon_abort_driver
-        tests/mpi/exchange_abandon_abort_driver.cpp)
-      add_test(NAME mpi_exchange_abandon_abort
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
-                $<TARGET_FILE:compqsim_exchange_abandon_abort_driver> --
-                "did not abort" "abandoned exchange operation before readiness confirmation")
-      set_tests_properties(mpi_exchange_abandon_abort PROPERTIES
-        LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-        ENVIRONMENT "${_compqsim_mpi_test_env20}")
-    endif()
     add_executable(compqsim_mpi_tests
       tests/mpi/main.cpp
-      tests/mpi/session_contract_tests.cpp
-      tests/mpi/exchange_tests.cpp)
+      tests/mpi/session_contract_tests.cpp)
     target_link_libraries(compqsim_mpi_tests
       PRIVATE compqsim_dist Catch2::Catch2 compqsim_build_config)
     target_include_directories(compqsim_mpi_tests
@@ -652,8 +611,6 @@ if(COMPQSIM_WITH_TESTS)
     # wrapper 超时收尾);通信域隔离注册 np=2(单节点亦可运行)。
     compqsim_add_dist_driver(compqsim_topology_driver tests/mpi/topology_driver.cpp)
     compqsim_add_dist_driver(compqsim_hang_driver tests/mpi/hang_driver.cpp)
-    compqsim_add_dist_driver(compqsim_exchange_abort_driver
-      tests/mpi/exchange_abort_driver.cpp)
     # 查询 Host 预算拒绝:独立的失败路径驱动 + 反相验收脚本(必须 Abort,
     # 不能成功返回)。缓存分配前拒绝,不引入新的跨 rank 协调通信。
     compqsim_add_dist_driver(compqsim_mpi_rc_driver
@@ -752,17 +709,6 @@ if(COMPQSIM_WITH_TESTS)
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_comm_isolation_tests>)
     set_tests_properties(mpi_comm_isolation_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
-
-    # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
-    # 场景随解码检查门控 —— 仅契约构建注册为 ctest(run_tests.sh
-    # premerge/extended 的 Debug 腿即含该注册)。
-    compqsim_add_dist_driver(compqsim_wire_fault_tests tests/mpi/wire_fault_tests.cpp)
-    if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
-      add_test(NAME wire_fault_tests
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
-                $<TARGET_FILE:compqsim_wire_fault_tests>)
-    set_tests_properties(wire_fault_tests PROPERTIES LABELS "premerge;mpi;wire" RESOURCE_LOCK "compqsim_gpu")
-    endif()
 
     # 集体通信探针(固定场景逐区间精确计数,验证正式构建
     # 未引入诊断通信)。驱动经链接序(拦截库先于 libmpi)把 MPI 集体符号
@@ -891,14 +837,6 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(multinode_dist_np16 PROPERTIES
       LABELS "extended;multinode;mpi" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1200
       SKIP_RETURN_CODE 77 ENVIRONMENT "COMPQSIM_MULTINODE_SLOTS=8")
-    if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
-      add_test(NAME multinode_wire_fault_np2
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_multinode.sh 2
-                $<TARGET_FILE:compqsim_wire_fault_tests>)
-      set_tests_properties(multinode_wire_fault_np2 PROPERTIES
-        LABELS "extended;multinode;mpi;wire" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600
-        SKIP_RETURN_CODE 77 ENVIRONMENT "COMPQSIM_MULTINODE_SLOTS=1")
-    endif()
     # 完整多节点验收矩阵(拓扑/数值/隔离/借用/中止/线协议故障/超时清理/
     # 多节点冒烟逐腿裁定):COMPQSIM_RUN_MULTINODE=1 时委托
     # scripts/run_dist_multinode.sh(自带 hostfile 与端点解析)。

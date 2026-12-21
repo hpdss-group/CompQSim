@@ -43,18 +43,28 @@ void digest_decision(Fnv1a& h, const StageScheduleDecision& decision) {
 
 }  // namespace
 
-std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan,
-                               const Options& options) {
+std::uint64_t input_fingerprint(const Circuit& circuit, const Options& options,
+                                std::uint64_t env_digest, bool admission_participates) {
   Fnv1a h;
-  // ---- 电路摘要(含 global_phase;readout/barrier 不影响数值,不纳入)----
   h.u64(circuit.num_qubits);
   h.f64(circuit.global_phase);
   h.u64(circuit.ops.size());
   for (const GateOp& op : circuit.ops) digest_op(h, op);
+  h.u64(env_digest);
+  // 影响规划的原始 options(0 默认值照常参与:不同声明 → 不同指纹)。
+  h.u64(static_cast<std::uint64_t>(options.block_qubits));
+  h.u64(static_cast<std::uint64_t>(options.group_qubits));
+  for (const char c : options.codec) h.byte(static_cast<std::uint8_t>(c));
+  h.byte(0);
+  h.f64(options.fidelity_error_budget);
+  h.u32(static_cast<std::uint32_t>(options.fidelity_layout));
+  h.u32(static_cast<std::uint32_t>(options.fidelity_strategy));
+  h.byte(admission_participates ? 1 : 0);
+  return h.state;
+}
 
-  // layout 由 circuit.num_qubits 与 config.block_qubits 决定,不重复哈希。
-
-  // ---- 全部 Stage 边界/inner/模板 ----
+std::uint64_t plan_structure_fingerprint(const ExecutionPlan& plan) {
+  Fnv1a h;
   h.u64(plan.config.block_qubits);
   h.u64(plan.config.group_qubits);
   h.byte(static_cast<std::uint8_t>(plan.config.workspace));
@@ -85,17 +95,6 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
       }
     }
   }
-
-  // ---- 数值相关 Options(排除 device_id 与纯性能参数)----
-  // The resolved plan config is hashed above; do not hash the raw Options
-  // zero defaults here (they no longer determine the executed geometry.
-  for (const char c : options.codec) h.byte(static_cast<std::uint8_t>(c));
-  h.byte(0);
-  h.f64(options.fidelity_error_budget);
-  h.u32(static_cast<std::uint32_t>(options.fidelity_layout));
-  h.u32(static_cast<std::uint32_t>(options.fidelity_strategy));
-
-
   return h.state;
 }
 

@@ -27,9 +27,9 @@
 #include "backend/execution_context.hpp"
 #include "build_config.hpp"
 #include "communication/exchange.hpp"
-#include "communication/mpi_exchange.hpp"
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
+#include "communication/rccl_exchange.hpp"
+#include "runtime/transport_setup.hpp"
 #include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
 #include "planner/circuit_simplifier.hpp"
@@ -81,6 +81,7 @@ constexpr std::uint64_t RunStats::* kSummedStats[] = {
     &RunStats::device_resident_bytes,
     &RunStats::device_spill_count,
     &RunStats::async_overlap_polls,
+    &RunStats::successor_prelaunched_groups,
     &RunStats::oom_events,
     &RunStats::oom_recovered,
     &RunStats::oom_spilled,
@@ -91,6 +92,8 @@ constexpr std::uint64_t RunStats::* kMaxStats[] = {
     &RunStats::stages,
     &RunStats::host_peak_transient_bytes,
     &RunStats::device_pool_peak_bytes,
+    &RunStats::comm_rounds,
+    &RunStats::comm_waves,
 };
 
 constexpr double RunStats::* kMaxTimings[] = {
@@ -159,7 +162,9 @@ namespace detail {
 SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
                                ExecutorPolicy executor_policy,
                                StageCaptureFn stage_capture, void* stage_capture_user) {
-  // 守卫与一致配置校验(可信相同输入下确定性)在执行区之外,普通抛出。
+  // C3 线性启动序(共同决策):本地校验 → 设备解析 → pre-comm 门 →
+  // 自适应共同化 → ensure transport → 规划(+容量协商/错误汇聚保留)→
+  // 最终摘要。决定是否进入某集合通信的条件全体一致。
   if (!execution_session_active()) {
     throw_invalid(
         "simulate: execution session not initialized (call initialize_execution_session "
@@ -168,222 +173,85 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   const ExecutionSessionInfo info = execution_session_info();
   const int R = info.size;
 
-  // ---- 启动校验(所有 rank、Raw/Native 两路径一致执行)----
-  // 任何可能因 rank 不同而失败的本地检查(配置/env/计划/支持矩阵)
-  // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
-  // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
+  // ---- 1 本地校验(只记录错误,不抛)----
   compression::CompressionEnvironmentDescription env;
   compression::RuntimeSwitches runtime_switches;
-  ExecutionPlan execution_plan;
-  std::vector<pauli_orbit::Mask> orbit_masks;
   std::optional<Circuit> simplified_circuit;
   const Circuit* effective_circuit = &circuit;
-  int selected_device = -1;
-#if COMPQSIM_HAS_HIP
-  std::optional<NativePlanLimits> limits;
-  bool adaptive_native = false;
-#endif
-  std::vector<StageProductPrior> product_priors;
   std::string startup_error;
-  std::uint64_t startup_digest = 0;
-  const auto check_plan = [&] {
-    const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, effective_circuit->num_qubits, execution_plan.config.block_qubits,
-        execution_plan.layout.num_blocks());
-    if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != "raw") {
-      orbit_masks = pauli_orbit::stage_masks(*effective_circuit, execution_plan);
-      // Product priors are derived from the simplified circuit and the
-      // final plan, after fixed/adaptive plans converge here. Raw stages
-      // keep the exact bypass and need no prior.
-      product_priors = build_stage_product_priors(*effective_circuit, execution_plan);
-    } else {
-      product_priors.clear();
-    }
-#if COMPQSIM_HAS_HIP
-    // Explicit memory budgets are validated from the same context estimate the
-    // allocator uses, so a budget rejection is a clean collective config error.
-    // The adaptive probe also resolves an automatic device. Only a still
-    // unbound device uses the configured quota as its admission upper bound.
-    if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
-      auto& manager = memory::MemoryManager::instance();
-      ContextMemorySnapshot snapshot;
-      snapshot.rank_count = static_cast<std::size_t>(R);
-      const std::uint64_t device_budget = options.device_memory_budget_mb
-          ? (std::uint64_t(options.device_memory_budget_mb) << 20)
-          : std::numeric_limits<std::uint64_t>::max();
-      const int device = selected_device >= 0 ? selected_device : options.device_id;
-      if (device >= 0) {
-        const auto occupied = manager.device_occupied_bytes(device) - manager.reclaimable_bytes(device);
-        snapshot.device_room_bytes =
-            device_budget > occupied ? device_budget - occupied : 0;
-      } else {
-        snapshot.device_room_bytes = device_budget;
-      }
-      const std::uint64_t host_budget = options.host_memory_budget_mb
-          ? (std::uint64_t(options.host_memory_budget_mb) << 20)
-          : std::numeric_limits<std::uint64_t>::max();
-      const std::uint64_t host_used = manager.host_usage().occupied_bytes();
-      snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
-      const ContextMemoryEstimate estimate = estimate_context_memory(
-          options, execution_plan, snapshot,
-          runtime_switches.norm_audit && options.codec == "native");
-      if (estimate.device_bytes > snapshot.device_room_bytes ||
-          estimate.host_bytes > snapshot.host_room_bytes)
-        throw UniformConfigError(
-            "execution context memory demand exceeds the configured budget");
-    }
-#endif
-    // 指纹第一参数故意用原始 circuit(而非化简电路):与下方由化简电路
-    // 生成的 execution_plan 一同哈希,原始输入差异在摘要层不可见化简。
-    startup_digest = compression::combine_startup_digest(
-        compression::combine_startup_digest(
-            plan_fingerprint(circuit, execution_plan, options), env.digest),
-        admission_participates(options.window_host_budget_mb,
-                               options.host_memory_budget_mb, kContractChecks)
-            ? 1
-            : 0);
-  };
+  bool adaptive_local = false;
   try {
     validate_circuit(circuit);
     env = compression::describe_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
     runtime_switches = compression::runtime_switches(env);
-    // 复用 Planner 的位宽/配置检查(与原规划入口同一配置错误):公共校验
-    // 允许声明远超 63 位的电路,而化简器按位宽分配 O(n) 状态,必须先以
-    // 该检查拒绝超宽电路,避免在规划拒绝之前先做大分配。plan() 随后
-    // 仍会复检(并解析跨 rank 的默认组宽),此处仅提前同一检查。
     static_cast<void>(resolve_plan_config(options, circuit.num_qubits));
-    // 电路语义化简(纯 CPU 确定性预处理,各 rank 同输入必然同输出):
-    // 化简保持 ops 长度/位置,执行计划、Alias 与验证统一消费化简电路;
-    // 启动摘要仍哈希原始电路 + 由化简电路生成的计划,rank 间原始输入差异
-    // 不被化简掩盖。Product 先验由化简电路与最终计划在 check_plan 内生成。
     simplified_circuit = simplify_circuit(circuit);
     if (simplified_circuit) effective_circuit = &*simplified_circuit;
 #if COMPQSIM_HAS_HIP
     // Bounded host windows use separate admission.
-    adaptive_native =
+    adaptive_local =
         effective_circuit->num_qubits > kDefaultGroupQubits &&
         options.block_qubits < 29 && options.block_qubits <= effective_circuit->num_qubits &&
         options.codec == "native" &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         !options.window_host_budget_mb && !options.host_memory_budget_mb;
-    if (adaptive_native) {
-      Options local = options;
-      try {
-        local.device_id = resolve_device_id(options.device_id, available_device_count(),
-                                            info.local_rank);
-        limits = native_plan_limits(local, runtime_switches.norm_audit);
-      } catch (const UniformConfigError&) {
-        // Pure parameter guards stay coordinated configuration errors and
-        // return through startup_error.
-        throw;
-      } catch (const std::exception& e) {
-        // Device-state / local planning failures are execution-class: fail
-        // the job with rank diagnostics instead of coordinating them into a
-        // UniformConfigError through startup_error.
-        std::fprintf(stderr,
-                     "[rank %d] compqsim: unrecoverable adaptive planning failure: %s\n",
-                     info.rank, e.what());
-        std::fflush(stderr);
-        communication::session_abort(42);
-      }
-      limits->topology = communication::session_topology();
-      if (info.node_count > 1) {
-        limits->exchange_multiplier = 1.;
-        limits->inter_node_exchange_multiplier = 4.;
-      }
-      selected_device = local.device_id;
-    }
-    if (!adaptive_native)
 #endif
-    {
-      // Fixed-cut paths (small/Planar/bounded) keep the original boundary:
-      // plan with the session topology bound into its stage decisions, then
-      // the coordinated check_plan. Alias-mode cost selection only runs on
-      // the adaptive path above, whose limits model matches its layout.
-      execution_plan = plan(*effective_circuit, options, R, {}, 0,
-                            communication::session_topology());
-      check_plan();
-    }
   } catch (const std::exception& e) {
     startup_error = e.what();
   }
-  {
-    // Reuse the startup MIN: errors sort first by rank, then adaptive
-    // capacities by bytes. Standard plans contribute the neutral element.
-    // Even mismatched options reach the same collective before digest checks.
-    constexpr auto none = std::numeric_limits<std::uint64_t>::max();
-    const auto rank = static_cast<std::uint64_t>(info.rank);
-    auto vote = startup_error.empty() ? none : rank;
-#if COMPQSIM_HAS_HIP
-    const auto ranks = static_cast<std::uint64_t>(R);
-    if (limits && startup_error.empty()) vote = ranks + std::min(limits->usable, none - ranks - 1);
-#endif
-    auto first_bad = communication::allreduce_min_u64(vote);
-#if COMPQSIM_HAS_HIP
-    if (limits && first_bad >= ranks) {
-      try {
-        limits->usable = first_bad - ranks;
-        std::optional<Circuit> reoriented;
-        execution_plan = schedule_cost::select_native(
-            *effective_circuit, options, R, *limits, reoriented);
-        if (reoriented) {
-          simplified_circuit = std::move(*reoriented);
-          effective_circuit = &*simplified_circuit;
-        }
-        check_plan();
-      } catch (const std::exception& e) {
-        startup_error = e.what();
-      }
-    }
-#endif
-    const bool valid = startup_error.empty();
-    if (!communication::allreduce_and(valid)) {
-      // Only an error after negotiating capacity needs a new reporting rank.
-      if (first_bad >= static_cast<std::uint64_t>(R))
-        first_bad = communication::allreduce_min_u64(valid ? none : rank);
-      std::vector<std::byte> message;
-      if (!valid)
-        message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
-                       reinterpret_cast<const std::byte*>(startup_error.data()) +
-                           startup_error.size());
-      communication::broadcast_bytes(message, static_cast<int>(first_bad));
-      throw UniformConfigError(std::string(reinterpret_cast<const char*>(message.data()),
-                                           message.size()));
-    }
-    const std::uint64_t lo = communication::allreduce_min_u64(startup_digest);
-    const std::uint64_t hi = communication::allreduce_max_u64(startup_digest);
-    if (lo != hi)
-      throw UniformConfigError(
-          "startup configuration digest mismatch across ranks (options, environment, "
-          "hints file content, circuit, plan and admission participation must be identical)");
+
+  // ---- 2 设备解析(-1=auto;失败记入错误票)----
+  int selected_device = -1;
+  std::string device_error;
+  try {
+    selected_device = resolve_device_id(options.device_id, available_device_count(),
+                                        info.local_rank);
+  } catch (const std::exception& e) {
+    device_error = e.what();
   }
 
-  try {
-    // ---- 执行区----
-    // 设备绑定:一次性解析(-1=auto);纯参数守卫失败 → UniformConfigError,
-    // 依赖本地设备状态的失败(可能单 rank)→ std::runtime_error,落入下方
-    // 执行失败 Abort(不新增归约)。
-    Options effective = options;
-    if (selected_device >= 0) {
-      effective.device_id = selected_device;
-#if COMPQSIM_HAS_HIP
-      if (adaptive_native) effective.group_qubits = execution_plan.config.group_qubits;
-#endif
-    } else {
-      effective.device_id = resolve_device_id(options.device_id, available_device_count(),
-                                              info.local_rank);
+  // ---- 3 pre-comm 门(全部全体一致集合调用)----
+  std::uint64_t startup_input_fingerprint = 0;
+  {
+    // 3a 错误票 min(校验/设备错误);失败时由票面 rank 广播诊断。
+    const bool local_bad = !startup_error.empty() || !device_error.empty();
+    const auto ticket = communication::allreduce_min_u64(
+        local_bad ? static_cast<std::uint64_t>(info.rank)
+                  : std::numeric_limits<std::uint64_t>::max());
+    if (ticket != std::numeric_limits<std::uint64_t>::max()) {
+      std::string message;
+      if (static_cast<int>(ticket) == info.rank) {
+        message = startup_error.empty() ? device_error : startup_error;
+        if (!device_error.empty() && !startup_error.empty()) message += "; " + device_error;
+      }
+      std::vector<std::byte> bytes(
+          reinterpret_cast<const std::byte*>(message.data()),
+          reinterpret_cast<const std::byte*>(message.data()) + message.size());
+      communication::broadcast_bytes(bytes, static_cast<int>(ticket));
+      throw UniformConfigError(
+          std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     }
-
-    if constexpr (kContractChecks) {
-      // 节点内物理唯一性(契约构建):交换所选设备稳定标识,重复 = AND
-      // 协调后一致报错。正式构建不执行 —— 调用者负责正确设备映射。
+    // 3b 输入指纹 MIN/MAX(设备/预算数值不入指纹;admission 位入)。
+    const bool admission = admission_participates(options.window_host_budget_mb,
+                                                  options.host_memory_budget_mb,
+                                                  kContractChecks);
+    const std::uint64_t input_fp =
+        input_fingerprint(circuit, options, env.digest, admission);
+    const std::uint64_t lo = communication::allreduce_min_u64(input_fp);
+    const std::uint64_t hi = communication::allreduce_max_u64(input_fp);
+    if (lo != hi) {
+      throw UniformConfigError(
+          "startup configuration digest mismatch across ranks (circuit, environment, "
+          "planning options and admission participation must be identical)");
+    }
+    // 3d 设备物理唯一性(全构建,R>1):节点内 Allgather + 世界 AND 去重。
+    if (R > 1) {
       std::string physical_error;
       std::uint64_t physical_hash = 0;
       try {
         detail::Fnv1a h;
-        const std::string pid = device_physical_id(effective.device_id);
+        const std::string pid = device_physical_id(selected_device);
         h.bytes(pid.data(), pid.size());
         physical_hash = h.state;
       } catch (const std::exception& e) {
@@ -411,11 +279,187 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
             : physical_error);
       }
     }
+    // 保存输入指纹供步骤 8 组合(经下方变量传递)。
+    startup_input_fingerprint = input_fp;
+  }
+
+  // ---- 4 规划模式共同化:全自适应或全固定 ----
+  bool adaptive_native = false;
+#if COMPQSIM_HAS_HIP
+  adaptive_native = communication::allreduce_and(adaptive_local);
+#endif
+
+  // ---- 5 R>1:ensure_session_transport(唯一创建入口)----
+  std::uint64_t transport_fixed_context = 0;
+  std::uint64_t transport_min_workspace = 0;
+  if (R > 1) {
+    runtime::SessionTransportRequest request;
+    request.device_id = selected_device;
+    request.device_memory_budget_mb = options.device_memory_budget_mb;
+    request.host_memory_budget_mb = options.host_memory_budget_mb;
+    try {
+      const PlanConfig resolved = resolve_plan_config(options, circuit.num_qubits);
+      ExecutionPlan minimal;
+      minimal.config.block_qubits = resolved.block_qubits;
+      minimal.config.group_qubits = resolved.block_qubits;
+      minimal.layout = StateLayout(circuit.num_qubits, resolved.block_qubits);
+      ContextMemorySnapshot snapshot;
+      snapshot.rank_count = static_cast<std::size_t>(R);
+      const auto estimate = estimate_context_memory(options, minimal, snapshot, false);
+      const std::uint64_t workspace_min =
+          std::uint64_t{1} << resolved.block_qubits;
+      transport_min_workspace = workspace_min * sizeof(float) * 2;
+      transport_fixed_context =
+          estimate.device_bytes > transport_min_workspace
+              ? estimate.device_bytes - transport_min_workspace
+              : 0;
+    } catch (...) {
+      // 最小估算失败不独立决策:预留 0,ensure 内容量票与预算复核兜底。
+      transport_fixed_context = 0;
+      transport_min_workspace = 0;
+    }
+    request.fixed_context_bytes = transport_fixed_context;
+    request.min_workspace_bytes = transport_min_workspace;
+    runtime::ensure_session_transport(request);
+  }
+
+  // ---- 6 规划(固定/自适应分支均为纯本地)+ structure 指纹 ----
+  ExecutionPlan execution_plan;
+  std::vector<pauli_orbit::Mask> orbit_masks;
+  std::vector<StageProductPrior> product_priors;
+  std::uint64_t structure_digest = 0;
+  const auto check_plan = [&] {
+    const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
+        options, effective_circuit->num_qubits, execution_plan.config.block_qubits,
+        execution_plan.layout.num_blocks());
+    if (!matrix.ok) throw UniformConfigError(matrix.error);
+    if (options.codec != "raw") {
+      orbit_masks = pauli_orbit::stage_masks(*effective_circuit, execution_plan);
+      product_priors = build_stage_product_priors(*effective_circuit, execution_plan);
+    } else {
+      product_priors.clear();
+    }
+#if COMPQSIM_HAS_HIP
+    if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
+      auto& manager = memory::MemoryManager::instance();
+      ContextMemorySnapshot snapshot;
+      snapshot.rank_count = static_cast<std::size_t>(R);
+      const std::uint64_t device_budget = options.device_memory_budget_mb
+          ? (std::uint64_t(options.device_memory_budget_mb) << 20)
+          : std::numeric_limits<std::uint64_t>::max();
+      // transport 占用已由 external 账本计入 device_occupied_bytes。
+      const auto occupied = manager.device_occupied_bytes(selected_device) -
+                            manager.reclaimable_bytes(selected_device);
+      snapshot.device_room_bytes =
+          device_budget > occupied ? device_budget - occupied : 0;
+      const std::uint64_t host_budget = options.host_memory_budget_mb
+          ? (std::uint64_t(options.host_memory_budget_mb) << 20)
+          : std::numeric_limits<std::uint64_t>::max();
+      const std::uint64_t host_used = manager.host_usage().occupied_bytes();
+      snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
+      const ContextMemoryEstimate estimate = estimate_context_memory(
+          options, execution_plan, snapshot,
+          runtime_switches.norm_audit && options.codec == "native");
+      if (estimate.device_bytes > snapshot.device_room_bytes ||
+          estimate.host_bytes > snapshot.host_room_bytes)
+        throw UniformConfigError(
+            "execution context memory demand exceeds the configured budget");
+    }
+#endif
+    structure_digest = plan_structure_fingerprint(execution_plan);
+  };
+#if COMPQSIM_HAS_HIP
+  std::optional<NativePlanLimits> limits;
+  if (adaptive_native) {
+    try {
+      Options local = options;
+      local.device_id = selected_device;
+      limits = native_plan_limits(local, runtime_switches.norm_audit);
+      limits->topology = communication::session_topology();
+      if (info.node_count > 1) {
+        limits->exchange_multiplier = 1.;
+        limits->inter_node_exchange_multiplier = 4.;
+      }
+    } catch (const std::exception& e) {
+      // 规划错误到达共同错误票(步骤 7),不提前抛出/中止。
+      startup_error = e.what();
+    }
+  } else
+#endif
+  {
+    try {
+      execution_plan = plan(*effective_circuit, options, R, {}, 0,
+                            communication::session_topology());
+      check_plan();
+    } catch (const std::exception& e) {
+      startup_error = e.what();
+    }
+  }
+
+  // ---- 7 容量协商 + 错误汇聚(保留既有职责,不以摘要替代)----
+  {
+    constexpr auto none = std::numeric_limits<std::uint64_t>::max();
+    const auto rank = static_cast<std::uint64_t>(info.rank);
+    auto vote = startup_error.empty() ? none : rank;
+#if COMPQSIM_HAS_HIP
+    const auto ranks = static_cast<std::uint64_t>(R);
+    if (limits && startup_error.empty()) vote = ranks + std::min(limits->usable, none - ranks - 1);
+#endif
+    auto first_bad = communication::allreduce_min_u64(vote);
+#if COMPQSIM_HAS_HIP
+    if (limits && first_bad >= ranks) {
+      try {
+        limits->usable = first_bad - ranks;
+        std::optional<Circuit> reoriented;
+        execution_plan = schedule_cost::select_native(
+            *effective_circuit, options, R, *limits, reoriented);
+        if (reoriented) {
+          simplified_circuit = std::move(*reoriented);
+          effective_circuit = &*simplified_circuit;
+        }
+        check_plan();
+      } catch (const std::exception& e) {
+        startup_error = e.what();
+      }
+    }
+#endif
+    const bool valid = startup_error.empty();
+    if (!communication::allreduce_and(valid)) {
+      if (first_bad >= static_cast<std::uint64_t>(R))
+        first_bad = communication::allreduce_min_u64(valid ? none : rank);
+      std::vector<std::byte> message;
+      if (!valid)
+        message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
+                       reinterpret_cast<const std::byte*>(startup_error.data()) +
+                           startup_error.size());
+      communication::broadcast_bytes(message, static_cast<int>(first_bad));
+      throw UniformConfigError(std::string(reinterpret_cast<const char*>(message.data()),
+                                           message.size()));
+    }
+  }
+
+  // ---- 8 最终 startup_digest = combine(input, structure) MIN/MAX ----
+  {
+    const std::uint64_t startup_digest =
+        startup_digest_of(startup_input_fingerprint, structure_digest);
+    const std::uint64_t lo = communication::allreduce_min_u64(startup_digest);
+    const std::uint64_t hi = communication::allreduce_max_u64(startup_digest);
+    if (lo != hi)
+      throw UniformConfigError(
+          "startup configuration digest mismatch across ranks (options, environment, "
+          "hints file content, circuit, plan and admission participation must be identical)");
+  }
+
+  try {
+    // ---- 执行区----
+    Options effective = options;
+    effective.device_id = selected_device;
+#if COMPQSIM_HAS_HIP
+    if (adaptive_native) effective.group_qubits = execution_plan.config.group_qubits;
+#endif
 
     if constexpr (kContractChecks) {
-      // executor 策略跨 rank 一致性:策略是 simulate_spmd 的显式输入,
-      // 与 circuit/options 同级的 SPMD 前提 —— MIN==MAX 校验(误用 =
-      // 协调后一致报错;同时为 dist 测试的策略注入提供传播证据)。
+      // executor 策略跨 rank 一致性(MIN==MAX,协调后一致报错)。
       const std::uint64_t policy_code = static_cast<std::uint64_t>(executor_policy);
       const std::uint64_t policy_min = communication::allreduce_min_u64(policy_code);
       const std::uint64_t policy_max = communication::allreduce_max_u64(policy_code);
@@ -425,13 +469,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       }
     }
 
-    // 结果身份提前分配:通过集体前置守卫后、创建状态存储集合前
-    //(存储集合以 run_id 划分);失败运行消耗身份,不回收重用。
     const std::uint64_t run_id = communication::allocate_run_id();
 
-    // context 创建:设备资源失败可能只发生在一个 rank(执行类)。
-    // 契约构建经 AND 协调后一致报错;正式构建本地失败即时进入 Abort
-    //(不假设其余 rank 同点失败;它们由 MPI_Abort 终止)。
     std::unique_ptr<ExecutionContext> context;
     std::string context_error;
     try {
@@ -450,28 +489,20 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       throw std::runtime_error("execution context creation failed: " + context_error);
     }
 
-    // 分片状态与初始化(各 owner 本地构造 |0..0> 对应块,零通信)。持久
-    // host 预算按本 rank 分片量判定(不保证全体一致)→ 失败走 Abort。
-    // 本运行 Host 瞬态峰值自此计量(reset 快照含既存占用,如上一结果仍存活)。
     memory::MemoryManager::instance().reset_host_transient_peak();
     CompressedState state(execution_plan.layout, info.rank, R, run_id);
     initialize_state(state, effective, *context);
     check_host_budget(effective, 0, 0);
 
-    // 有界窗口执行(唯一执行路径;R=1 时交换层走 self fast path)。
-    // executor 分配经调度器注入(默认轮转;测试可显式传入其他确定性
-    // 策略,SPMD 前提:各 rank 一致)。
-    communication::ExchangeConfig exchange_cfg;
-    exchange_cfg.packing.max_blocks_per_message = options.aggregate_blocks;
-    exchange_cfg.packing.max_message_bytes = options.aggregate_bytes;
-    exchange_cfg.message_bound = communication::message_upper_bound(
-        options.aggregate_bytes, compression::representation_for_options_codec(options.codec),
-        execution_plan.layout.block_qubits);
+    // 唯一生产交换:RCCL 波次经会话 transport(size==1 无 transport)。
+    communication::RcclExchangeConfig exchange_cfg;
     exchange_cfg.device_id = effective.device_id;
     exchange_cfg.device_memory_budget_mb = effective.device_memory_budget_mb;
     exchange_cfg.host_memory_budget_mb = effective.host_memory_budget_mb;
     runtime::MemoryPayloadPort payload_port;
-    communication::MpiBlockExchange exchange(exchange_cfg, payload_port);
+    communication::RcclBlockExchange exchange(
+        R > 1 ? communication::detail::session_bulk_transport() : nullptr, &payload_port,
+        exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
     std::complex<double> common_phase{1., 0.};
@@ -480,10 +511,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase, stage_capture,
         stage_capture_user);
 
-    // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
-    // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
-    // 保持未采集标记(不以全零冒充、不退化为本 rank 值)。误差轮次由驱动
-    // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。
     RunStats merged = context->stats();
     merged.group_qubit_limit = execution_plan.config.group_qubits;
     merged.performance_collected = kProfiling;
@@ -505,15 +532,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       times[kTimes] = double(merged.native_batch_capacity_blocks);
       times[kTimes + 1] = double(merged.native_max_submitted_batch_blocks);
       communication::allreduce_max_f64_span(times, kTimes + 2);
-      for (std::size_t i = 0; i < kTimes; ++i) merged.*(kLossyMaxTimings[i]) = times[i];
+      for (std::size_t i = 0; i < kTimes; ++i) times[i] = merged.*(kLossyMaxTimings[i]);
       merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
       merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {
-      // Raw: attempted_groups 已由流水线在每个窗口发布收尾后按窗口宽度
-      // 于全体 rank 相同累加(窗口为组集合的连续划分,各 rank 共享同一
-      // 已完成窗口描述),到此已是相同的全局值,不再求和归约;仅
-      // gate-plan hits 与 lossy 同样归约。此处已过 execute_distributed,
-      // 全体 rank 到达同一集体。
       constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
       std::uint64_t hits[kHits];
       for (std::size_t i = 0; i < kHits; ++i)
@@ -528,18 +550,16 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       reduce_global_stats(merged);
     }
 
-    // 结果身份已在前置守卫后分配(run_id,见上);存储集合随 state 创建。
     const double output_phase = common_phase == std::complex<double>(1., 0.)
                                     ? circuit.global_phase
                                     : std::arg(std::polar(1., circuit.global_phase) * common_phase);
-    return make_simulation_result(SimulationResultParts{std::move(state),
-                                                        std::move(final_distribution),
-                                                        output_phase, std::move(merged),
-                                                        std::move(effective), run_id});
+    return make_simulation_result(SimulationResultParts{
+        std::move(state), std::move(final_distribution), output_phase, std::move(merged),
+        std::move(effective), run_id, selected_device, transport_fixed_context,
+        transport_min_workspace});
   } catch (const UniformConfigError&) {
     throw;  // 已协调、全体一致的配置失败:普通异常路径(CLI rc=2 不变)
   } catch (const std::exception& e) {
-    // 执行类不可恢复失败(无法保证各 rank 同点):本 rank 诊断 + Abort。
     std::fprintf(stderr,
                  "[rank %d] compqsim: unrecoverable execution failure: %s\n", info.rank,
                  e.what());

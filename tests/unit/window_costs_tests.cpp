@@ -9,7 +9,6 @@
 
 #include <vector>
 
-#include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
 #include "compression/envelope_format.hpp"
 #include "core/layout.hpp"
@@ -27,10 +26,9 @@ using namespace compqsim;
 namespace mem = memory;
 namespace cf = compression;
 
-std::uint64_t envelope_bytes() {
-  // 生产口径:两线格式统一的单块包开销上界(wire_format.hpp)。
-  return communication::kPacketBlockOverheadBytes;
-}
+// RCCL 计价常数(与 window_costs.cpp 同步):未知元数据信封上界 41B;
+// Raw 已知元数据信封头 20B(cf::kEnvelopePrefixSize)。
+constexpr std::uint64_t kMaxEnvelopeBytes = 41;
 
 using compqsim::test::raw_meta;
 
@@ -66,13 +64,12 @@ class AdmissionAllocator final : public mem::DeviceAllocator {
 };
 }  // namespace
 
-TEST_CASE("owner transfer charge: receiver pays frame+lease, sender pays frame",
+TEST_CASE("owner transfer charge: receiver pays landing+envelope+frame, sender pays envelope+frame",
             "[window-costs][alias]") {
-  CHECK(owner_transfer_charge(20, 7, true, false) ==
-        20 + memory::MemoryManager::round_capacity(20) + 7);
-  CHECK(owner_transfer_charge(20, 7, false, false) == 27);
-  CHECK(owner_transfer_charge(20, 7, false, true) ==
-        27 + memory::MemoryManager::round_capacity(20));
+  // RCCL:接收 = 落点容量 + 信封 + 分帧头(36);发送 = 信封 + 分帧头。
+  CHECK(owner_transfer_charge(20, 7, true) ==
+        memory::MemoryManager::round_capacity(20) + 7 + 36);
+  CHECK(owner_transfer_charge(20, 7, false) == 43);
 }
 
 TEST_CASE("owner registry hit removes ordinary send and receive charges only",
@@ -102,10 +99,10 @@ TEST_CASE("owner registry hit removes ordinary send and receive charges only",
   }
   const auto with = transient_footprints(it, window, dist, source,
                                          it.blocks_per_group(), 100, 1, &registry);
-  // 命中只删远端接收份额(每块 capacity+信封);输出暂存与本地发送不变,
+  // 命中只删远端接收份额(每块 capacity+最大信封)与本地信封临时;输出暂存不变,
   // 阶段起始副本计价保留在取包增量(不在窗口足迹内重复出现)。
-  CHECK(with[0] + remote_blocks * (100 + envelope_bytes()) +
-            held_blocks * (5 + envelope_bytes()) ==
+  CHECK(with[0] + remote_blocks * (100 + kMaxEnvelopeBytes) +
+            held_blocks * cf::kEnvelopePrefixSize ==
         without[0]);
 
   // 发送侧对称:命中块不进发送意图、不计到达。
@@ -367,7 +364,7 @@ TEST_CASE("local alias synthesis avoids the window kAlias envelope charge",
                                          &plan);
   REQUIRE(without.size() == 1);
   CHECK(with[0] < without[0]);
-  CHECK(without[0] - with[0] == 100 + envelope_bytes());
+  CHECK(without[0] - with[0] == 100 + kMaxEnvelopeBytes);
 }
 
 TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {
@@ -500,7 +497,7 @@ TEST_CASE("stage local index retire set is held plus alias-only extras",
   CHECK(plain.retire_extra.empty());
 
   // Zero-length payload must not throw in owner_transfer_charge.
-  CHECK(owner_transfer_charge(0, 7, true, false) == 7);
-  CHECK(owner_transfer_charge(0, 7, false, true) == 7);
+  CHECK(owner_transfer_charge(0, 7, true) == 43);
+  CHECK(owner_transfer_charge(0, 7, false) == 43);
 }
 

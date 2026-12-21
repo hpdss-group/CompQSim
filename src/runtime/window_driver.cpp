@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
 #include "compression/envelope_format.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"

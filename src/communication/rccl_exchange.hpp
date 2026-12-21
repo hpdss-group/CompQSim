@@ -38,7 +38,7 @@ class RcclBlockExchange final : public BlockExchange {
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override;
 
   // 诊断:已完成波次/RCCL 字节(经 transport 计数;R==1 为 0)。
-  std::uint64_t waves_submitted() const;
+  std::uint64_t waves_submitted() const override;
 
   struct State;  // 实现细节(定义于 .cpp;RcclOp 经 opaque State 访问)
 

@@ -92,20 +92,7 @@ class DeviceAllocator {
   virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
   virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
 
-  virtual bool supports_ipc() const { return false; }
   virtual std::uint32_t physical_id_hash() const { return 0; }
-  virtual bool can_access_peer(int /*peer_device_id*/) const { return false; }
-  // 按物理 PCI 身份解析本进程可见设备并启用/校验对端 P2P 读访问(不假设
-  // 各进程局部 device_id 编号一致)。
-  virtual bool can_access_peer_pci(std::uint32_t /*peer_pci_hash*/) const { return false; }
-  virtual void* allocate_ipc_buffer(std::uint64_t /*bytes*/, IpcMemHandle& /*handle_out*/) {
-    throw std::runtime_error("compqsim: device IPC unsupported");
-  }
-  virtual void free_ipc_buffer(void* p) { deallocate(p); }
-  virtual void* open_ipc_buffer(const IpcMemHandle& /*handle*/) {
-    throw std::runtime_error("compqsim: device IPC unsupported");
-  }
-  virtual void close_ipc_buffer(void* /*p*/) {}
   virtual void gather_d2d(void* /*dst_slab*/, const GatherItem* /*items*/,
                           std::size_t /*count*/, const ScratchBudget& = {}) {
     throw std::runtime_error("compqsim: gather_d2d unsupported");

@@ -20,7 +20,6 @@ namespace compqsim {
 namespace memory {
 namespace {
 
-static_assert(sizeof(hipIpcMemHandle_t) == 64, "hipIpcMemHandle_t must be 64 bytes");
 
 constexpr std::uint64_t kStagingCapBytes = std::uint64_t{16} << 20;   // 16 MiB
 constexpr std::size_t kDirectMemcpyThreshold = 8;
@@ -200,84 +199,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice), "hipMemcpy(H2D)");
   }
 
-  bool supports_ipc() const override { return true; }
-
   std::uint32_t physical_id_hash() const override { return pci_hash32_; }
-
-  bool can_access_peer(int peer_device_id) const override {
-    if (peer_device_id < 0 || peer_device_id == device_id_) return false;
-    int can = 0;
-    if (hipDeviceCanAccessPeer(&can, device_id_, peer_device_id) != hipSuccess) {
-      static_cast<void>(hipGetLastError());
-      return false;
-    }
-    if (can == 0) return false;
-    if (hipSetDevice(device_id_) != hipSuccess) {
-      static_cast<void>(hipGetLastError());
-      return false;
-    }
-    const hipError_t ep = hipDeviceEnablePeerAccess(peer_device_id, 0);
-    if (ep != hipSuccess && ep != hipErrorPeerAccessAlreadyEnabled) {
-      static_cast<void>(hipGetLastError());
-      return false;
-    }
-    return true;
-  }
-
-  bool can_access_peer_pci(std::uint32_t peer_pci_hash) const override {
-    if (peer_pci_hash == 0 || peer_pci_hash == pci_hash32_) return false;
-    int dev_count = 0;
-    if (hipGetDeviceCount(&dev_count) != hipSuccess) {
-      static_cast<void>(hipGetLastError());
-      return false;
-    }
-    for (int d = 0; d < dev_count; ++d) {
-      if (d == device_id_) continue;
-      hipDeviceProp_t props{};
-      if (hipGetDeviceProperties(&props, d) != hipSuccess) {
-        static_cast<void>(hipGetLastError());
-        continue;
-      }
-      if (pci_hash32(props) == peer_pci_hash) {
-        return can_access_peer(d);
-      }
-    }
-    return false;
-  }
-
-  void* allocate_ipc_buffer(std::uint64_t bytes, IpcMemHandle& handle_out) override {
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(alloc_ipc)");
-    void* p = nullptr;
-    const hipError_t err = hipExtMallocWithFlags(&p, bytes, hipDeviceMallocUncached);
-    hip_check_oom(err, "hipExtMallocWithFlags(ipc)");
-    hipIpcMemHandle_t raw{};
-    const hipError_t handle_err = hipIpcGetMemHandle(&raw, p);
-    if (handle_err != hipSuccess) {
-      static_cast<void>(hipFree(p));
-      hip_check(handle_err, "hipIpcGetMemHandle");
-    }
-    std::memcpy(handle_out.bytes.data(), &raw, 64);
-    return p;
-  }
-
-  void free_ipc_buffer(void* p) override { deallocate(p); }
-
-  void* open_ipc_buffer(const IpcMemHandle& handle) override {
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(open_ipc)");
-    hipIpcMemHandle_t raw{};
-    std::memcpy(&raw, handle.bytes.data(), 64);
-    void* p = nullptr;
-    hip_check(hipIpcOpenMemHandle(&p, raw, hipIpcMemLazyEnablePeerAccess),
-              "hipIpcOpenMemHandle");
-    return p;
-  }
-
-  void close_ipc_buffer(void* p) override {
-    if (p == nullptr) return;
-    if (hipSetDevice(device_id_) == hipSuccess) {
-      static_cast<void>(hipIpcCloseMemHandle(p));
-    }
-  }
 
   void gather_d2d(void* dst_slab, const GatherItem* items, std::size_t count,
                   const ScratchBudget& budget) override {

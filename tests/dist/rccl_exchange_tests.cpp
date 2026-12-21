@@ -296,6 +296,60 @@ TEST_CASE("rccl exchange poll-then-complete is local and errors on reuse", "[rcc
   CHECK_THROWS_AS(op.complete(), std::invalid_argument);
 }
 
+TEST_CASE("rccl exchange tolerates empty ranks in nonempty rounds", "[rccl][exchange]") {
+  // 空组回归:某 rank 本轮无远端流量(W>0)时不得提交空 RCCL 组
+  // (blocking=0 空组会毒化 comm 状态,后续 GroupEnd 段错误,Step3 定位)。
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  auto* transport = comm::detail::session_bulk_transport();
+  REQUIRE(transport != nullptr);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+  std::deque<Block> storage;
+  std::vector<comm::OutboundBlocks> outbound;
+  if (w.rank != 0) {
+    comm::OutboundBlocks out;
+    out.dst = 0;
+    storage.push_back(make_pattern_block(
+        static_cast<std::uint64_t>(w.rank) * 1000 + 7, 150000, dev, dev >= 0));
+    out.blocks.push_back(&storage.back());
+    outbound.push_back(std::move(out));
+  }
+  auto op = exchange.begin(std::move(outbound));
+  auto received = op.complete();
+  if (w.rank == 0) {
+    REQUIRE(received.size() == static_cast<std::size_t>(w.size - 1));
+    for (const auto& b : received) {
+      CHECK(read_payload(b) == pattern_bytes(b.id, 150000));
+    }
+  } else {
+    CHECK(received.empty());
+  }
+  // 第二轮反转:现在只有 rank0 发送,其余为空组;验证 comm 未被毒化。
+  outbound.clear();
+  storage.clear();
+  if (w.rank == 0) {
+    for (int dst = 1; dst < w.size; ++dst) {
+      comm::OutboundBlocks out;
+      out.dst = dst;
+      storage.push_back(make_pattern_block(
+          static_cast<std::uint64_t>(dst) * 1000 + 9, 150000, dev, dev >= 0));
+      out.blocks.push_back(&storage.back());
+      outbound.push_back(std::move(out));
+    }
+  }
+  auto op2 = exchange.begin(std::move(outbound));
+  auto received2 = op2.complete();
+  if (w.rank == 0) {
+    CHECK(received2.empty());
+  } else {
+    REQUIRE(received2.size() == 1);
+    CHECK(read_payload(received2[0]) == pattern_bytes(received2[0].id, 150000));
+  }
+}
+
 TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][async]") {
   const World w = world();
   if (w.size < 2) return;

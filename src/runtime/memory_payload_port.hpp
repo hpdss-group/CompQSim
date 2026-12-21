@@ -33,9 +33,6 @@ class MemoryPayloadPort final : public communication::PayloadTransferPort {
                                            std::uint64_t budget_mb) override;
 
   bool device_attached(int device_id) const override;
-  bool device_supports_ipc(int device_id) const override;
-  std::uint32_t device_physical_id_hash(int device_id) const override;
-  bool device_can_access_peer_pci(int device_id, std::uint32_t peer_pci) const override;
   void sync_copy_stream(int device_id) override;
   void gather_d2h_batch(int device_id, void* host_dst, const GatherItem* items,
                         std::size_t count, const ScratchBudget& budget) override;
@@ -45,20 +42,6 @@ class MemoryPayloadPort final : public communication::PayloadTransferPort {
   void scatter_d2d(int device_id, const void* src_slab,
                    const ScatterItem* items, std::size_t count,
                    bool remote_slab, const ScratchBudget& budget) override;
-  bool try_gather_d2d(int device_id, void* dst_slab,
-                      const GatherItem* items, std::size_t count,
-                      const ScratchBudget& budget) override;
-
-  void* try_allocate_ipc_slab(int device_id, const ScratchBudget& budget, const std::string& key,
-                              std::uint64_t needed, std::uint64_t desired, std::size_t meta_bytes,
-                              std::uint64_t& cap_out,
-                              IpcMemHandle& handle_out) override;
-  void release_ipc_slab(int device_id, const std::string& key, std::uint64_t cap,
-                        void* ptr) override;
-  bool admit_ipc_scratch(int device_id, const ScratchBudget& budget,
-                         std::size_t meta_bytes) const override;
-  void* open_ipc_buffer(int device_id, const IpcMemHandle& handle) override;
-  void close_ipc_buffer(int device_id, void* ptr) override;
 
   void note_external_host_usage(const std::string& key, std::uint64_t bytes) override;
 };

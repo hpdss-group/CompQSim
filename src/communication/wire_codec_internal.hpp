@@ -1,7 +1,5 @@
-// 线格式共享编解码原语(仅供 src/communication 内部两个线格式实现
-// wire_format.cpp(v5)与 ipc_wire_format.cpp(IPC v2)共用):显式小端
-// 读写、块信封头写/读。此前两处逐行复制,任一信封字段变更须同步四处;
-// 现统一入口,错误前缀由调用方注入以保持各自诊断文案归属。
+// 线格式共享编解码原语(仅供 src/communication 内部 RCL1 目录使用):
+// 显式小端读写、块信封头写/读;错误前缀由调用方注入,保持诊断文案归属。
 #pragma once
 
 #include <cstddef>
@@ -51,7 +49,7 @@ struct Reader {
   std::size_t len = 0;
   std::size_t pos = 0;
   // 诊断前缀(如 "compqsim: wire: " / "compqsim: exchange: malformed
-  // IPC1 packet: ");静态生命周期,正常路径不构造字符串。
+  // rccl_directory: ");静态生命周期,正常路径不构造字符串。
   const char* err_prefix = "";
   std::size_t remaining() const { return len - pos; }
   [[noreturn]] void fail(const std::string& what) const {

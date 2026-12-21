@@ -19,6 +19,10 @@ struct SimulationResultParts {
   RunStats stats;
   Options options;
   std::uint64_t run_id = 0;
+  // 查询路径 ensure transport 用(计划 C7/C9):已解析设备 + 最小估算参数。
+  int device_id = -1;
+  std::uint64_t transport_fixed_context_bytes = 0;
+  std::uint64_t transport_min_workspace_bytes = 0;
 };
 
 }  // namespace detail

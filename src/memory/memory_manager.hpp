@@ -272,24 +272,6 @@ class MemoryManager {
   void note_external_host_usage(const std::string& key, std::uint64_t bytes);
   std::uint64_t external_host_bytes() const;
 
-  // ---- IPC 发送 slab 的物理容量管理(唯一路径)----
-  // 分配前按峰值准入:新 slab 与同 key 已登记 slab(含退休未释放者)
-  // 共存计价,并预留本轮发送侧 gather meta 扩容峰值(接收侧 scatter/
-  // spill 的工作区由接收侧分配器内部直拷路径消化,不跨 rank 预留)。
-  // 额度不足时在 [needed, desired] 内收缩,低于 needed 返回空指针
-  // (调用方走 wire 路径);成功即登记 external,占用即时反映。
-  void* try_allocate_ipc_slab(int device_id, const ScratchBudget& budget,
-                              const std::string& key, std::uint64_t needed,
-                              std::uint64_t desired, std::size_t meta_bytes,
-                              std::uint64_t& cap_out, IpcMemHandle& handle_out);
-  // 释放 slab 并注销登记(物理释放后注销;key 累计不得为负)。
-  void release_ipc_slab(int device_id, const std::string& key, std::uint64_t cap,
-                        void* ptr);
-  // 复用已有 slab 的每轮预检:本轮 gather meta 扩容峰值是否在预算内。
-  // 只读判定(不登记、不分配);false 时调用方本轮走 wire 路径。
-  bool admit_ipc_scratch(int device_id, const ScratchBudget& budget,
-                         std::size_t meta_bytes) const;
-
   // ---- 工作区扩容准入(分配器 meta/staging 扩容点复核)----
   // 按峰值增量与当前操作显式预算(ScratchBudget,调用方逐次传递)复核
   // 设备/Host 上界;无任何全局/最近绑定状态。返回 false 时扩容点抛

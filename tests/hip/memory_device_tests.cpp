@@ -367,11 +367,11 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
 
   compqsim::Options doomed = options;
   doomed.window_host_budget_mb = 1;  // 单组足印 > 1 MiB → w==0 协调拒绝
-  // b=3:块 64B;足印远小于 1MiB —— 加大块:b=15 单块 256KiB,
-  // 单组(2 组块)接收+输出 > 1 MiB。
-  doomed.block_qubits = 15;
-  doomed.group_qubits = 16;
-  const compqsim::Circuit wide = mixed_circuit(17);
+  // RCCL 计价(去打包帧):单组足印 ≈ 2×(块容量+信封);b=22 单块 32MiB,
+  // 单组输出暂存即远超 1MiB 窗口预算(与旧打包口径同结论)。
+  doomed.block_qubits = 22;
+  doomed.group_qubits = 23;
+  const compqsim::Circuit wide = mixed_circuit(24);
   REQUIRE_THROWS_AS(compqsim::simulate(wide, doomed), std::invalid_argument);
 
   // 旧 Result 完好,账本无残留集合(失败运行的 state 已析构)。

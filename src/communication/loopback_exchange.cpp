@@ -55,6 +55,7 @@ struct LoopbackNetwork::Impl {
   ExchangeConfig cfg;
   std::uint64_t arena_capacity = kLoopbackArenaBytes;
   std::uint64_t round_seq = 0;
+  std::uint64_t last_waves = 0;
   std::vector<EndpointState> endpoints;
   std::vector<std::unique_ptr<BlockExchange>> exchanges;
   std::function<void()> abort_hook;  // 测试注入的作业级失败入口
@@ -123,6 +124,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
       if (!local) throw_loopback("no feasible wave count within capacity");
       waves = std::max(waves, *local);
     }
+    net->last_waves = waves;
     // 3) 波次搬运:发送 arena 打包 -> 对端 recv arena -> 落点。
     if (waves > 0) {
       struct Cursor {
@@ -289,6 +291,7 @@ class LoopbackExchange final : public BlockExchange {
 
   int rank() const override { return st_.rank; }
   int size() const override { return static_cast<int>(net_.endpoints.size()); }
+  std::uint64_t waves_submitted() const override { return net_.last_waves; }
 
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override {
     if (net_.port == nullptr) {
@@ -382,14 +385,6 @@ class LoopbackExchange final : public BlockExchange {
           std::memcpy(payload.data(), src, block->meta.payload_len);
         }
         edge.stream.insert(edge.stream.end(), payload.begin(), payload.end());
-      }
-      if constexpr (kContractChecks) {
-        if (net_.cfg.message_bound != 0 && edge.stream.size() > net_.cfg.message_bound) {
-          errored = true;
-          error = "edge stream of " + std::to_string(edge.stream.size()) +
-                  " bytes exceeds message bound " +
-                  std::to_string(net_.cfg.message_bound);
-        }
       }
       edges.push_back(std::move(edge));
     }

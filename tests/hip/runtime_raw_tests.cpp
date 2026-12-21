@@ -21,9 +21,8 @@
 #include "backend/execution_context.hpp"
 #include "backend/executor.hpp"
 #include "communication/exchange.hpp"
-#include "communication/mpi_exchange.hpp"
+#include "communication/rccl_exchange.hpp"
 #include "runtime/memory_payload_port.hpp"
-#include "communication/wire_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
@@ -80,11 +79,10 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
-  comm::ExchangeConfig cfg;
-  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, compqsim::compression::representation_for_options_codec(options.codec),
-                                                p.layout.block_qubits);
   compqsim::runtime::MemoryPayloadPort payload_port;
-  comm::MpiBlockExchange exchange(cfg, payload_port);
+  comm::RcclExchangeConfig exchange_cfg;
+  exchange_cfg.device_id = options.device_id;
+  comm::RcclBlockExchange exchange(nullptr, &payload_port, exchange_cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
                                   compqsim::compression::RuntimeSwitches{}); }
   return BlockedRun{std::move(state), std::move(context)};
@@ -179,11 +177,10 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
     }
   }
 
-  comm::ExchangeConfig cfg;
-  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, compqsim::compression::representation_for_options_codec(options.codec),
-                                                p.layout.block_qubits);
   compqsim::runtime::MemoryPayloadPort payload_port;
-  comm::MpiBlockExchange exchange(cfg, payload_port);
+  comm::RcclExchangeConfig exchange_cfg;
+  exchange_cfg.device_id = options.device_id;
+  comm::RcclBlockExchange exchange(nullptr, &payload_port, exchange_cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
                                   compqsim::compression::RuntimeSwitches{}); }
   compqsim::test::require_fp32_amplitudes_close(state_to_vector(state), run_reference(circuit));
@@ -333,11 +330,10 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   effect.gate.qubits = {0, 9};  // 局部位号越出工作集宽度
   sabotaged.stages[1].ops[0].effects[0] = effect;
 
-  comm::ExchangeConfig cfg;
-  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, compqsim::compression::representation_for_options_codec(options.codec),
-                                                full.layout.block_qubits);
   compqsim::runtime::MemoryPayloadPort payload_port;
-  comm::MpiBlockExchange exchange(cfg, payload_port);
+  comm::RcclExchangeConfig exchange_cfg;
+  exchange_cfg.device_id = options.device_id;
+  comm::RcclBlockExchange exchange(nullptr, &payload_port, exchange_cfg);
   auto context = compqsim::create_execution_context(options, full, {}, compqsim::compression::RuntimeSwitches{});
   REQUIRE_THROWS_AS(
       [&] {

@@ -234,8 +234,6 @@ std::string build_config_section(const RecordCtx& ctx) {
     f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
     f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
     f.u64("window_host_budget_mb", ctx.args.window_budget_mb);
-    f.u64("aggregate_blocks", ctx.args.aggregate_blocks);
-    f.u64("aggregate_bytes", ctx.args.aggregate_bytes);
     f.u64("warmup", ctx.args.warmup);
     f.u64("repeats", ctx.args.repeats);
     f.u64("queries", ctx.args.queries);

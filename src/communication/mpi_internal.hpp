@@ -19,23 +19,17 @@ namespace detail {
 // 要求活跃会话,否则抛 std::invalid_argument。
 MPI_Comm session_comm();
 
-// 消息 tag 布局(全库唯一定义,禁止再散落字面量):线格式 wire [7,10]、
-// 描述 desc [11,14]、IPC ack [15,18](四相轮转,避免相邻轮串扰;首轮
-// wire 仍用 7,与既有契约一致)、稀疏字节交换 [20,27]。库专用会话
-// 通信域进一步与调用者上下文隔离。
-inline constexpr int kTagWireBase = 7;
-inline constexpr int kTagDescBase = 11;
-inline constexpr int kTagIpcAckBase = 15;
+// 消息 tag 布局(全库唯一定义,禁止再散落字面量):稀疏字节交换 [20,27]
+// (四相轮转)。库专用会话通信域进一步与调用者上下文隔离。
 inline constexpr int kTagSparseBase = 20;
 inline constexpr int kTagPhaseCount = 4;
 
-// MPI counts are int-sized: packets larger than this are posted as a
+// MPI counts are int-sized: messages larger than this are posted as a
 // sequence of same-tag segments (MPI non-overtaking matching keeps the
-// per-peer segment order). 全库唯一定义(mpi_exchange 分片贴出与
-// mpi_session 分段广播共用)。
+// per-peer segment order). 全库唯一定义(mpi_session 分段广播共用)。
 inline constexpr std::uint64_t kSegmentBytes = std::uint64_t{1} << 28;
 
-// 未完成交换轮计数(供 MpiBlockExchange 记账;Loopback 无会话不参与):
+// 未完成交换轮计数(供 RcclBlockExchange 记账;Loopback 无会话不参与):
 // begin 开启、complete 成功/可清理失败或操作对象放弃(abandon)关闭,
 // 严格成对。finalize 以“计数 == 0” 为前置守卫(两构建一致)。
 void note_exchange_round_open();

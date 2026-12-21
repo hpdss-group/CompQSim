@@ -132,7 +132,7 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
 }
 
 TEST_CASE("loopback duplicate outbound dst entries are all delivered in order", "[loopback]") {
-  // 与 MpiBlockExchange 同一契约:同一 dst 的多个发送条目全体投递、保持发送序。
+  // 与生产交换同一契约:同一 dst 的多个发送条目全体投递、保持发送序。
   LoopbackNetwork net(2, {}, &loopback_port);
   std::deque<cf::CompressedBlock> store;
   std::vector<OutboundBlocks> outbound0;
@@ -187,7 +187,6 @@ TEST_CASE("loopback sharding invariant: shards exactly partition the block space
 TEST_CASE("ExchangeOperation::completed is a local no-wire operation", "[loopback][exchange]") {
   comm::ExchangeOperation op = comm::ExchangeOperation::completed();
   CHECK(op.poll());
-  CHECK_FALSE(op.complete_may_block());
   CHECK(op.complete().empty());
   CHECK_THROWS_AS(op.complete(), std::invalid_argument);
 }
@@ -273,29 +272,26 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   CHECK(op1.complete().empty());
 }
 
-// 契约负例:消息超界检查与就绪协同失败仅契约构建。
+// 契约负例:重复块 id 的就绪协同失败仅契约构建(RCL1 目录严格递增)。
 #if COMPQSIM_CONTRACT_CHECKS
-TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopback]") {
-  comm::ExchangeConfig cfg;
-  cfg.message_bound = 100;  // 13+21+32=66 可过;13+21+256=290 不可
-  LoopbackNetwork net(3, cfg, &loopback_port);
+TEST_CASE("loopback readiness fails collectively on duplicate block ids", "[loopback]") {
+  LoopbackNetwork net(3, {}, &loopback_port);
   auto op0 = net.endpoint(0).begin({});
   auto op1 = net.endpoint(1).begin({});
-  cf::CompressedBlock bad_block = raw_block(5, std::byte{5}, 256);
+  cf::CompressedBlock a = raw_block(5, std::byte{5}, 32);
+  cf::CompressedBlock b = raw_block(5, std::byte{6}, 32);
   std::vector<OutboundBlocks> bad;
   OutboundBlocks ob;
   ob.dst = 0;
-  ob.blocks.push_back(&bad_block);
+  ob.blocks.push_back(&a);
+  ob.blocks.push_back(&b);
   bad.push_back(std::move(ob));
   auto op2 = net.endpoint(2).begin(std::move(bad));
-  // 与 MPI 实现一致:本地失败延迟到就绪确认,全体端点在 complete 处
-  // 协同失败(可清理失败:槽位释放,交换器可复用 —— 锁步网络中"复用"
-  // = 各端点可开启并完成新一轮)。
+  // 与生产实现一致:本地失败延迟到就绪确认,全体端点在 complete 处
+  // 协同失败(可清理失败:槽位释放,交换器可复用)。
   CHECK_THROWS_AS(op2.complete(), std::runtime_error);
   CHECK_THROWS_AS(op0.complete(), std::runtime_error);
   CHECK_THROWS_AS(op1.complete(), std::runtime_error);
-  // Failed-clean consumption returns every endpoint to the not-yet-begun
-  // state of the next round, including the endpoint that carried the error.
   CHECK(net.unsubmitted() == 3);
   auto r0 = net.endpoint(0).begin({});
   auto r1 = net.endpoint(1).begin({});

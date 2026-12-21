@@ -194,34 +194,6 @@ if [[ $rc -eq 0 ]]; then
 else
   verdict borrowed-cross-node FAIL "rc=$rc (log: borrowed.log)"
 fi
-# 穿真实交换实现的失败(Release):dst 越界 → 作业级 Abort(非零退出 +
-# ABORT-MARKER + 无残留进程;不要求各 rank 相同退出码)。
-COMPQSIM_MPI_TIMEOUT=90 bash "$run_mpi" 2 "$rel_build/compqsim_exchange_abort_driver" \
-  > "$logdir/abort.log" 2>&1
-rc=$?
-sleep 5  # MPI_Abort 的级联终止宽限
-marker="$(grep -c ABORT-MARKER "$logdir/abort.log" || true)"
-left0="$(leftovers_on "$node0" compqsim_exchange_abort_driver)"
-left1="$(leftovers_on "$node1" compqsim_exchange_abort_driver)"
-if [[ $rc -ne 0 && "$marker" -ge 1 && "$left0" == "0" && "$left1" == "0" ]]; then
-  verdict exchange-abort PASS "job nonzero rc=$rc, marker present, no leftover procs"
-else
-  verdict exchange-abort FAIL "rc=$rc marker=$marker leftovers=$left0/$left1 (log: abort.log)"
-fi
-# 跨节点协议错误(契约构建):wire fault 两 rank 分跨两节点。
-export COMPQSIM_MPI_HOSTFILE="$hf_split"
-if [[ -x "$debug_build/compqsim_wire_fault_tests" ]]; then
-  COMPQSIM_MPI_TIMEOUT=120 bash "$run_mpi" 2 "$debug_build/compqsim_wire_fault_tests" \
-    > "$logdir/wire-fault.log" 2>&1
-  rc=$?
-  if [[ $rc -eq 0 ]]; then
-    verdict wire-fault-cross-node PASS "all detectable corruptions rejected across nodes"
-  else
-    verdict wire-fault-cross-node FAIL "rc=$rc (log: wire-fault.log)"
-  fi
-else
-  verdict wire-fault-cross-node NOT_RUN "debug wire_fault binary missing"
-fi
 # 挂起 + 超时:rc=124 + 超时后远端进程清理。
 export COMPQSIM_MPI_HOSTFILE="$hf2"
 COMPQSIM_MPI_TIMEOUT=15 bash "$run_mpi" 2 "$rel_build/compqsim_hang_driver" \

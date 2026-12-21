@@ -156,15 +156,19 @@ ComputedGroup compute_window_group(
         trace_group("S3_GATE", stage_index, g, me, trace_path);
       op.start_gates();
       start_exchange();
-      auto* successor = prepare_next(1u - op.workspace_bank());
+      // C5:后继提供器在编码批次安全点重试(有界 poll;幂等复用已构建组),
+      // 不再于此处单次探测后永久放弃重叠。
+      GroupOperation::SuccessorProvider successor_provider = [&]() -> GroupOperation* {
+        return prepare_next(1u - op.workspace_bank());
+      };
       // The retire callback is consumed inside the first advance() call
       // (its local guard clears it after firing); move it exactly once and
       // pass an empty callback on poll retries instead of repeatedly
       // moving from an already-empty std::function.
-      bool group_done = op.advance(successor, std::move(retire));
+      bool group_done = op.advance(successor_provider, std::move(retire));
       while (!group_done) {
         poll_next();
-        group_done = op.advance(successor, std::function<void()>{});
+        group_done = op.advance(successor_provider, std::function<void()>{});
       }
       outputs = op.take_outputs();
       if constexpr (kProfiling) {
@@ -331,11 +335,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         !admission_participates(options.window_host_budget_mb, options.host_memory_budget_mb,
                                 kContractChecks);
 
-    // Only a plan-wide pipeline decision can move a potentially blocking
-    // receive forward. Local bank availability in kAuto can differ by rank.
-    const bool joint_handoff = gates_first && state.shard_size() > 1 &&
-        run.workspace == WorkspaceMode::kPipeline;
-
     // Fixed admission parameters (constant for the whole stage) are kept
     // apart from this window's coexistence demand (per-admission values):
     // a fresh current-window admission carries zero demand and published
@@ -467,6 +466,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           input_op.emplace(communication::ExchangeOperation::completed());
         } else {
           input_op.emplace(exchange.begin(std::move(flow.outbound)));
+          if constexpr (kProfiling) stats.comm_rounds++;
         }
       }
       WindowInputs inputs;
@@ -516,13 +516,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
             prefetch.op.emplace(communication::ExchangeOperation::completed());
           } else {
             prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
+            if constexpr (kProfiling) stats.comm_rounds++;
           }
           prefetch.state = PrefetchController::State::kExchangeInFlight;
-          // All ranks enter here after posting the same admitted window,
-          // including empty and zero groups. Finish IPC reads and ACKs in
-          // that order while the current gates run. Only local decoding
-          // depends on the presence of a current or successor group.
-          if (joint_handoff) receive_window();
+          // C4/C5:不再提前阻塞 receive;后继接管由编码批次安全点的
+          // 提供器有界 poll 驱动(poll()==true ⇒ complete() 纯本地)。
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
 
@@ -568,8 +566,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         const auto g = *group;
 
         if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
-          // Rank-local speculation must never wait for an IPC peer.
-          if (!prefetch.op->poll() || prefetch.op->complete_may_block()) return nullptr;
+          // Rank-local speculation must never wait for a peer (C5):
+          // 有界 poll 一次;就绪后 complete() 为纯本地组装(计划 C4)。
+          if (!prefetch.op->poll()) return nullptr;
           receive_window();
         }
         // Use the shared decoder before the current group starts native
@@ -583,6 +582,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         prefetch.ready_group.emplace(prep, it, g, options, context,
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
+        if constexpr (kProfiling) stats.successor_prelaunched_groups++;
         prefetch.state = PrefetchController::State::kGroupPrepared;
         offer_refill(next_cursor + next.group_count());
         return &*prefetch.ready_group;
@@ -590,7 +590,10 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       auto poll_next = [&] {
         if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
           prefetch.op->poll();
-          if constexpr (kProfiling) stats.async_overlap_polls++;
+          if constexpr (kProfiling) {
+            stats.async_overlap_polls++;
+            stats.comm_waves = exchange.waves_submitted();
+          }
         }
       };
 

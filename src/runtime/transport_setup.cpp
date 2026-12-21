@@ -179,6 +179,14 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
   cfg.device_id = device_id;
   cfg.arena_capacity = local_capacity;
   cfg.staging_capacity = std::min(request.staging_cap_bytes, kTileMaxBytes);
+  if (request.host_memory_budget_mb != 0) {
+    // staging 上限受创建时 Host 余量约束(计划 C6/I12);交换 prepare 期再按
+    // 当时余量复核请求量,transport 只授予两者较小者。
+    const std::uint64_t host_budget = request.host_memory_budget_mb << 20;
+    const std::uint64_t host_occupied = mgr.host_usage().occupied_bytes();
+    const std::uint64_t room = host_budget > host_occupied ? host_budget - host_occupied : 0;
+    cfg.staging_capacity = std::min(cfg.staging_capacity, room);
+  }
   cfg.tile_bytes = tile;
   cfg.unique_id = unique_id;
   cfg.on_staging_grown = [device_id](std::uint64_t dev_delta, std::uint64_t host_delta) {

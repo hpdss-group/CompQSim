@@ -46,7 +46,6 @@
 #include <stdexcept>
 #include <vector>
 
-#include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
 
 namespace compqsim {
@@ -62,15 +61,14 @@ struct OutboundBlocks {
   std::vector<const compression::CompressedBlock*> blocks;
 };
 
-// 交换配置(纯性能参数,不进计划指纹):打包阈值 + 校验上界与预算。
+// 交换配置(纯参数,不进计划指纹):设备绑定、双预算与 Loopback/单测小容量注入。
+// 生产路径使用 RcclExchangeConfig;本结构仅供 LoopbackExchange 与
+// LoopbackNetwork 参数传递(无公开 Options 旋钮,计划 C11)。
 struct ExchangeConfig {
-  PackingConfig packing;              // K/B(默认 8 / 4 MiB)
-  std::uint64_t message_bound = 0;    // 包长上限(消息上界,双覆盖公式)
-  int device_id = -1;                 // Resolved local GPU device ID (-1 = Host-only wire)
+  int device_id = -1;                 // Resolved local GPU device ID (-1 = Host-only)
   std::uint64_t device_memory_budget_mb = 0;  // Receiver device budget (0 = auto)
   std::uint64_t host_memory_budget_mb = 0;    // Scratch pinned-host budget (0 = unlimited)
-  bool enable_device_ipc = true;      // Enable native intra-node IPC when supported
-  std::uint64_t arena_capacity = 0;   // Loopback/单测注入的单方向容量 C(0=生产自动策略)
+  std::uint64_t arena_capacity = 0;   // Loopback/单测注入的单方向容量 C(0=缺省 4MiB)
 };
 
 // 一次交换的生命周期持有者(move-only;具体实现经 make() 构造)。
@@ -94,13 +92,9 @@ class ExchangeOperation {
   // 不再等待);未完成返回 false。无在途(未贴出/已完成/回环)→ 恒 true。
   bool poll();
 
-  // 返回 true 表示即便 poll() 已就绪,complete() 仍可能因契约集体确认或
-  // 发送侧 IPC ack 等待对端而阻塞;预取重叠路径据此延后 complete()。
-  bool complete_may_block() const;
-
   // An already-finished local operation for windows with provably no wire
-  // traffic: poll() == true, complete() returns empty, complete_may_block()
-  // == false, and no MPI/collective call is issued.
+  // traffic: poll() == true, complete() returns empty, and no
+  // MPI/collective call is issued.
   static ExchangeOperation completed();
 
   // 内部实现接口(具体交换实现持有;非公共契约)。
@@ -109,7 +103,6 @@ class ExchangeOperation {
     virtual std::vector<compression::CompressedBlock> complete() = 0;
     // ④:非阻塞推进(默认无在途 → true)。
     virtual bool poll() { return true; }
-    virtual bool complete_may_block() const { return false; }
     // pending 析构路径:贴出前的本地清理 + 毒化 + 诊断;贴出后的中止
     // 语义由具体实现处理(见状态机)。
     virtual void abandon() = 0;
@@ -134,6 +127,9 @@ class BlockExchange {
   // 单槽不变式:上一操作未完成时调用 = 抛错;被放弃操作毒化后的交换器
   // 拒绝新 begin(作业必须走失败路径,不得继续下一轮)。
   virtual ExchangeOperation begin(std::vector<OutboundBlocks> outbound) = 0;
+
+  // profiling:已提交 RCCL 波次数(实现可选,缺省 0)。
+  virtual std::uint64_t waves_submitted() const { return 0; }
 };
 
 }  // namespace communication

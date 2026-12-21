@@ -58,16 +58,6 @@ BufferHandle MemoryPayloadPort::try_allocate_device_payload(std::uint64_t bytes,
 bool MemoryPayloadPort::device_attached(int device_id) const {
   return memory::MemoryManager::instance().device_allocator(device_id) != nullptr;
 }
-bool MemoryPayloadPort::device_supports_ipc(int device_id) const {
-  auto* alloc = memory::MemoryManager::instance().device_allocator(device_id);
-  return alloc != nullptr && alloc->supports_ipc();
-}
-std::uint32_t MemoryPayloadPort::device_physical_id_hash(int device_id) const {
-  return require_allocator(device_id)->physical_id_hash();
-}
-bool MemoryPayloadPort::device_can_access_peer_pci(int device_id, std::uint32_t peer_pci) const {
-  return require_allocator(device_id)->can_access_peer_pci(peer_pci);
-}
 void MemoryPayloadPort::sync_copy_stream(int device_id) {
   require_allocator(device_id)->sync_copy_stream();
 }
@@ -87,42 +77,7 @@ void MemoryPayloadPort::scatter_d2d(int device_id, const void* src_slab,
                                     const ScratchBudget& budget) {
   require_allocator(device_id)->scatter_d2d(src_slab, items, count, remote_slab, budget);
 }
-bool MemoryPayloadPort::try_gather_d2d(int device_id, void* dst_slab,
-                                       const GatherItem* items,
-                                       std::size_t count, const ScratchBudget& budget) {
-  try {
-    require_allocator(device_id)->gather_d2d(dst_slab, items, count, budget);
-    return true;
-  } catch (const memory::ScratchBudgetError&) {
-    return false;  // 预算类拒绝:调用方回滚新 slab 并回落 wire
-  } catch (const memory::DeviceOOMError&) {
-    return false;  // 设备物理 OOM:同样回滚并回落 wire
-  }
-}
 
-void* MemoryPayloadPort::try_allocate_ipc_slab(int device_id, const ScratchBudget& budget,
-                                               const std::string& key, std::uint64_t needed,
-                                               std::uint64_t desired, std::size_t meta_bytes,
-                                               std::uint64_t& cap_out,
-                                               IpcMemHandle& handle_out) {
-  return memory::MemoryManager::instance().try_allocate_ipc_slab(
-      device_id, budget, key, needed, desired, meta_bytes, cap_out, handle_out);
-}
-void MemoryPayloadPort::release_ipc_slab(int device_id, const std::string& key, std::uint64_t cap,
-                                         void* ptr) {
-  memory::MemoryManager::instance().release_ipc_slab(device_id, key, cap, ptr);
-}
-bool MemoryPayloadPort::admit_ipc_scratch(int device_id, const ScratchBudget& budget,
-                                          std::size_t meta_bytes) const {
-  return memory::MemoryManager::instance().admit_ipc_scratch(device_id, budget, meta_bytes);
-}
-void* MemoryPayloadPort::open_ipc_buffer(int device_id,
-                                         const IpcMemHandle& handle) {
-  return require_allocator(device_id)->open_ipc_buffer(handle);
-}
-void MemoryPayloadPort::close_ipc_buffer(int device_id, void* ptr) {
-  require_allocator(device_id)->close_ipc_buffer(ptr);
-}
 
 void MemoryPayloadPort::release_payload_handle(const BufferHandle& handle) {
   if (!handle.null()) memory::MemoryManager::instance().release_payload(handle);

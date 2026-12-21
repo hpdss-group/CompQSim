@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -106,8 +107,13 @@ class RcclTransport final : public DeviceBulkTransport {
   void* send_arena() override { return send_arena_; }
   void* recv_arena() override { return recv_arena_; }
 
+  void set_staging_limit(std::uint64_t total_bytes) override {
+    staging_limit_ = std::min(total_bytes, cfg_.staging_capacity);
+  }
+
   std::uint64_t ensure_staging(std::uint64_t requested) override {
-    const std::uint64_t want = std::min(requested, cfg_.staging_capacity);
+    const std::uint64_t want =
+        std::min({requested, cfg_.staging_capacity, staging_limit_});
     if (want == 0) return 0;
     if (staging_dev_ != nullptr && staging_capacity_ >= want) return want;
     // 扩容:先同步旧 staging 上的在途拷贝,再(新分配后)释放旧缓冲。
@@ -138,7 +144,12 @@ class RcclTransport final : public DeviceBulkTransport {
     if (bytes == 0) return;
     const std::uint64_t chunk_cap = ensure_staging(bytes);
     if (chunk_cap == 0) {
-      throw std::runtime_error("compqsim: rccl copy_h2d: staging unavailable (capacity 0)");
+      // 无 pinned 预算空间:pageable 直拷回退(驱动内部暂存,不占本库账本;
+      // 仍在同流异步,事件覆盖)。
+      hip_check(hipMemcpyAsync(dst_device, src_host, static_cast<std::size_t>(bytes),
+                               hipMemcpyHostToDevice, stream_),
+                "hipMemcpyAsync(H2D direct)");
+      return;
     }
     const auto* src = static_cast<const std::byte*>(src_host);
     auto* dst = static_cast<std::byte*>(dst_device);
@@ -157,7 +168,10 @@ class RcclTransport final : public DeviceBulkTransport {
     if (bytes == 0) return;
     const std::uint64_t chunk_cap = ensure_staging(bytes);
     if (chunk_cap == 0) {
-      throw std::runtime_error("compqsim: rccl copy_d2h: staging unavailable (capacity 0)");
+      hip_check(hipMemcpyAsync(dst_host, src_device, static_cast<std::size_t>(bytes),
+                               hipMemcpyDeviceToHost, stream_),
+                "hipMemcpyAsync(D2H direct)");
+      return;
     }
     auto* dst = static_cast<std::byte*>(dst_host);
     const auto* src = static_cast<const std::byte*>(src_device);
@@ -181,8 +195,22 @@ class RcclTransport final : public DeviceBulkTransport {
 
   void submit_wave(const WaveIo* sends, std::size_t send_count,
                    const WaveIo* recvs, std::size_t recv_count) override {
+    // comm 绑定创建时设备;调用方(执行上下文)可能已切换当前设备
+    // (多上下文/析构交替时),提交前显式钉回(廉价且幂等)。
+    hip_check(hipSetDevice(cfg_.device_id), "hipSetDevice(submit_wave)");
     if (submitting_) {
       throw std::runtime_error("compqsim: rccl submit_wave while previous wave submitting");
+    }
+    // 空组不提交:本 rank 本轮无远端流量(W>0 由他方驱动)时跳过 RCCL 组
+    // (空组在 blocking=0 下可能毒化 comm 异步状态,见 Step3 崩溃定位)。
+    {
+      bool any = false;
+      for (std::size_t i = 0; i < send_count; ++i) any = any || sends[i].bytes > 0;
+      for (std::size_t i = 0; i < recv_count; ++i) any = any || recvs[i].bytes > 0;
+      if (!any) {
+        ++counters_.waves;
+        return;
+      }
     }
     rccl_check(ncclGroupStart(), "ncclGroupStart", cfg_.rank);
     for (std::size_t i = 0; i < send_count; ++i) {
@@ -255,6 +283,11 @@ class RcclTransport final : public DeviceBulkTransport {
                  "ncclBcast", cfg_.rank);
       if (cfg_.rank != root) copy_d2h(buf + off, send_arena_, chunk);
       stream_synchronize();
+      if (cfg_.rank == root) {
+        counters_.bytes_sent += chunk;
+      } else {
+        counters_.bytes_received += chunk;
+      }
     }
   }
 
@@ -271,6 +304,8 @@ class RcclTransport final : public DeviceBulkTransport {
                  "ncclAllReduce(max,u64)", cfg_.rank);
       copy_d2h(host_values + off, send_arena_, bytes);
       stream_synchronize();
+      counters_.bytes_sent += bytes;
+      counters_.bytes_received += bytes;
     }
   }
 
@@ -329,6 +364,7 @@ class RcclTransport final : public DeviceBulkTransport {
   void* staging_dev_ = nullptr;
   void* staging_host_ = nullptr;
   std::uint64_t staging_capacity_ = 0;
+  std::uint64_t staging_limit_ = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t comm_footprint_ = 0;
   bool submitting_ = false;
   std::uint64_t submit_delay_left_ = cfg_.submit_poll_delay_for_test;

@@ -44,11 +44,6 @@ struct BufferHandle {
 
 inline constexpr BufferHandle kNullBuffer{};
 
-// Opaque 64-byte IPC memory handle (HIP-free; device allocator fills raw bytes).
-struct IpcMemHandle {
-  std::array<std::byte, 64> bytes{};
-};
-
 // Batched device<->host copy descriptors shared by memory, communication and
 // the device allocator. One definition avoids mirrored types and aliasing casts.
 struct GatherItem {

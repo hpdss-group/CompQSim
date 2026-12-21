@@ -161,6 +161,11 @@ struct RunStats {
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;
+  // RCCL 交换证据(统计构建):已提交交换轮数(max 归约;各 rank 锁步相等)、
+  // RCCL 波次数(transport 累计,max)、后继组提前启动数(sum;本地推测计数)。
+  std::uint64_t comm_rounds = 0;
+  std::uint64_t comm_waves = 0;
+  std::uint64_t successor_prelaunched_groups = 0;
   // 误差记录(D3):初始化为0;记录接受候选的
   // 最大实际分量 ABS 界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;

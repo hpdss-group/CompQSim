@@ -1,5 +1,7 @@
 ## Repository Guidelines
 
+Before running any performance benchmarks, always check whether other workloads or processes are using the target nodes. Avoid nodes with active workloads and select idle nodes to ensure reliable and reproducible measurements.
+
 ### Skills
 
 The `.agents/skills/` directory contains structured guides for common repository tasks. Skills are mandatory context, not optional reference material.

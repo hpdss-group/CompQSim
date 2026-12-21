@@ -209,7 +209,8 @@
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes + audit_result_.bytes +
            (codecs_.has_codec() ? codecs_.codec()->workspace_bytes() : 0) +
            (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(
-                                 structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
+                                 structure_capacity_, static_cast<unsigned>(block_amplitudes_),
+                                 workspace_layout_ == WorkspaceLayout::kAoS) : 0);
   }
 
   std::uint64_t host_bytes() const {

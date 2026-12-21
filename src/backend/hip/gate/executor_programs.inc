@@ -565,6 +565,7 @@ std::uint64_t apply_gates_impl(ComplexView amps, std::size_t dim, const Prepared
       next_rotation = std::max(i, next_rotation);
       while (next_rotation < count && xor_gate(gates[next_rotation].type)) ++next_rotation;
       const auto pure = next_rotation - i;
+      bool keep_phase_suffix = false;
       if (next_rotation < count && pure < PhaseProgram::lookahead && phase_rotation(gates[next_rotation].type)) {
         PhaseProgram program{};
         const auto length = prepare_phase_prefix(gates + i, count - i, program);
@@ -580,17 +581,14 @@ std::uint64_t apply_gates_impl(ComplexView amps, std::size_t dim, const Prepared
           i += length + extra - 1;
           continue;
         }
+        // A failed match at the first XOR can hide a closed phase at the
+        // second (e.g. CX followed by CX-RZ-CX). Keep that suffix intact.
+        keep_phase_suffix = pure == 2 &&
+                            prepare_phase_prefix(gates + i + 1, count - i - 1, program) != 0;
       }
-      // Leave a whole X/CX run preceding a rotation available to the phase
-      // matcher. A run longer than the phase lookahead cannot be claimed by
-      // it (its scan stops at the lookahead), so fuse such a run from the
-      // first gate in lookahead-bounded segments instead of executing the
-      // excess singly while the remaining run shrinks to the lookahead.
-      // Within the lookahead the phase attempt above already had first
-      // refusal and only declines when no diagonal prefix closes in the
-      // window, so a declined match fuses the permutation prefix now.
+      // Long runs still fuse from the first gate in bounded segments.
       const bool long_run = pure > PhaseProgram::lookahead;
-      if (pure >= min_permutation &&
+      if (pure >= min_permutation && !keep_phase_suffix &&
           (long_run || (pure <= PhaseProgram::lookahead &&
                         (pure > 2 || next_rotation == count ||
                          !mix_rotation(gates[next_rotation].type))))) {

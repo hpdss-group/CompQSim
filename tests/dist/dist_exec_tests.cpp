@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
+#include <utility>
 #include <unistd.h>
 #include <random>
 #include <string>
@@ -34,6 +36,8 @@
 #include "compression/envelope_format.hpp"
 #include "core/errors.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/result_parts.hpp"
+#include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
@@ -508,6 +512,114 @@ TEST_CASE("heterogeneous budget kinds still participate together (np>=2)",
 }
 
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups",
+          "[dist][window][ipc][prefetch]") {
+  namespace comm = compqsim::communication;
+  const auto info = compqsim::execution_session_info();
+  if (info.size < 2 || info.size > 8) return;
+
+  // Keep the real MPI exchange and observe whether publication advances
+  // between begin and complete. Make the first poll miss deterministically,
+  // irrespective of how fast a peer or GPU happens to be.
+  struct ObservedExchange final : comm::BlockExchange {
+    comm::MpiBlockExchange& mpi;
+    const compqsim::RunStats& stats;
+    unsigned started = 0, deferred = 0;
+    std::uint64_t last_begin = 0;
+    bool saw_lookahead = false;
+    ObservedExchange(comm::MpiBlockExchange& m, const compqsim::RunStats& s)
+        : mpi(m), stats(s) {}
+    int rank() const override { return mpi.rank(); }
+    int size() const override { return mpi.size(); }
+    comm::ExchangeOperation begin(std::vector<comm::OutboundBlocks> out) override {
+      struct Op final : comm::ExchangeOperation::Impl {
+        comm::ExchangeOperation op;
+        ObservedExchange& owner;
+        std::uint64_t before;
+        bool first = true;
+        Op(comm::ExchangeOperation inner, ObservedExchange& e)
+            : op(std::move(inner)), owner(e), before(e.stats.attempted_groups) {}
+        bool poll() override { return !std::exchange(first, false) && op.poll(); }
+        bool complete_may_block() const override { return op.complete_may_block(); }
+        std::vector<compqsim::compression::CompressedBlock> complete() override {
+          if (owner.stats.attempted_groups != before) ++owner.deferred;
+          auto received = op.complete();
+          finished = true;
+          return received;
+        }
+        void abandon() override {}  // The inner operation owns all resources.
+      };
+      // The first two exchanges of a prefetching stage both start before
+      // its first publication. A synchronous, no-lookahead loop cannot pass.
+      if (started && last_begin == stats.attempted_groups) saw_lookahead = true;
+      last_begin = stats.attempted_groups;
+      ++started;
+      return comm::ExchangeOperation::make(std::make_unique<Op>(mpi.begin(std::move(out)), *this));
+    }
+  };
+
+  // Only the first group starts nonzero. H(12) then populates a later
+  // window, and the last H(8) cancels the first by interference.
+  const auto circuit = CircuitBuilder(14).h(8).h(12).h(9).h(8).build();
+  Options options;
+  options.device_id = compqsim::resolve_device_id(
+      -1, compqsim::available_device_count(), info.local_rank);
+  options.codec = "native";
+  options.block_qubits = 8;
+  options.group_qubits = 9;
+  auto plan = compqsim::plan(circuit, options, info.size);
+  plan.config.workspace = compqsim::WorkspaceMode::kPipeline;
+  plan.config.alias_mode = compqsim::AliasMode::kOff;
+  for (auto& decision : plan.stage_decisions) {
+    const auto count = decision.schedule.group_count;
+    decision = {};
+    decision.schedule = compqsim::ordinary_stage_schedule(
+        count, info.size, compqsim::ExecutorPolicy::kRoundRobin);
+  }
+
+  const compqsim::compression::RuntimeSwitches switches{};
+  auto context = compqsim::create_execution_context(options, plan, {}, switches, info.size);
+  REQUIRE(context->stage_pipeline_enabled());
+  const auto id = comm::allocate_run_id();
+  compqsim::CompressedState state(plan.layout, info.rank, info.size, id);
+  compqsim::initialize_state(state, options, *context);
+  comm::ExchangeConfig config;
+  config.device_id = options.device_id;
+  compqsim::runtime::MemoryPayloadPort port;
+  comm::MpiBlockExchange mpi(config, port);
+  ObservedExchange exchange(mpi, context->stats());
+  auto distribution = compqsim::execute_distributed(
+      plan, state, options, *context, exchange, compqsim::WindowScheduler(info.size), switches);
+  const auto& stats = context->stats();
+  REQUIRE(stats.compression_trials.size() == plan.stages.size());
+  for (const auto& trial : stats.compression_trials) CHECK_FALSE(trial.exact);
+  CHECK(exchange.started > plan.stages.size());
+  if (info.node_count == 1 &&
+      comm::allreduce_and(mpi.ipc_peer_count() == static_cast<std::size_t>(info.size - 1)))
+    CHECK(comm::allreduce_max_u64(mpi.ipc_packets_sent()) > 0);
+#if COMPQSIM_CONTRACT_CHECKS
+  CHECK(exchange.deferred > 0);
+#else
+  CHECK(exchange.saw_lookahead);
+  CHECK(exchange.deferred == 0);
+#endif
+  auto result = compqsim::detail::make_simulation_result(
+      {std::move(state), std::move(distribution), 0., stats, options, id});
+  // Native compression may change individual amplitudes. Check the entire
+  // state against the analytical support, including the cancellation at q8.
+  const auto got = result.amplitudes(compqsim::test::all_indices(14));
+  REQUIRE(got.size() == (1u << 14));
+  C overlap{};
+  double error_sq = 0.;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    const double expected = (i & ~std::size_t{(1u << 9) | (1u << 12)}) ? 0. : 0.5;
+    overlap += expected * got[i];
+    error_sq += std::norm(got[i] - expected);
+  }
+  CHECK(1. - std::abs(1. - std::norm(overlap)) >= options.fidelity_target());
+  CHECK(error_sq <= options.fidelity_error_budget);
+}
+
 TEST_CASE("compressed exchange preserves raw H and complete packets across ranks (np>=2)",
           "[dist][fidelity]") {
   const World w = world();
@@ -638,6 +750,37 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
 #if COMPQSIM_PROFILING
   CHECK(result.stats().groups == expected_groups_total(circuit, options));
 #endif
+}
+
+TEST_CASE("Sparse batch preserves scalar results, query order, duplicates and last block cache",
+          "[dist][query][parallel-read]") {
+  const auto w = world();
+  CircuitBuilder cb(10);
+  for (unsigned q = 0; q < 10; ++q) cb.h(q).p(.11 * (q + 1), q);
+  auto c = cb.build();
+  c.global_phase = -.412;
+  for (bool quota : {false, true}) {
+    Options o;
+    o.codec = "raw";
+    o.block_qubits = 4;
+    o.group_qubits = 6;
+    if (quota && w.rank == 0) o.device_memory_budget_mb = 4096;
+    auto result = compqsim::simulate(c, o);
+    const auto first = result.amplitude(7);
+    for (const auto& indices : {std::vector<std::uint64_t>{963, 7, 18, 17, 7, 525, 30, 18, 169},
+                                std::vector<std::uint64_t>{7, 17, 22, 523, 524, 534, 963, 964},
+                                std::vector<std::uint64_t>{9, 8, 9, 7}}) {
+      const auto out = result.amplitudes(indices);
+      REQUIRE(out.size() == indices.size());
+      for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto expected = result.amplitude(indices[i]);
+        CHECK(out[i] == expected);
+        CHECK(std::signbit(out[i].real()) == std::signbit(expected.real()));
+        CHECK(std::signbit(out[i].imag()) == std::signbit(expected.imag()));
+      }
+    }
+    CHECK(result.amplitude(7) == first);
+  }
 }
 
 TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {

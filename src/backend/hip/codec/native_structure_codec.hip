@@ -117,10 +117,10 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   Impl(std::size_t count,hipStream_t queue,
-       bool dither_key_replay,unsigned amplitudes,WorkspaceLayout layout)
+       bool dither_key_replay,unsigned amplitudes,WorkspaceLayout layout,bool contiguous_aos)
       : count(count), amplitudes_(amplitudes), layout_(layout),
         real_workspace(count,queue,dither_key_replay,amplitudes,layout),
-        prekey_route(count,queue,amplitudes), packed_source(count*amplitudes),
+        prekey_route(count,queue,amplitudes), packed_source(contiguous_aos ? 0 : count*amplitudes),
         results(count) {}
 
   const std::size_t count;
@@ -147,18 +147,20 @@ struct NativeStructureCodec::Impl {
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
                                            std::vector<StageProductPrior> stage_priors,
                                            bool dither_key_replay,unsigned amplitudes,
-                                           WorkspaceLayout layout)
-    : impl_(std::make_unique<Impl>(capacity,stream,dither_key_replay,amplitudes,layout)) {
+                                           WorkspaceLayout layout, bool contiguous_aos)
+    : impl_(std::make_unique<Impl>(capacity,stream,dither_key_replay,amplitudes,layout,
+                                   contiguous_aos)) {
   impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(stage_priors),
-                                                    amplitudes,layout);
+                                                   amplitudes,layout);
 }
 NativeStructureCodec::~NativeStructureCodec()=default;
 
-std::uint64_t NativeStructureCodec::device_bytes(std::size_t count, unsigned amplitudes) {
+std::uint64_t NativeStructureCodec::device_bytes(std::size_t count, unsigned amplitudes,
+                                                  bool contiguous_aos) {
   return real_codec::Workspace::device_bytes(count, amplitudes) +
       RealPrekeyRoute::device_bytes(count) +
       TemplateEngine::device_bytes(count, amplitudes) +
-      std::uint64_t(count)*amplitudes*sizeof(float2);
+      (contiguous_aos ? 0 : std::uint64_t(count)*amplitudes*sizeof(float2));
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count, unsigned amplitudes) {
   return real_codec::Workspace::host_bytes(count, amplitudes) +
@@ -296,6 +298,7 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views,
     source=views.front().aos;
   } else {
     auto* packed=p.packed_source.data;
+    if (!packed) throw std::invalid_argument("compqsim: expected contiguous AoS input slots");
     const auto queue=p.real_workspace.queue;
     for (std::size_t i=0;i<views.size();++i) {
       auto* destination=packed+std::size_t(i)*p.amplitudes_;

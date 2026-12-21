@@ -136,7 +136,8 @@ inline ContextMemoryProfile estimate_context_profile(
                               std::max<std::size_t>(1, batch_width));
     profile.structure_device_bytes =
         backend::hip::NativeStructureCodec::device_bytes(
-            profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
+            profile.structure_capacity, static_cast<unsigned>(block_amplitudes),
+            workspace_layout == WorkspaceLayout::kAoS);
     profile.structure_host_bytes =
         backend::hip::NativeStructureCodec::host_bytes(
             profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
@@ -182,7 +183,7 @@ inline ContextAllocation select_context_allocation(
     };
     const std::size_t width = select_batch_width_for(
         lossy, options.fidelity_error_budget, geometry.block_amplitudes,
-        geometry.ws_amplitudes, fits_pipeline);
+        geometry.ws_amplitudes, fits_pipeline, plan.config.codec_batch_cap);
     const auto profile = estimate_context_profile(
         options, plan, width, norm_audit, ranks);
     const auto base = profile.device_bytes(false);
@@ -201,7 +202,7 @@ inline ContextAllocation select_context_allocation(
   };
   const std::size_t width = select_batch_width_for(
       lossy, options.fidelity_error_budget, geometry.block_amplitudes,
-      geometry.ws_amplitudes, fits_single);
+      geometry.ws_amplitudes, fits_single, plan.config.codec_batch_cap);
   const auto profile = estimate_context_profile(
       options, plan, width, norm_audit, ranks);
   const auto base = profile.device_bytes(false);

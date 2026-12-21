@@ -35,14 +35,17 @@ class NativeStructureCodec {
     compression::NumericBound bound;
   };
 
+  // Only the session's consecutive AoS slots may omit the packing buffer.
+  // Standalone callers can still pass disjoint views by default.
   NativeStructureCodec(std::size_t capacity, hipStream_t stream,
                        std::vector<StageProductPrior> stage_priors,
                        bool dither_key_replay, unsigned amplitudes,
-                       WorkspaceLayout layout);
+                       WorkspaceLayout layout, bool contiguous_aos = false);
   ~NativeStructureCodec();
   NativeStructureCodec(const NativeStructureCodec&) = delete;
   NativeStructureCodec& operator=(const NativeStructureCodec&) = delete;
-  static std::uint64_t device_bytes(std::size_t capacity, unsigned amplitudes);
+  static std::uint64_t device_bytes(std::size_t capacity, unsigned amplitudes,
+                                    bool contiguous_aos = false);
   static std::uint64_t host_bytes(std::size_t capacity, unsigned amplitudes);
   void configure(Offer offer, std::size_t stage);
   // 后端只提供候选事实并执行选中编码(选择/阶梯在 HIP-free 的

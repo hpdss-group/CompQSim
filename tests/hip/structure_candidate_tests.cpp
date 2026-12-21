@@ -13,6 +13,7 @@
 #include <utility>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "backend/hip/codec/native_structure_codec.hpp"
@@ -725,6 +726,98 @@ TEST_CASE("real route compares actual packet bytes against the generic quote",
     const auto plan = compqsim::compression::preferred_plan(slots, unsigned(n));
     CHECK(plan.sources[0] == compqsim::compression::SlotSource::kPlanar);
   }
+}
+
+TEST_CASE("Single Real query agrees with batched decode and rejects bad packets",
+          "[hip][codec][structure][real]") {
+  using compqsim::backend::hip::NativeDecodeItem;
+  constexpr unsigned n = 1u << 16;
+  HipContext context;
+  const auto stream = context.stream();
+  NativeStructureCodec codec(2, stream, {}, true, n, compqsim::WorkspaceLayout::kAoS);
+  DeviceTestBuffer<float2> source(n), single(n), first(n), second(n);
+  std::vector<float2> values(n);
+  for (unsigned i = 0; i < n; ++i)
+    values[i] = make_float2(float(int(i % 13) - 6) / 64.f, 0.f);
+  source.upload(values, stream);
+  codec.configure({0.001, 0.5, 2.0, -1.L, 0.L, {}}, 0);
+  codec.configure_window_budget(0.001L, 0.01L, 0.L);
+  const compqsim::BlockId ids[] = {0};
+  codec.generate_candidate({{source.pointer, nullptr, nullptr}}, ids);
+  const auto available = codec.pack_real_candidates(codec.nominate_real());
+  REQUIRE(available.size() == 1);
+  REQUIRE(available[0]);
+  const auto& encoded = codec.at(0);
+  REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
+  const auto compare = [&](const compqsim::compression::BlockMeta& meta, const void* packet) {
+    const NativeDecodeItem item{&meta, packet, {single.pointer, nullptr, nullptr}};
+    const NativeDecodeItem pair[] = {{&meta, packet, {first.pointer, nullptr, nullptr}},
+                                     {&meta, packet, {second.pointer, nullptr, nullptr}}};
+    codec.decode(&item, 1);
+    codec.decode(pair, 2);
+    const auto actual = single.read(stream);
+    const auto expected = first.read(stream);
+    CHECK(std::memcmp(actual.data(), expected.data(), n * sizeof(float2)) == 0);
+  };
+  compare(encoded.meta, encoded.device_payload);
+  auto invalid = encoded.meta;
+  --invalid.payload_len;  // directory sum disagrees, without shortening the allocation
+  const NativeDecodeItem bad{&invalid, encoded.device_payload, {single.pointer, nullptr, nullptr}};
+  REQUIRE_THROWS_AS(codec.decode(&bad, 1), std::runtime_error);
+  invalid.payload_len = 1;
+  REQUIRE_THROWS_AS(codec.decode(&bad, 1), std::invalid_argument);
+  DeviceTestBuffer<float> raw(n);
+  raw.upload(std::vector<float>(n, -0.25f), stream);
+  auto meta = encoded.meta;
+  meta.payload_len = n * sizeof(float);
+  compare(meta, raw.pointer);
+  const auto result = single.read(stream);
+  CHECK(result.front().x == -0.25f);
+  CHECK(result.back().y == 0.f);
+
+  // Legacy non-dither packet with 16 zero BIT chunks (length 2, extent 16 KiB).
+  std::vector<unsigned char> legacy(16 + 16 * 4, 0);
+  const std::uint32_t bytes = n * sizeof(float);
+  const float bound = 0.125f;
+  std::memcpy(legacy.data(), &bytes, sizeof(bytes));
+  std::memcpy(legacy.data() + 8, &bound, sizeof(bound));
+  for (unsigned i = 0; i < 16; ++i) {
+    legacy[16 + 2 * i] = 2;
+    legacy[48 + 2 * i + 1] = 0x40;
+  }
+  DeviceTestBuffer<unsigned char> packet(legacy.size());
+  packet.upload(legacy, stream);
+  meta.payload_len = static_cast<std::uint32_t>(legacy.size());
+  meta.params = compqsim::compression::RealParams{bound};
+  compare(meta, packet.pointer);
+  const auto zeros = single.read(stream);
+  CHECK(std::all_of(zeros.begin(), zeros.end(), [](float2 z) { return z.x == 0 && z.y == 0; }));
+}
+
+TEST_CASE("NativeStructureCodec contiguous AoS validation", "[hip][codec][structure]") {
+  const std::size_t n = 4096;
+  HipContext context;
+  const auto stream = context.stream();
+  NativeStructureCodec codec(2, stream, {}, false, unsigned(n), compqsim::WorkspaceLayout::kAoS, true);
+  REQUIRE(NativeStructureCodec::device_bytes(2, n, true) ==
+      NativeStructureCodec::device_bytes(2, n, false) - 2 * n * sizeof(float2));
+  DeviceTestBuffer<float2> input(3 * n);
+  input.upload(std::vector<float2>(3 * n, make_float2(0.25f, 0.0f)), stream);
+  std::vector<compqsim::backend::hip::ConstComplexView> views{
+    {input.pointer, nullptr, nullptr},
+    {input.pointer + n, nullptr, nullptr}};
+  codec.configure({0.001, 0.5, 2.0, -1.L, 0.L, {}}, 0);
+  const compqsim::BlockId ids[] = {0, 1};
+  const auto candidate = codec.generate_candidate(views, ids);
+  REQUIRE(candidate.has_value());
+  REQUIRE(candidate->candidate_blocks == 2);
+  views[1].aos = input.pointer + 2 * n;
+  REQUIRE_THROWS_AS(codec.generate_candidate(views, ids), std::invalid_argument);
+  NativeStructureCodec default_codec(2, stream, {}, false, unsigned(n), compqsim::WorkspaceLayout::kAoS);
+  default_codec.configure({0.001, 0.5, 2.0, -1.L, 0.L, {}}, 0);
+  const auto disjoint_candidate = default_codec.generate_candidate(views, ids);
+  REQUIRE(disjoint_candidate.has_value());
+  REQUIRE(disjoint_candidate->candidate_blocks == 2);
 }
 
 TEST_CASE("structure candidate selection is per-block in a mixed window",

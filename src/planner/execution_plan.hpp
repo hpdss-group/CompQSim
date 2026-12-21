@@ -53,6 +53,7 @@ struct PlanConfig {
   std::uint32_t group_qubits = 0;  // working-set width cap b+|inner|
   WorkspaceMode workspace = WorkspaceMode::kAuto;
   AliasMode alias_mode = AliasMode::kFull;
+  std::uint8_t codec_batch_cap = 0;  // Logical blocks per batch. Zero adds no planner limit.
 };
 
 // select_bits 哨兵:该槽不引用任何 Outer 位。

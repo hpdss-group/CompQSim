@@ -19,7 +19,8 @@ namespace compqsim::context_planning {
 
 inline std::size_t select_batch_width_for(
     bool lossy, double fidelity_budget, std::uint64_t block_amplitudes,
-    std::uint64_t ws_amplitudes, const std::function<bool(std::size_t)>& fits) {
+    std::uint64_t ws_amplitudes, const std::function<bool(std::size_t)>& fits,
+    std::size_t batch_cap = 0) {
   if (!lossy || fidelity_budget == 0.0) return 0;
   // Blocks wider than one 2^16 subpacket batch by subpacket: cap the
   // logical width so width * chunk_count stays within the stream budget.
@@ -32,9 +33,10 @@ inline std::size_t select_batch_width_for(
   // one logical block per window, its subpackets split across consecutive
   // windows (see PlanarCodec's split-stream preparation and reload).
   if (chunk_count > compression::kNativeBatchBlocks) return fits(1) ? 1 : 0;
-  const auto limit = std::min<std::uint64_t>(
+  auto limit = std::min<std::uint64_t>(
       ws_amplitudes / block_amplitudes,
       compression::kNativeBatchBlocks / std::max<std::uint64_t>(1, chunk_count));
+  if (batch_cap) limit = std::min<std::uint64_t>(limit, batch_cap);
   // Every candidate stays within the geometry limit and must pass fits():
   // halve from the limit down to 2 (never skipping 2), then 1, else the
   // serial width 0. A single-block workspace (limit 1, e.g. b=17) and a

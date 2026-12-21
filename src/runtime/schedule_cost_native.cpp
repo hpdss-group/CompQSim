@@ -14,8 +14,10 @@
 
 namespace compqsim::schedule_cost {
 
-Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-                     const Options& options, unsigned ranks, TrafficCache& quotes) {
+enum class Quote { Search, Execution, FinalHandoff };
+
+static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+                     const Options& options, unsigned ranks, TrafficCache& quotes, Quote use) {
   const auto masks = quotes.stage_masks(circuit, p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
@@ -75,6 +77,10 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
   }
   const bool raw = first.exact || (!p.stages.empty() && !offers.has_value());
   const PacketModel packets{raw || !offers ? 0. : offers->window.direction};
+  // Bound the predicted support at every storage boundary. A sparse final
+  // state alone says nothing about earlier encode/reload work.
+  constexpr unsigned compact_bits = 3;
+  bool compact = !raw && lossy && options.codec == "native" && !p.stages.empty();
   std::uint64_t prior = 0;
   // A full-state pass is the degenerate one-bank case with one group.
   // Walk the gates once. The second workspace changes both overlap and
@@ -88,6 +94,7 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
   paths[1].cost.workspace = WorkspaceMode::kPipeline;
   const unsigned count = !raw && lossy && workspace.max_groups > ranks &&
                          bank <= room_bytes ? 2 : 1;
+  PipelineReuse reuse;
   double tail = 0.;
   std::vector<std::uint32_t> previous_inner;
   StageSchedule previous_schedule;
@@ -133,6 +140,7 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
     previous_schedule = decision.schedule;
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
+    reuse.observe(active, consecutive, batches);
     const auto quote =
         quotes.quotes.try_emplace(TrafficKey{s.first_op, s.last_op, inner, prior & outer}, 0.);
     if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / kTrafficScale;
@@ -142,6 +150,7 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
     // Exact persistence visits every block, including zeros.
     const auto shape = raw ? Shape{static_cast<unsigned>(p.layout.num_qubits - b), b, false}
                            : stage_support.shape(b);
+    compact = compact && shape.block_bits + shape.within_bits <= compact_bits;
     // A small output is not necessarily cheap to produce. A dense
     // constant needs a full template fit. At saturation, per 16 MiB:
     // dense 145 us, real 100 us, dense constant 460 us. A single
@@ -162,6 +171,7 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
     if (groups > 1.) tail = std::max(tail, batches * store);
     const bool contiguous = !raw && !paired && !real && !sparse && !constant &&
                             shape.block_bits == p.layout.num_qubits - b;
+    double serial = 0.;
     for (unsigned m = 0; m < count; ++m) {
       auto& path = paths[m];
       const double run = m ? consecutive : 1.;
@@ -171,9 +181,12 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
       // full compare/decode work (store/reload passes above). First-touch
       // owner traffic is charged through the placement-aware exchange term
       // below via moved_fractions_for_schedules.
-      path.cost.work += groups + 2. * active + groups * batches +
-          active / run * pipeline_cost(run, reload_passes * batches, gate,
-                                       store * batches, path.direct && moved_total == 0.);
+      const double work = active / run * pipeline_cost(
+          run, reload_passes * batches, gate, store * batches, path.direct && moved_total == 0.);
+      path.cost.work += groups + 2. * active + groups * batches + work;
+      if (m == 0) serial = work;
+      else if (use == Quote::FinalHandoff)
+        path.cost.work += exposed_overlap(serial, work, moved_total);
     }
     // Decode prices describe the previous representation, even if the
     // next stage changes its group width or storage representation.
@@ -192,15 +205,42 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
                                                   packet.temporary);
         path.cost.movement[k] += spill / kUnitBytes;
         path.cost.exchange[k] += exchange / kUnitBytes;
+        path.cost.remote[k] += moved.inter * (previous_payload[k] + headers) / ranks / kUnitBytes;
         if (m && !k) path.direct = contiguous && path.pool[k].on_host == 0.;
       }
       previous_payload[k] = packet.payload;
     }
   }
+  if (use == Quote::FinalHandoff && count == 2) {
+    // Stress the earlier receive: require the remaining overlap to cover
+    // one nominal exchange becoming exposed on the critical path. This
+    // reserve is used only for bank admission, never to price a cut.
+    paths[1].cost.work += kTransferPassesPerUnit * paths[1].cost.exchange[0];
+  }
   auto best = paths[0].cost;
-  if (count == 2 && price(paths[1].cost) < price(best)) best = paths[1].cost;
+  if (count == 2 && price(paths[1].cost) < price(best)) {
+    best = paths[1].cost;
+    best.pipeline_amortized = reuse.worthwhile(paths[0].cost, best, bank / kUnitBytes);
+    if (use != Quote::Search && !best.pipeline_amortized) best = paths[0].cost;
+  }
+  if (compact && best.execution_workspace() == WorkspaceMode::kSingle)
+    best.codec_batch_cap = 1u << compact_bits;
   best.work += tail;
   return best;
+}
+
+Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+              const Options& options, unsigned ranks, TrafficCache& quotes, bool execution_price) {
+  return evaluate(circuit, p, limits, options, ranks, quotes,
+                  execution_price ? Quote::Execution : Quote::Search);
+}
+
+bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
+                            const NativePlanLimits& limits, const Options& options,
+                            unsigned ranks) {
+  TrafficCache quotes;
+  return evaluate(circuit, plan, limits, options, ranks, quotes,
+                  Quote::FinalHandoff).execution_workspace() == WorkspaceMode::kPipeline;
 }
 
 ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& base,
@@ -220,7 +260,12 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
   const auto masks = quotes.stage_masks(circuit, base);
   const AliasMode modes[] = {AliasMode::kOff, AliasMode::kWithinGroupOnly, AliasMode::kFull};
   bool have = false;
-  double best_value = 0.;
+  Cost best_cost;
+  const auto resident = [&](const ExecutionPlan& p, std::size_t i) {
+    return pauli_orbit::proves_global_residency(
+        p.layout, p.stages[i - 1].inner, p.stage_decisions[i - 1].schedule,
+        p.stages[i].inner, p.stage_decisions[i].schedule, ranks, limits.topology.get());
+  };
   ExecutionPlan best = base;
   for (const AliasMode mode : modes) {
     ExecutionPlan trial = base;
@@ -228,13 +273,26 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
     trial.stage_decisions = pauli_orbit::build_stage_decisions(
         trial, masks, static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, mode,
         limits.topology);
-    const double value = price(estimate(circuit, trial, limits, options, ranks, quotes));
-    if (!std::isfinite(value)) continue;
-    if (!have || value < best_value) {
-      have = true;
-      best_value = value;
-      best = std::move(trial);
+    // Compare alias layouts on the banks they can actually use. The
+    // placement and owner storage can differ even with the same cuts.
+    const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
+    if (!std::isfinite(price(cost))) continue;
+    if (have && price(cost) >= price(best_cost)) {
+      if (mode != AliasMode::kFull || !limits.topology || !limits.topology->multi_node() ||
+          !prefer_remote_savings(cost, best_cost)) continue;
+      // Never sacrifice an exchange-free boundary for this tie-break.
+      bool loses_residency = false;
+      for (std::size_t i = 1; i < trial.stages.size(); ++i) {
+        if (resident(best, i) && !resident(trial, i)) {
+          loses_residency = true;
+          break;
+        }
+      }
+      if (loses_residency) continue;
     }
+    have = true;
+    best_cost = cost;
+    best = std::move(trial);
   }
   return have ? best : select_off();
 }
@@ -267,7 +325,8 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
   if (best.stages.empty()) return best;
   best = select_alias_mode(circuit, best, limits, options, ranks, quotes);
   const auto baseline = estimate(circuit, best, limits, options, ranks, quotes);
-  best.config.workspace = baseline.workspace;
+  best.config.workspace = baseline.execution_workspace();
+  best.config.codec_batch_cap = baseline.codec_batch_cap;
   if (options.group_qubits || best.config.group_qubits < streamed) return best;
 
   double minimum = price(baseline);
@@ -279,7 +338,8 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
     const double value = wide_price(cost, baseline);
     if (value < minimum) {
       minimum = value;
-      trial.config.workspace = cost.workspace;
+      trial.config.workspace = cost.execution_workspace();
+      trial.config.codec_batch_cap = cost.codec_batch_cap;
       best = std::move(trial);
     }
   }

@@ -33,6 +33,55 @@ struct Cost {
   double gate_passes = 0.;  // unhidden volume, before overlap discounts
   WorkspaceMode workspace = WorkspaceMode::kAuto;
   std::array<double, 2> exchange{};  // weighted inter-rank MPI traffic, in batches
+  // Projected cross-node payload and headers per rank, in 16 MiB units.
+  std::array<double, 2> remote{};
+  std::uint8_t codec_batch_cap = 0;
+
+  // Rank cuts by the existing throughput model. Only pay for the second
+  // bank on the winning cut when the estimated overlap covers its cost.
+  bool pipeline_amortized = false;
+  WorkspaceMode execution_workspace() const noexcept {
+    return workspace == WorkspaceMode::kPipeline && !pipeline_amortized
+               ? WorkspaceMode::kSingle : workspace;
+  }
+};
+
+// Measured DCU release overhead per 16 MiB, expressed in streaming passes.
+// Use one charge for additional banks and for comparing different cuts.
+inline constexpr double kReleasePassesPerUnit = 24.;
+inline constexpr double kTransferPassesPerUnit = 20.;
+
+// Discount only the overlap at risk on a dependent window. Exchanging
+// inputs has the same byte cost for either bank count, but the pipeline
+// needs them earlier. Keep local stages and the original cut prices intact.
+inline double exposed_overlap(double serial, double pipelined, double moved) {
+  return std::max(0., serial - pipelined) * std::clamp(moved, 0., 1.);
+}
+
+// A transition is useful only inside a consecutive run on this rank. Count
+// all stages, including those using two logical banks after a physical fold.
+struct PipelineReuse {
+  double transitions = 0.;
+
+  void observe(double active, double run, double units) noexcept {
+    // 16 MiB units. At or below 32 MiB a typical group fits in a single
+    // codec batch. Treat such short handoffs conservatively.
+    if (units > 2. && run > 1.) transitions += active * (1. - 1. / run);
+  }
+
+  bool worthwhile(const Cost& single, const Cost& dual, double bank_units) const noexcept {
+    // Never buy overlap with extra projected host traffic in either
+    // the nominal or stressed model. Physical admission remains mandatory.
+    for (std::size_t k = 0; k < single.movement.size(); ++k)
+      if (dual.movement[k] > single.movement[k]) return false;
+
+    // DCU calibration in the same pass units as work. Require sustained
+    // reuse and charge a fixed setup cost plus a size-dependent release cost.
+    constexpr double kMinTransitions = 16.;
+    constexpr double kSetupPasses = 128.;
+    return transitions > kMinTransitions &&
+           single.work - dual.work > kSetupPasses + kReleasePassesPerUnit * bank_units;
+  }
 };
 
 // A zero successor breaks prefetch. The low consecutive variable Outer
@@ -44,6 +93,21 @@ double active_run(std::uint64_t outer, std::uint64_t prior, std::uint64_t flip);
 // A pinned upload/download takes ~570/440 us against ~25 us for a pass.
 // Weight nominal and stressed packet densities equally, only on spill or exchange.
 double price(const Cost& cost);
+
+// Only break near ties. For small transfers the verification and permutation
+// overhead can outweigh even a large percentage saving. Keep both spill
+// estimates, the stress case and the allocated bank count conservative.
+inline bool prefer_remote_savings(const Cost& trial, const Cost& current) {
+  if (trial.execution_workspace() != current.execution_workspace() ||
+      trial.remote[0] + 1. > current.remote[0] ||
+      trial.remote[0] > .60 * current.remote[0] ||
+      trial.remote[1] > current.remote[1] ||
+      trial.exchange[0] >= current.exchange[0] ||
+      trial.exchange[1] > current.exchange[1]) return false;
+  for (unsigned k : {0u, 1u})
+    if (trial.movement[k] > current.movement[k]) return false;
+  return price(trial) <= 1.03 * price(current);
+}
 
 // A wider workspace may eliminate codec passes while doing more gate
 // work on previously skipped groups. Rank it against the streamed plan
@@ -276,7 +340,13 @@ struct TrafficCache {
   }
 };
 Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-                     const Options& options, unsigned ranks, TrafficCache& quotes);
+              const Options& options, unsigned ranks, TrafficCache& quotes,
+              bool execution_price = false);
+
+// Check a selected layout without feeding handoff risk into the cut search.
+bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
+                            const NativePlanLimits& limits, const Options& options,
+                            unsigned ranks);
 
 ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits);

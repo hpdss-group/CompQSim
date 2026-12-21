@@ -26,7 +26,7 @@ double active_run(std::uint64_t outer, std::uint64_t prior, std::uint64_t flip) 
 
 double price(const Cost& cost) {
   return cost.work +
-         20. * ((cost.movement[0] + cost.movement[1]) +
+         kTransferPassesPerUnit * ((cost.movement[0] + cost.movement[1]) +
                 (cost.exchange[0] + cost.exchange[1])) / 2.;
 }
 

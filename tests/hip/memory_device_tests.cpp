@@ -107,6 +107,26 @@ TEST_CASE("repeated context creation reclaims only idle workspace shortfall", "[
   mgr.reclaim_idle(true);
 }
 
+TEST_CASE("native batch cap agrees across preflight and context construction",
+          "[memory][hip][batch-width]") {
+  auto options = compqsim::test::runtime_options(16, 20);
+  options.codec = "native";
+  const auto circuit = compqsim::CircuitBuilder(20).h(16).h(17).h(18).h(19).build();
+  auto plan = compqsim::plan(circuit, options, 1);
+  REQUIRE(compqsim::workspace_shape(plan).qubits == 20);
+  plan.config.workspace = compqsim::WorkspaceMode::kSingle;
+  plan.config.codec_batch_cap = 8;
+
+  const auto profile = compqsim::context_planning::estimate_context_profile(
+      options, plan, 8, false);
+  const auto estimate = compqsim::estimate_context_memory(options, plan, {});
+  CHECK(estimate.device_bytes == profile.device_bytes(false));
+  CHECK(estimate.host_bytes == profile.host_bytes());
+  auto context = compqsim::create_execution_context(options, plan, {}, {});
+  CHECK(context->stats().native_batch_capacity_blocks == 8);
+  CHECK_FALSE(context->stage_pipeline_enabled());
+}
+
 TEST_CASE("device budget: idle satisfies demand without new physical bytes",
           "[memory][hip]") {
   auto& mgr = mem::MemoryManager::instance();

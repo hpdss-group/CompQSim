@@ -21,6 +21,18 @@ TEST_CASE("batch width: non-lossy or zero fidelity budget selects serial width",
   CHECK(cp::select_batch_width_for(true, 0.0, 4096, 1u << 20, fits_all) == 0);
 }
 
+TEST_CASE("batch width: planner cap still respects geometry and admission", "[batch-width]") {
+  constexpr std::uint64_t block = 1u << 16;
+  constexpr auto ws = 64 * block;
+  CHECK(cp::select_batch_width_for(true, 1.0, block, ws, fits_all, 0) ==
+        compqsim::compression::kNativeBatchBlocks);
+  CHECK(cp::select_batch_width_for(true, 1.0, block, ws, fits_all, 8) == 8);
+  CHECK(cp::select_batch_width_for(true, 1.0, block, 4 * block, fits_all, 8) == 4);
+  const auto fits_four = [](std::size_t width) { return width <= 4; };
+  CHECK(cp::select_batch_width_for(true, 1.0, block, ws, fits_four, 8) == 4);
+  CHECK(cp::select_batch_width_for(true, 1.0, block, ws, fits_none, 8) == 0);
+}
+
 TEST_CASE("batch width: geometry limit caps the logical width", "[batch-width]") {
   // ws 恰容 3 块(block 4096 幅):上限 3,全放行取 3。
   CHECK(cp::select_batch_width_for(true, 1.0, 4096, 3 * 4096, fits_all) == 3);

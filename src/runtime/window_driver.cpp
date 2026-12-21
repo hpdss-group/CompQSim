@@ -489,7 +489,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     // Phase 6: window execution, then the stage commit reductions below.
     StageRunContext run_ctx{prep, current, state, destination, options, context, exchange,
-                            scheduler, si, mode, decision, nullptr,
+                            scheduler, si, mode, plan.config.workspace, decision, nullptr,
                             alias_metadata_routed ? &alias_table_refs : nullptr,
                             alias_metadata_routed ? &alias_plan : nullptr,
                             trace_path};

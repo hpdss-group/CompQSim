@@ -810,6 +810,53 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1200)
     endforeach()
 
+    # 多节点腿:端点经 COMPQSIM_MULTINODE_HOSTS 注入(空格分隔裸 IP,>=2),
+    # 槽数/映射按腿在 ENVIRONMENT 钉死;未配置时包装以 77 跳过(见
+    # tests/mpi/run_multinode.sh),已配置时经 IB/UCX 跨节点真跑。
+    # 拓扑腿每节点 2 槽(np=4,块/交错映射可判定),拆分腿每节点 1 槽
+    # (np=2,两 rank 强制分跨节点),数值腿每节点 8 槽(np=16)。
+    foreach(_mn_spec
+        "multinode_topology_block_np4|4|compqsim_topology_driver|2|"
+        "multinode_topology_cyclic_np4|4|compqsim_topology_driver|2|node"
+        "multinode_comm_isolation_np2|2|compqsim_comm_isolation_tests|1|"
+        "multinode_borrowed_np2|2|compqsim_mpi_borrowed_tests|1|")
+      string(REPLACE "|" ";" _mn_fields "${_mn_spec}")
+      list(GET _mn_fields 0 _mn_name)
+      list(GET _mn_fields 1 _mn_np)
+      list(GET _mn_fields 2 _mn_target)
+      list(GET _mn_fields 3 _mn_slots)
+      list(GET _mn_fields 4 _mn_mapby)
+      add_test(NAME ${_mn_name}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_multinode.sh ${_mn_np}
+                $<TARGET_FILE:${_mn_target}>)
+      set_tests_properties(${_mn_name} PROPERTIES
+        LABELS "extended;multinode;mpi" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "COMPQSIM_MULTINODE_SLOTS=${_mn_slots};COMPQSIM_MPI_MAPBY=${_mn_mapby}")
+    endforeach()
+    add_test(NAME multinode_dist_np16
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_multinode.sh 16
+              $<TARGET_FILE:compqsim_dist_tests>)
+    set_tests_properties(multinode_dist_np16 PROPERTIES
+      LABELS "extended;multinode;mpi" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1200
+      SKIP_RETURN_CODE 77 ENVIRONMENT "COMPQSIM_MULTINODE_SLOTS=8")
+    if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
+      add_test(NAME multinode_wire_fault_np2
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_multinode.sh 2
+                $<TARGET_FILE:compqsim_wire_fault_tests>)
+      set_tests_properties(multinode_wire_fault_np2 PROPERTIES
+        LABELS "extended;multinode;mpi;wire" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600
+        SKIP_RETURN_CODE 77 ENVIRONMENT "COMPQSIM_MULTINODE_SLOTS=1")
+    endif()
+    # 完整多节点验收矩阵(拓扑/数值/隔离/借用/中止/线协议故障/超时清理/
+    # 多节点冒烟逐腿裁定):COMPQSIM_RUN_MULTINODE=1 时委托
+    # scripts/run_dist_multinode.sh(自带 hostfile 与端点解析)。
+    add_test(NAME multinode_acceptance
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_multinode.sh --acceptance)
+    set_tests_properties(multinode_acceptance PROPERTIES
+      LABELS "extended;multinode;mpi" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1800
+      SKIP_RETURN_CODE 77)
+
   endif()
 
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。

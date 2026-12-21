@@ -966,6 +966,70 @@ TEST_CASE("phase circuit reproduces its analytic product state without hint file
 }
 
 
+TEST_CASE("multi-node GHZ and orbit alias resolve across nodes",
+          "[dist][multinode]") {
+  // Runs only under a true multi-node launch (node_count >= 2): the
+  // collective queries below must agree with analytic values no matter
+  // which rank owns the queried block, and the global storage summary
+  // must close over all blocks. Single-node runs of the suite skip via
+  // the early return (the multinode_* ctest legs drive this case).
+  const World w = world();
+  if (w.node_count < 2) return;
+
+  {
+    CircuitBuilder builder(20);
+    builder.h(0);
+    for (std::uint32_t q = 0; q + 1 < 20; ++q) builder.cnot(q, q + 1);
+    Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = 20;
+    options.fidelity_error_budget = 1e-3;
+    auto result = compqsim::simulate(builder.build(), options);
+    const double magnitude = 1.0 / std::sqrt(2.0);
+    const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+    for (const std::uint64_t index : {std::uint64_t{0}, last}) {
+      CAPTURE(index);
+      CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <=
+            compqsim::test::kFp32Short.atol);
+    }
+    CHECK(std::abs(result.amplitude(last / 2) - C(0.0, 0.0)) <=
+          compqsim::test::kFp32Short.atol);
+    CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+    const auto storage = result.storage_summary();
+    CHECK(storage.block_count == 16);
+    CHECK(storage.raw_blocks + storage.zero_blocks + storage.generic_blocks +
+              storage.template_blocks + storage.real_blocks + storage.alias_blocks ==
+          storage.block_count);
+  }
+
+  {
+    // Uniform-superposition blocks may resolve through orbit aliases
+    // whose owner packets live on remote ranks; sampled amplitudes
+    // (collective) must still be the analytic uniform value.
+    const Circuit circuit = compqsim::load_qasm2(
+        std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/h.qasm");
+    Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = 17;
+    auto result = compqsim::simulate(circuit, options);
+    const double uniform = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
+    const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+    for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{12345}, last}) {
+      CAPTURE(index);
+      CHECK(std::abs(std::abs(result.amplitude(index)) - uniform) <=
+            compqsim::test::kFp32Short.atol);
+    }
+    CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+    const auto storage = result.storage_summary();
+    CHECK(storage.block_count == 16);
+    CHECK(storage.raw_blocks + storage.zero_blocks + storage.generic_blocks +
+              storage.template_blocks + storage.real_blocks + storage.alias_blocks ==
+          storage.block_count);
+  }
+}
+
 TEST_CASE("30-qubit GHZ analytic reference matches b16/g22 geometry",
           "[dist][extended][analytic]") {
   const World w = world();

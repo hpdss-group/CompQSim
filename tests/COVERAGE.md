@@ -8,6 +8,7 @@
 | FP32 SoA 门与缓冲边界 | hip_executor_kernel |
 | 组质量绑定与结算、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
+| 多节点执行（拓扑块/交错映射、np16 数值矩阵、通信隔离/借用会话、线协议故障、GHZ/别名跨节点解析与存储闭合） | `multinode_*` ctest 腿（`COMPQSIM_MULTINODE_HOSTS` 注入端点，未配置时 SKIP）与 `scripts/run_dist_multinode.sh` 完整验收矩阵 |
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
 | AoS-only v5 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |

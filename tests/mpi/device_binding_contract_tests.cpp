@@ -1,4 +1,7 @@
 // Real MPI coordination regression; backend boundaries are CPU-only test doubles.
+// 设备唯一性是独立集体操作(verify_device_uniqueness):CPU+MPI 测重复/唯一
+// 两种绑定;唯一分支在 HIP-less 下于 transport 创建门被一致拒绝(无假传输),
+// 执行上下文工厂永不被调用。
 #include <catch2/catch_test_macros.hpp>
 
 #include <stdexcept>
@@ -10,11 +13,11 @@
 #include "backend/execution_context.hpp"
 #include "communication/mpi_session.hpp"
 #include "core/errors.hpp"
+#include "runtime/transport_setup.hpp"
 
 namespace {
 bool duplicate_devices = true;
 int context_requests = 0;
-constexpr const char* kContextReached = "device-binding-test-context-reached";
 }  // namespace
 
 namespace compqsim {
@@ -32,11 +35,11 @@ std::unique_ptr<ExecutionContext> create_execution_context(
     const std::vector<StageProductPrior>&,
     const compression::RuntimeSwitches&, std::size_t) {
   ++context_requests;
-  throw std::runtime_error(kContextReached);
+  throw std::runtime_error("device-binding-test-context-reached");
 }
 
 std::unique_ptr<QueryContext> create_query_context(const Options&,
-                                                       const StateLayout&) {
+                                                   const StateLayout&) {
   throw std::runtime_error("unexpected query context in device binding test");
 }
 }  // namespace compqsim
@@ -53,19 +56,30 @@ TEST_CASE("device conflicts reject every rank before context creation",
   options.group_qubits = 2;
   const auto circuit = compqsim::CircuitBuilder(3).h(0).build();
 
-  // A,A,B must reject even the nonconflicting third rank; the same session
-  // with unique IDs must then reach the factory without creating a GPU context.
   for (bool duplicate : {true, false}) {
     duplicate_devices = duplicate;
-    const std::string expected = duplicate ? "device uniqueness violated" : kContextReached;
+    // 独立集体操作:重复绑定全体拒绝;唯一绑定全体通过(无设备资源创建)。
+    bool verify_rejected = false;
+    try {
+      compqsim::runtime::verify_device_uniqueness(info.local_rank, info.local_rank);
+    } catch (const compqsim::UniformConfigError& e) {
+      verify_rejected = std::string(e.what()).find("device uniqueness violated") !=
+                        std::string::npos;
+    }
+    CHECK(compqsim::communication::allreduce_and(verify_rejected == duplicate));
+    CHECK(context_requests == 0);
+
+    // simulate 入口同样在任何执行上下文创建之前一致拒绝:
+    // 重复 → 唯一性违反;唯一(HIP-less)→ RCCL 创建门拒绝(无假传输)。
+    const std::string needle = duplicate ? "device uniqueness violated" : "RCCL";
     bool coordinated = false;
     try {
       (void)compqsim::simulate(circuit, options);
     } catch (const compqsim::UniformConfigError& e) {
-      coordinated = std::string(e.what()).find(expected) != std::string::npos;
+      coordinated = std::string(e.what()).find(needle) != std::string::npos;
     }
     CHECK(compqsim::communication::allreduce_and(coordinated));
-    CHECK(context_requests == (duplicate ? 0 : 1));
+    CHECK(context_requests == 0);
     compqsim::communication::session_barrier();
   }
 }

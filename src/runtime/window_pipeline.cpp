@@ -152,8 +152,11 @@ ComputedGroup compute_window_group(
                          state.reconstruction_gain(), 0, &state);
       }
       auto& op = *group_op;
-      if (prepared && op.gates_prelaunched())
+      if (prepared && op.gates_prelaunched()) {
         trace_group("S3_GATE", stage_index, g, me, trace_path);
+        // 提前启动计数点:门已真正提交(非仅构造),每组至多计一次。
+        if constexpr (kProfiling) stats.successor_prelaunched_groups++;
+      }
       op.start_gates();
       start_exchange();
       // C5:后继提供器在编码批次安全点重试(有界 poll;幂等复用已构建组),
@@ -309,6 +312,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;
+  // comm_waves 按模拟差值累计(transport 计数跨模拟累积,不带入上次运行)。
+  const std::uint64_t waves_at_entry = exchange.waves_submitted();
   const auto session_topology_value = communication::session_topology();
   const bool no_wire_traffic =
       pauli_orbit::proves_global_residency(
@@ -582,7 +587,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         prefetch.ready_group.emplace(prep, it, g, options, context,
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
-        if constexpr (kProfiling) stats.successor_prelaunched_groups++;
         prefetch.state = PrefetchController::State::kGroupPrepared;
         offer_refill(next_cursor + next.group_count());
         return &*prefetch.ready_group;
@@ -590,10 +594,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       auto poll_next = [&] {
         if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
           prefetch.op->poll();
-          if constexpr (kProfiling) {
-            stats.async_overlap_polls++;
-            stats.comm_waves = exchange.waves_submitted();
-          }
+          if constexpr (kProfiling) stats.async_overlap_polls++;
         }
       };
 
@@ -708,6 +709,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       cursor = next_cursor;
     }
   if (source_retirement) source_retirement->finish_stage();
+  if constexpr (kProfiling) {
+    stats.comm_waves += exchange.waves_submitted() - waves_at_entry;
+  }
   return packet_totals;
 }
 

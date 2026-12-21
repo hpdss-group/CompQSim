@@ -25,7 +25,10 @@
 
 #include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
+#include "backend/execution_context.hpp"
+#include "runtime/device_binding.hpp"
 #include "communication/mpi_session.hpp"
+#include "runtime/transport_setup.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
@@ -50,6 +53,11 @@ void publish_raw(CompressedState& state, BlockId id, const StateLayout& layout,
     values[first_amplitude] = StateAmplitude(1.0f, 0.0f);
   }
   state.publish(std::move(block));
+}
+
+int resolved_device(const ExecutionSessionInfo& info) {
+  const int visible = available_device_count();
+  return visible > 0 ? resolve_device_id(-1, visible, info.local_rank) : -1;
 }
 
 int run_batch(const ExecutionSessionInfo& info) {
@@ -158,14 +166,17 @@ int run_cache_reuse(const ExecutionSessionInfo& info) {
   const StateLayout layout(18, 17);  // two 1 MiB blocks
   Options options;
   options.codec = "raw";
-  options.host_memory_budget_mb = 4;
+  // RCCL 查询 staging 另计 pinned 分片(≤1MiB 块分片):峰值 = 状态 1MiB +
+  // other-result 1.5MiB + 缓存 1MiB + staging 1MiB = 4.5MiB;预算 5MiB 仍可
+  // 区分"非复用多留整块"(5.5MiB 超限)的旧缺陷。
+  options.host_memory_budget_mb = 5;
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
   publish_raw(state, info.rank, layout,
               info.rank == 0 ? 0 : layout.block_amplitudes());
   auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
-      options, run_id});
+      options, run_id, resolved_device(info)});
   check_host_budget(options, 0, 0);
 
   const Amplitude first = result.amplitude(0);
@@ -198,7 +209,7 @@ int run_empty_rank(const ExecutionSessionInfo& info) {
   if (info.rank == 0) publish_raw(state, 0, layout, 0);
   auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
-      options, run_id});
+      options, run_id, resolved_device(info)});
   check_host_budget(options, 0, 0);
 
   const double norm = result.norm();
@@ -242,7 +253,7 @@ SimulationResult make_alias_result(const ExecutionSessionInfo& info) {
   }
   return make_simulation_result(SimulationResultParts{std::move(state),
                                 StageDistribution::initial(layout, info.size), 0.0,
-                                RunStats{}, options, run_id});
+                                RunStats{}, options, run_id, resolved_device(info)});
 }
 
 int run_alias_index(const ExecutionSessionInfo& info) {
@@ -281,20 +292,40 @@ int run_alias_index(const ExecutionSessionInfo& info) {
       return 3;
     }
   }
-  if (manager.external_host_bytes() != baseline) return 5;
+  // 结果所有 vs 会话所有:结果销毁后索引与查询缓存必须归零,但查询触发的
+  // session transport staging 仍由会话持有并须准确计入账本(审阅 P2-3)。
+  const auto* session_transport =
+      info.size > 1 ? communication::detail::session_bulk_transport() : nullptr;
+  const std::uint64_t session_staging =
+      session_transport != nullptr ? session_transport->staging_in_use() : 0;
+  const std::uint64_t session_bytes = manager.external_host_bytes();
+  if (session_bytes != baseline + session_staging) {
+    std::fprintf(stderr,
+                 "[rank %d] alias-index after destruction external=%llu expected=%llu "
+                 "(staging=%llu)\n",
+                 info.rank, static_cast<unsigned long long>(session_bytes),
+                 static_cast<unsigned long long>(baseline + session_staging),
+                 static_cast<unsigned long long>(session_staging));
+    return 5;
+  }
   // Two results alive at once, destroyed in reverse order: each settlement
   // is registered (and cleared) exactly once per result.
   {
     auto first = make_alias_result(info);
-    const std::uint64_t one = manager.external_host_bytes() - baseline;
+    const std::uint64_t one = manager.external_host_bytes() - session_bytes;
     if (one != index_bytes) return 6;
     {
       auto second = make_alias_result(info);
-      if (manager.external_host_bytes() != baseline + 2 * one) return 7;
+      if (manager.external_host_bytes() != session_bytes + 2 * one) return 7;
     }
-    if (manager.external_host_bytes() != baseline + one) return 8;
+    if (manager.external_host_bytes() != session_bytes + one) return 8;
   }
-  if (manager.external_host_bytes() != baseline) return 9;
+  if (manager.external_host_bytes() != session_bytes) return 9;
+  // 会话释放后账本回到基线(仅 R>1:本会话曾安装查询 transport)。
+  if (info.size > 1 && session_transport != nullptr) {
+    compqsim::runtime::release_session_transport();
+    if (manager.external_host_bytes() != baseline) return 10;
+  }
   std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=alias-index bytes=%llu\n",
                info.rank, static_cast<unsigned long long>(index_bytes));
   return 0;

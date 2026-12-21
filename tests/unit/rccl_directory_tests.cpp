@@ -93,7 +93,7 @@ TEST_CASE("directory round-trips every representation", "[comm][directory]") {
     CHECK(decoded.entries[i].meta.representation == blocks[i].meta.representation);
     CHECK(decoded.entries[i].meta.amplitude_count == blocks[i].meta.amplitude_count);
     CHECK(decoded.entries[i].meta.payload_len == blocks[i].meta.payload_len);
-    total += decoded.entries[i].packet_bytes();
+    total += decoded.entries[i].payload_bytes();
     if (i == 2) {
       const auto& alias = std::get<cf::OrbitAliasParams>(decoded.entries[i].meta.params);
       CHECK(alias.owner == 5);
@@ -204,6 +204,7 @@ TEST_CASE("directory 2 GiB arithmetic without payload allocation", "[comm][direc
   const auto frame = comm::encode_directory(3, 0, 9, ptrs);
   const auto decoded = comm::decode_directory(frame.data(), frame.size(), 3, 0, 9);
   REQUIRE(decoded.entries.size() == 1);
-  CHECK(decoded.total_bytes == (std::uint64_t{2} << 30) + cf::kEnvelopePrefixSize);
-  CHECK(decoded.entries[0].packet_bytes() == decoded.total_bytes);
+  // total_bytes 为纯载荷口径(信封只在目录内,不经 RCCL)。
+  CHECK(decoded.total_bytes == (std::uint64_t{2} << 30));
+  CHECK(decoded.entries[0].payload_bytes() == decoded.total_bytes);
 }

@@ -47,7 +47,10 @@ struct ExecutionSession {
   int transport_device_id = -1;
   std::uint32_t transport_physical_hash = 0;
   std::uint64_t transport_tile_bytes = 0;
-  std::uint64_t transport_users = 0;  // 占用令牌计数(交换/查询互斥)
+  // 会话 transport 的全局一致代次:每次成功(重)建递增。结果对象记录其
+  // 绑定代次,查询入口据此判断是否需要全体一致地重建,避免按本地设备
+  // 匹配与否分裂集体调用序列(见 runtime/distributed_result.cpp)。
+  std::uint64_t transport_generation = 0;
 };
 
 ExecutionSession& session() {
@@ -238,9 +241,8 @@ void finalize_execution_session() {
   }
   // 存储集合生命周期契约(仅契约构建):结果对象不得跨 finalize 存活
   //(公共契约既有要求);集合残留 = 调用误用,本地抛出,不动会话资源。
-  if (st.transport_users != 0) {
-    throw_invalid("finalize_execution_session: " + std::to_string(st.transport_users) +
-                  " bulk transport user(s) still active");
+  if (st.transport && st.transport->exclusive_held()) {
+    throw_invalid("finalize_execution_session: bulk transport still in exclusive use");
   }
   if constexpr (kContractChecks) {
     if (!communication::detail::memory_sets_empty()) {
@@ -591,10 +593,14 @@ bulk::DeviceBulkTransport* session_bulk_transport() {
 
 std::uint64_t session_bulk_tile_bytes() { return session().transport_tile_bytes; }
 
+std::uint64_t session_bulk_generation() {
+  return session().transport_generation;
+}
+
 void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
                                     BulkTransportKey key, std::uint64_t tile_bytes) {
   ExecutionSession& st = session();
-  if (st.transport_users != 0) {
+  if (st.transport && st.transport->exclusive_held()) {
     throw_invalid("install_session_bulk_transport: transport in use");
   }
   st.transport = std::move(transport);
@@ -602,14 +608,18 @@ void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> t
   st.transport_device_id = key.device_id;
   st.transport_physical_hash = key.physical_hash;
   st.transport_tile_bytes = tile_bytes;
+  // 每次成功安装(含重建)使全局代次前进;所有 rank 经同一集体决策进入
+  // 该函数,故代次在所有 rank 上一致。
+  ++st.transport_generation;
 }
 
 void reset_session_bulk_transport() {
   ExecutionSession& st = session();
   if (!st.transport) return;
-  if (st.transport_users != 0) {
+  if (st.transport->exclusive_held()) {
     throw_invalid("reset_session_bulk_transport: transport in use");
   }
+  ++st.transport_generation;  // 集体销毁:代次递增使旧结果感知失效
   // 先注销账本(runtime 适配器),再析构 transport(其 staging 回调不再触发)。
   on_bulk_transport_reset();
   st.transport.reset();
@@ -619,22 +629,23 @@ void reset_session_bulk_transport() {
   st.transport_tile_bytes = 0;
 }
 
-std::uint64_t bulk_transport_users() { return session().transport_users; }
+bool bulk_transport_in_use() {
+  const ExecutionSession& st = session();
+  return st.transport && st.transport->exclusive_held();
+}
 
 void bulk_transport_acquire() {
   ExecutionSession& st = session();
   if (!st.transport) {
     throw_invalid("bulk_transport_acquire: no session transport installed");
   }
-  ++st.transport_users;
+  // 独占租约在 transport 对象上:第二个取得者抛 invalid_argument。
+  st.transport->acquire_exclusive();
 }
 
 void bulk_transport_release() {
   ExecutionSession& st = session();
-  if (st.transport_users == 0) {
-    throw_invalid("bulk_transport_release: occupancy underflow");
-  }
-  --st.transport_users;
+  if (st.transport) st.transport->release_exclusive();
 }
 
 }  // namespace detail

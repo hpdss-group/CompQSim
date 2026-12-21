@@ -17,8 +17,6 @@
 #include "build_config.hpp"
 #include "communication/bulk_wave_plan.hpp"
 #include "communication/rccl_directory.hpp"
-#include "communication/wire_codec_internal.hpp"
-#include "compression/envelope_format.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -55,7 +53,7 @@ struct LoopbackNetwork::Impl {
   ExchangeConfig cfg;
   std::uint64_t arena_capacity = kLoopbackArenaBytes;
   std::uint64_t round_seq = 0;
-  std::uint64_t last_waves = 0;
+  std::uint64_t submitted_waves = 0;  // 累计已搬运波次(与 RCCL counters 同语义)
   std::vector<EndpointState> endpoints;
   std::vector<std::unique_ptr<BlockExchange>> exchanges;
   std::function<void()> abort_hook;  // 测试注入的作业级失败入口
@@ -124,7 +122,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
       if (!local) throw_loopback("no feasible wave count within capacity");
       waves = std::max(waves, *local);
     }
-    net->last_waves = waves;
+    net->submitted_waves += waves;
     // 3) 波次搬运:发送 arena 打包 -> 对端 recv arena -> 落点。
     if (waves > 0) {
       struct Cursor {
@@ -205,7 +203,6 @@ struct LoopbackOp : ExchangeOperation::Impl {
       for (const auto& in : inbound[d]) {
         std::uint64_t offset = 0;
         for (const auto& entry : in.directory.entries) {
-          const std::uint64_t env = compression::envelope_header_size(entry.meta);
           compression::CompressedBlock block;
           block.id = entry.id;
           block.meta = entry.meta;
@@ -214,14 +211,14 @@ struct LoopbackOp : ExchangeOperation::Impl {
                               : net->port->allocate_host_payload(entry.meta.payload_len);
           if (entry.meta.payload_len > 0) {
             std::memcpy(net->port->host_write(block.payload, entry.meta.payload_len),
-                        in.landed.data() + offset + env, entry.meta.payload_len);
+                        in.landed.data() + offset, entry.meta.payload_len);
           }
           compression::validate_host_block_payload(
               entry.meta,
-              entry.meta.payload_len == 0 ? nullptr : in.landed.data() + offset + env,
+              entry.meta.payload_len == 0 ? nullptr : in.landed.data() + offset,
               entry.meta.payload_len);
           ep.received.push_back(std::move(block));
-          offset += env + entry.meta.payload_len;
+          offset += entry.meta.payload_len;
         }
       }
       ep.delivered = true;
@@ -291,7 +288,7 @@ class LoopbackExchange final : public BlockExchange {
 
   int rank() const override { return st_.rank; }
   int size() const override { return static_cast<int>(net_.endpoints.size()); }
-  std::uint64_t waves_submitted() const override { return net_.last_waves; }
+  std::uint64_t waves_submitted() const override { return net_.submitted_waves; }
 
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override {
     if (net_.port == nullptr) {
@@ -369,10 +366,8 @@ class LoopbackExchange final : public BlockExchange {
           throw;
         }
       }
-      // 快照边缘字节流(信封头 + 载荷;设备载荷经 port D2H)。
+      // 快照边缘字节流(仅载荷;信封唯一存在于目录帧)。
       for (const auto* block : blocks) {
-        wire_codec::write_envelope_header(
-            edge.stream, *block, "compqsim: loopback: no wire encoding");
         if (block->meta.payload_len == 0) continue;
         std::vector<std::byte> payload(block->meta.payload_len);
         if (block->payload.tier == MemoryTier::kDevice && !block->payload.null()) {

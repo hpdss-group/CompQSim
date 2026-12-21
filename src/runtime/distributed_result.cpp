@@ -33,7 +33,6 @@
 #include "core/layout.hpp"
 #include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
-#include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
 #include "core/fnv1a.hpp"
 #include "runtime/runtime.hpp"
@@ -154,49 +153,58 @@ struct SimulationResult::Impl {
   RunStats stats;
   Options options;  // 查询上下文延迟创建所需(device_id 已解析)
   std::uint64_t run_id = 0;
-  // 查询 transport(C7):simulate 时已解析设备与最小估算参数(会话取用)。
+  // 查询 transport(C7/P0-1):result 绑定安装代次(generation 全体一致:
+  // 每次集体安装/销毁递增),代次命中免集体,失配全体一致 ensure 重建。
+  // 结果对象只保存代次与设备身份,不保存 transport 裸指针。
   int device_id = -1;
   std::uint64_t transport_fixed_context_bytes = 0;
   std::uint64_t transport_min_workspace_bytes = 0;
+  std::uint64_t bound_generation_ = 0;
 
-  // 查询前置:会话 transport 就绪(本地键命中免集体;失配才走 ensure 集体)。
-  // 结果对象不保存 transport 指针(计划 C9:A→B(设备)→查询 A 须通过)。
   bulk::DeviceBulkTransport* ensure_query_transport() {
     if (state.shard_size() <= 1) return nullptr;
-    if (device_id < 0) {
-      // 直构结果(测试驱动绕过 simulate 装配)无已解析设备:本地解析回退
-      // (与启动序步骤 2 同口径);解析失败保持 -1,由 ensure 票一致拒绝。
-      try {
-        const int visible = available_device_count();
-        const int local_rank = execution_session_info().local_rank;
-        if (visible > 0) device_id = resolve_device_id(-1, visible, local_rank);
-      } catch (...) {
-      }
+    auto* transport = communication::detail::session_bulk_transport();
+    if (transport != nullptr &&
+        communication::detail::session_bulk_generation() == bound_generation_) {
+      return transport;  // 同代次 ⟹ 同一集体安装,全体同步命中
     }
-    const auto key = communication::detail::session_bulk_transport_key();
-    const bool ready = key.installed && key.world_size == state.shard_size() &&
-                       key.device_id == device_id;
-    if (!ready) {
-      runtime::SessionTransportRequest request;
-      request.device_id = device_id;
-      request.device_memory_budget_mb = options.device_memory_budget_mb;
-      request.host_memory_budget_mb = options.host_memory_budget_mb;
-      request.fixed_context_bytes = transport_fixed_context_bytes;
-      request.min_workspace_bytes = transport_min_workspace_bytes;
-      runtime::ensure_session_transport(request);
-    }
+    runtime::SessionTransportRequest request;
+    request.device_id = device_id;
+    request.device_memory_budget_mb = options.device_memory_budget_mb;
+    request.host_memory_budget_mb = options.host_memory_budget_mb;
+    request.fixed_context_bytes = transport_fixed_context_bytes;
+    request.min_workspace_bytes = transport_min_workspace_bytes;
+    runtime::ensure_session_transport(request);  // 集体:全体同条件进入
+    bound_generation_ = communication::detail::session_bulk_generation();
     return communication::detail::session_bulk_transport();
   }
 
-  // 查询 staging 上限(计划 I12):设预算时查询期不增长 pinned staging
-  // (存量复用;不足走 pageable 直拷回退,账本零新增),防与查询缓存预约
-  // 竞争同一预算;无预算时上限 8MiB 允许按需增长。
-  void apply_query_staging_limit(bulk::DeviceBulkTransport* transport) {
+  // 查询 staging 预分配(计划 I12):上限 = 现存 + 当前 Host 余量;分配在
+  // 广播前完成,失败经 AND 票全体一致拒绝(不单 rank 挂起)。
+  void prepare_query_staging(bulk::DeviceBulkTransport* transport, std::uint64_t bytes) {
+    const std::uint64_t in_use = transport->staging_in_use();
     std::uint64_t limit_total = std::uint64_t{8} << 20;
     if (options.host_memory_budget_mb != 0) {
-      limit_total = transport->staging_in_use();
+      const std::uint64_t budget = options.host_memory_budget_mb << 20;
+      const std::uint64_t occupied =
+          memory::MemoryManager::instance().host_usage().occupied_bytes();
+      const std::uint64_t room = budget > occupied ? budget - occupied : 0;
+      limit_total = in_use + room;
     }
     transport->set_staging_limit(limit_total);
+    // 非空传输必须获得非零可用容量;仅检查异常会漏掉 granted==0 的预算拒绝,
+    // 使两端都投成功后在 D2H 阶段才失败(审阅 P1-5)。
+    std::uint64_t granted = 0;
+    bool ok = true;
+    try {
+      granted = transport->ensure_staging(std::min(bytes, transport->tile_bytes()));
+    } catch (...) {
+      ok = false;
+    }
+    if (bytes > 0 && granted == 0) ok = false;
+    if (!communication::allreduce_and(ok)) {
+      throw std::runtime_error("compqsim: query pinned staging allocation failed");
+    }
   }
 
   // 分块广播(C7):长度由调用方显式给出,删除 8B 长度广播;根侧免回拷。
@@ -205,7 +213,7 @@ struct SimulationResult::Impl {
     if (count == 0 || state.shard_size() <= 1) return;
     auto* transport = ensure_query_transport();
     communication::BulkTransportLease lease;
-    apply_query_staging_limit(transport);
+    prepare_query_staging(transport, count * sizeof(StateAmplitude));
     transport->query_broadcast(root, amps.data(), count * sizeof(StateAmplitude));
   }
 
@@ -214,7 +222,7 @@ struct SimulationResult::Impl {
     if (count == 0 || state.shard_size() <= 1) return;
     auto* transport = ensure_query_transport();
     communication::BulkTransportLease lease;
-    apply_query_staging_limit(transport);
+    prepare_query_staging(transport, count * sizeof(std::uint64_t));
     transport->query_allreduce_max_u64(values, count);
   }
   std::unique_ptr<QueryContext> query_context;
@@ -532,6 +540,7 @@ SimulationResult make_simulation_result(SimulationResultParts&& parts) {
   impl->device_id = parts.device_id;
   impl->transport_fixed_context_bytes = parts.transport_fixed_context_bytes;
   impl->transport_min_workspace_bytes = parts.transport_min_workspace_bytes;
+  impl->bound_generation_ = communication::detail::session_bulk_generation();
   if (impl->options.codec != "raw" && impl->state.shard_size() > 1) {
     const auto local = orbit_alias_table::records_of(impl->state);
     std::vector<orbit_alias_table::Record> local_remote;

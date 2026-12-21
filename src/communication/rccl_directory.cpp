@@ -20,11 +20,6 @@ constexpr const char* kErr = "compqsim: rccl_directory: ";
 
 }  // namespace
 
-std::uint64_t DirectoryEntry::packet_bytes() const noexcept {
-  return static_cast<std::uint64_t>(compression::envelope_header_size(meta)) +
-         meta.payload_len;
-}
-
 std::vector<std::byte> encode_directory(
     int src, int dst, std::uint64_t round_seq,
     const std::vector<const compression::CompressedBlock*>& blocks) {
@@ -43,9 +38,7 @@ std::vector<std::byte> encode_directory(
     have_prev = true;
     prev = block->id;
     compression::validate_block_meta(block->meta);
-    const std::uint64_t bytes =
-        static_cast<std::uint64_t>(compression::envelope_header_size(block->meta)) +
-        block->meta.payload_len;
+    const std::uint64_t bytes = block->meta.payload_len;
     if (bytes > (std::numeric_limits<std::uint64_t>::max)() - total) {
       fail("total_bytes overflow");
     }
@@ -93,6 +86,11 @@ BlockDirectory decode_directory(const std::byte* data, std::size_t len, int expe
          std::to_string(expect_round_seq));
   }
   if (count == 0) fail("empty directory");
+  // 每条目至少 kEnvelopePrefixSize 字节:条数与剩余字节先粗检再 reserve。
+  if (static_cast<std::uint64_t>(count) >
+      static_cast<std::uint64_t>(reader.remaining()) / compression::kEnvelopePrefixSize) {
+    fail("entry count exceeds directory size");
+  }
   BlockDirectory directory;
   directory.src = src;
   directory.dst = dst;
@@ -114,7 +112,7 @@ BlockDirectory decode_directory(const std::byte* data, std::size_t len, int expe
     }
     have_prev = true;
     prev = block.id;
-    const std::uint64_t bytes = static_cast<std::uint64_t>(consumed) + block.meta.payload_len;
+    const std::uint64_t bytes = block.meta.payload_len;
     if (bytes > (std::numeric_limits<std::uint64_t>::max)() - sum) {
       fail("total_bytes overflow");
     }

@@ -626,15 +626,15 @@ if(COMPQSIM_WITH_TESTS)
       ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=300;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
     compqsim_add_dist_driver(compqsim_rccl_fault_driver
       tests/mpi/rccl_fault_driver.cpp)
-    foreach(_fault_ok bad-directory staging-budget)
+    foreach(_fault_ok bad-directory staging-budget uid-failure staging-alloc-fail overlap partial-rebuild-query)
       add_test(NAME mpi_rccl_${_fault_ok}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_ok})
       set_tests_properties(mpi_rccl_${_fault_ok} PROPERTIES
         LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 120
-        ENVIRONMENT "${_compqsim_mpi_test_env20}")
+        SKIP_RETURN_CODE 77 ENVIRONMENT "${_compqsim_mpi_test_env20}")
     endforeach()
-    foreach(_fault_abort async-error abandon)
+    foreach(_fault_abort async-error async-error-late abandon)
       add_test(NAME mpi_rccl_${_fault_abort}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
                 $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_abort} --

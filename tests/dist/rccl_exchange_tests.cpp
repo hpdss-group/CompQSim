@@ -112,6 +112,36 @@ comm::RcclExchangeConfig exchange_cfg(int device_id) {
   return cfg;
 }
 
+// 用例自带 transport 初始化:每个用例可在独立进程中运行,不依赖同文件
+// 其他用例先创建会话 transport。R>1 全体一致 ensure(集体)。
+compqsim::bulk::DeviceBulkTransport* ensure_test_transport(const World& w, int dev) {
+  auto* transport = comm::detail::session_bulk_transport();
+  if (w.size > 1 && transport == nullptr) {
+    compqsim::runtime::SessionTransportRequest req;
+    req.device_id = dev;
+    compqsim::runtime::ensure_session_transport(req);
+    transport = comm::detail::session_bulk_transport();
+  }
+  if (w.size > 1) REQUIRE(transport != nullptr);
+  return transport;
+}
+
+// 多波用例自带小 arena(64KiB)会话:释放已有 transport 后按注入容量重建。
+// 全体 rank 走同一集体销毁/创建,保证用例与执行顺序无关。
+compqsim::bulk::DeviceBulkTransport* ensure_small_arena_transport(const World& w, int dev) {
+  if (w.size <= 1) return ensure_test_transport(w, dev);
+  if (comm::detail::session_bulk_transport() != nullptr) {
+    compqsim::runtime::release_session_transport();
+  }
+  compqsim::runtime::SessionTransportRequest req;
+  req.device_id = dev;
+  req.arena_capacity_override = std::uint64_t{64} << 10;
+  compqsim::runtime::ensure_session_transport(req);
+  auto* transport = comm::detail::session_bulk_transport();
+  REQUIRE(transport != nullptr);
+  return transport;
+}
+
 }  // namespace
 
 TEST_CASE("rccl transport creation requires a resolved device", "[rccl][create]") {
@@ -129,6 +159,11 @@ TEST_CASE("rccl transport tiny budget rejected then rolled back", "[rccl][create
   bool capable = false;
   const int dev = resolve_local_device(w, capable);
   if (!capable) return;
+  // 用例自带初始状态:释放先前用例安装的 transport,使拒绝断言不依赖
+  // 执行顺序(全体 rank 走同一集体销毁)。
+  if (comm::detail::session_bulk_transport() != nullptr) {
+    compqsim::runtime::release_session_transport();
+  }
   // 低于地板的注入容量 -> 容量票拒绝(全体一致)。
   {
     compqsim::runtime::SessionTransportRequest req;
@@ -166,8 +201,7 @@ TEST_CASE("rccl exchange mixed tiers byte-exact with small arena waves", "[rccl]
   bool capable = false;
   const int dev = resolve_local_device(w, capable);
   if (!capable && w.size > 1) return;
-  auto* transport = comm::detail::session_bulk_transport();
-  if (w.size > 1) REQUIRE(transport != nullptr);
+  auto* transport = ensure_small_arena_transport(w, dev);
   comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
 
   // 每条有向边:2 个大载荷块(device/host 交替)+ 1 个 Zero + 1 个 Alias。
@@ -262,12 +296,88 @@ TEST_CASE("rccl exchange mixed tiers byte-exact with small arena waves", "[rccl]
   storage.clear();
 }
 
+TEST_CASE("rccl same-wave host batch keeps every block intact", "[rccl][exchange]") {
+  // 回归:P0-1 pinned tile 跨 copy 调用提前复用。同一波次含多个 Host 块时,
+  // CPU 不得在 GPU 完成 H2D 前覆写 tile;各块必须逐字节保持自身内容。
+  const World w = world();
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable && w.size > 1) return;
+  auto* transport = ensure_test_transport(w, dev);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+
+  constexpr std::uint32_t kBlocks = 16;
+  constexpr std::uint32_t kLen = 4096;
+  std::deque<Block> storage;
+  std::vector<comm::OutboundBlocks> outbound;
+  {
+    comm::OutboundBlocks out;
+    out.dst = (w.rank + 1) % w.size;
+    for (std::uint32_t i = 0; i < kBlocks; ++i) {
+      const std::uint64_t id = static_cast<std::uint64_t>(w.rank) * 100000 + i;
+      storage.push_back(make_pattern_block(id, kLen, dev, false));  // Host 源
+      out.blocks.push_back(&storage.back());
+    }
+    outbound.push_back(std::move(out));
+  }
+  auto received = exchange.begin(std::move(outbound)).complete();
+  REQUIRE(received.size() == kBlocks);
+  const int src = (w.rank + w.size - 1) % w.size;
+  for (std::uint32_t i = 0; i < kBlocks; ++i) {
+    const std::uint64_t id = static_cast<std::uint64_t>(src) * 100000 + i;
+    CHECK(received[i].id == id);
+    CHECK(read_payload(received[i]) == pattern_bytes(id, kLen));
+  }
+}
+
+TEST_CASE("rccl device-only exchange does not reserve pinned staging", "[rccl][exchange]") {
+  // 回归:P1-4 纯 Device 交换按实际搬运方向计价,不得申请 Host staging。
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  if (comm::detail::session_bulk_transport() != nullptr) {
+    compqsim::runtime::release_session_transport();
+  }
+  {
+    compqsim::runtime::SessionTransportRequest req;
+    req.device_id = dev;
+    compqsim::runtime::ensure_session_transport(req);
+  }
+  auto* transport = comm::detail::session_bulk_transport();
+  REQUIRE(transport != nullptr);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+
+  constexpr std::uint32_t kLen = 256 << 10;
+  auto& mgr = mem::MemoryManager::instance();
+  Block block;
+  block.id = 424200 + static_cast<std::uint64_t>(w.rank);
+  block.meta = compqsim::test::raw_meta(kLen / 8, kLen);
+  block.payload = mgr.try_allocate_device(kLen, dev, 0, 1);
+  if (block.payload.null()) return;  // 无设备落点能力:不适用
+  auto* alloc = mgr.device_allocator(dev);
+  REQUIRE(alloc != nullptr);
+  {
+    const auto bytes = pattern_bytes(block.id, kLen);
+    alloc->copy_h2d(bytes.data(), mgr.device_write(block.payload, kLen), kLen);
+  }
+  comm::OutboundBlocks out;
+  out.dst = (w.rank + 1) % w.size;
+  out.blocks.push_back(&block);
+  auto received = exchange.begin({std::move(out)}).complete();
+  REQUIRE(received.size() == 1);
+  REQUIRE(received[0].payload.tier == compqsim::MemoryTier::kDevice);
+  CHECK(transport->staging_in_use() == 0);
+  CHECK(read_payload(received[0]) == pattern_bytes(received[0].id, kLen));
+}
+
 TEST_CASE("rccl exchange poll-then-complete is local and errors on reuse", "[rccl][exchange]") {
   const World w = world();
   bool capable = false;
   const int dev = resolve_local_device(w, capable);
   if (!capable && w.size > 1) return;
-  auto* transport = comm::detail::session_bulk_transport();
+  auto* transport = ensure_test_transport(w, dev);
   comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
   std::deque<Block> storage;
   std::vector<comm::OutboundBlocks> outbound;
@@ -304,8 +414,7 @@ TEST_CASE("rccl exchange tolerates empty ranks in nonempty rounds", "[rccl][exch
   bool capable = false;
   const int dev = resolve_local_device(w, capable);
   if (!capable) return;
-  auto* transport = comm::detail::session_bulk_transport();
-  REQUIRE(transport != nullptr);
+  auto* transport = ensure_test_transport(w, dev);
   comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
   std::deque<Block> storage;
   std::vector<comm::OutboundBlocks> outbound;
@@ -356,8 +465,7 @@ TEST_CASE("rccl exchange 256MiB block across small arena waves", "[rccl][exchang
   bool capable = false;
   const int dev = resolve_local_device(w, capable);
   if (!capable && w.size > 1) return;
-  auto* transport = comm::detail::session_bulk_transport();
-  if (w.size > 1) REQUIRE(transport != nullptr);
+  auto* transport = ensure_small_arena_transport(w, dev);
   comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
   const std::uint64_t id = 777000 + static_cast<std::uint64_t>(w.rank);
   const std::uint32_t len = std::uint32_t{1} << 28;  // 256 MiB (b=25)
@@ -424,6 +532,50 @@ TEST_CASE("rccl exchange 256MiB block across small arena waves", "[rccl][exchang
   }
 }
 
+TEST_CASE("rccl zero-only exchange uses no RCCL bytes (payload-only data plane)", "[rccl][exchange]") {
+  // 纯元数据(Zero/Alias)轮:RCCL 发送/波次增量必须为零(信封只在目录)。
+  const World w = world();
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable && w.size > 1) return;
+  // 用例自带初始化:不依赖同进程中其他用例先创建 transport。
+  auto* transport = ensure_test_transport(w, dev);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+  std::deque<Block> storage;
+  std::vector<comm::OutboundBlocks> outbound;
+  for (int dst = 0; dst < w.size; ++dst) {
+    comm::OutboundBlocks out;
+    out.dst = dst;
+    Block zero;
+    zero.id = static_cast<std::uint64_t>(w.rank) * 1000 + static_cast<std::uint64_t>(dst) * 10;
+    zero.meta = compqsim::test::raw_meta(64, 512);
+    zero.meta.representation = cf::Representation::kZero;
+    zero.meta.payload_len = 0;
+    zero.meta.params = cf::ZeroParams{};
+    storage.push_back(std::move(zero));
+    out.blocks.push_back(&storage.back());
+    Block alias;
+    alias.id = zero.id + 1;
+    alias.meta = compqsim::test::raw_meta(1024, 8192);
+    alias.meta.representation = cf::Representation::kAlias;
+    alias.meta.payload_len = 0;
+    alias.meta.params = cf::OrbitAliasParams{0, 1, 3, 2};
+    storage.push_back(std::move(alias));
+    out.blocks.push_back(&storage.back());
+    outbound.push_back(std::move(out));
+  }
+  compqsim::bulk::TransportCounters before{};
+  if (transport != nullptr) before = transport->counters();
+  auto received = exchange.begin(std::move(outbound)).complete();
+  CHECK(received.size() == static_cast<std::size_t>(2 * w.size));
+  if (transport != nullptr && w.size > 1) {
+    const auto after = transport->counters();
+    CHECK(after.bytes_sent == before.bytes_sent);
+    CHECK(after.bytes_received == before.bytes_received);
+    CHECK(after.waves == before.waves);
+  }
+}
+
 TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][async]") {
   const World w = world();
   if (w.size < 2) return;
@@ -473,9 +625,15 @@ TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][asyn
 TEST_CASE("rccl query primitives are bitwise exact over tiles", "[rccl][query]") {
   const World w = world();
   if (w.size < 2) return;
-  auto* transport = comm::detail::session_bulk_transport();
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  auto* transport = ensure_test_transport(w, dev);
   REQUIRE(transport != nullptr);
   comm::BulkTransportLease lease;
+  // 查询 staging 只由 prepare 分配;传输阶段不再惰性扩容。
+  transport->set_staging_limit(std::uint64_t{8} << 20);
+  REQUIRE(transport->ensure_staging(transport->tile_bytes()) > 0);
   // 广播:root(0) 填非零,其余填零;长度跨 tile(64KiB)。
   {
     const std::uint64_t bytes = 70000;

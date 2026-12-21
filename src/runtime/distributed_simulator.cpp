@@ -245,39 +245,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           "startup configuration digest mismatch across ranks (circuit, environment, "
           "planning options and admission participation must be identical)");
     }
-    // 3d 设备物理唯一性(全构建,R>1):节点内 Allgather + 世界 AND 去重。
+    // 3d 设备物理唯一性(全构建,R>1):独立集体操作(见 transport_setup)。
     if (R > 1) {
-      std::string physical_error;
-      std::uint64_t physical_hash = 0;
-      try {
-        detail::Fnv1a h;
-        const std::string pid = device_physical_id(selected_device);
-        h.bytes(pid.data(), pid.size());
-        physical_hash = h.state;
-      } catch (const std::exception& e) {
-        physical_error = e.what();
-      }
-      if (!communication::allreduce_and(physical_error.empty())) {
-        throw UniformConfigError(
-            "device binding failed: " +
-            (physical_error.empty() ? std::string("peer rank failed") : physical_error));
-      }
-      const std::vector<std::uint64_t> node_ids =
-          communication::local_allgather_u64(physical_hash);
-      for (std::size_t i = 0; i < node_ids.size(); ++i) {
-        if (node_ids[i] == physical_hash && static_cast<int>(i) != info.local_rank) {
-          physical_error =
-              "device uniqueness violated on this node: local ranks " + std::to_string(i) +
-              " and " + std::to_string(info.local_rank) +
-              " bound the same physical device (one rank per device)";
-          break;
-        }
-      }
-      if (!communication::allreduce_and(physical_error.empty())) {
-        throw UniformConfigError(physical_error.empty()
-            ? "device uniqueness violated on a peer rank (one rank per device)"
-            : physical_error);
-      }
+      runtime::verify_device_uniqueness(selected_device, info.local_rank);
     }
     // 保存输入指纹供步骤 8 组合(经下方变量传递)。
     startup_input_fingerprint = input_fp;
@@ -297,6 +267,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     request.device_id = selected_device;
     request.device_memory_budget_mb = options.device_memory_budget_mb;
     request.host_memory_budget_mb = options.host_memory_budget_mb;
+#if COMPQSIM_HAS_HIP
+    // 最小估算仅 HIP 路径有意义(HIP-less 无真实 transport,estimate 符号
+    // 不得被本 TU 引用以免与测试替身重复定义);估算失败汇入启动错误票
+    // (步骤 7 全体一致拒绝),不以零预留静默放行。
     try {
       const PlanConfig resolved = resolve_plan_config(options, circuit.num_qubits);
       ExecutionPlan minimal;
@@ -313,11 +287,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           estimate.device_bytes > transport_min_workspace
               ? estimate.device_bytes - transport_min_workspace
               : 0;
-    } catch (...) {
-      // 最小估算失败不独立决策:预留 0,ensure 内容量票与预算复核兜底。
-      transport_fixed_context = 0;
-      transport_min_workspace = 0;
+    } catch (const std::exception& e) {
+      startup_error = e.what();
     }
+#endif
     request.fixed_context_bytes = transport_fixed_context;
     request.min_workspace_bytes = transport_min_workspace;
     runtime::ensure_session_transport(request);

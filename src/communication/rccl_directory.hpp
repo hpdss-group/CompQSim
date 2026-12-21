@@ -7,7 +7,7 @@
 //   entries[entry_count]:块信封头(wire_codec_internal 同式:
 //     id/representation/format_version/amplitude_count/payload_len/
 //     scalar_type/params),顺序按 BlockId 严格递增。
-// total_bytes = Σ(exact_packet_bytes) == Σ(envelope_header + payload_len)。
+// total_bytes = Σ(payload_len)(RCCL 数据面仅载荷;信封只存在于本目录)。
 // 解析严格校验:魔数/版本/条数/类型/几何(validate_block_meta)/长度和/
 // 尾随字节/重复 id/乱序,任一不符抛 std::runtime_error。
 #pragma once
@@ -27,7 +27,7 @@ inline constexpr std::uint16_t kDirectoryVersion = 1;
 struct DirectoryEntry {
   BlockId id = 0;
   compression::BlockMeta meta;
-  std::uint64_t packet_bytes() const noexcept;  // envelope_header + payload_len
+  std::uint64_t payload_bytes() const noexcept { return meta.payload_len; }
 };
 
 struct BlockDirectory {
@@ -35,7 +35,7 @@ struct BlockDirectory {
   int dst = -1;
   std::uint64_t round_seq = 0;
   std::vector<DirectoryEntry> entries;
-  std::uint64_t total_bytes = 0;  // Σ packet_bytes
+  std::uint64_t total_bytes = 0;  // Σ payload_len(RCCL 边长口径)
 };
 
 // 编码:blocks 须已按 id 严格递增排序(调用方契约;编码时复核,不满足抛错)。

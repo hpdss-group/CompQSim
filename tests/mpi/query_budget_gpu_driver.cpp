@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
   check_host_budget(options, 0, 0);
   SimulationResult result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, info.size), 0.0,
-      RunStats{}, options, run_id});
+      RunStats{}, options, run_id, options.device_id});
 
   std::fprintf(stderr, "[rank %d] QUERY-BUDGET-GPU-DRIVER mode=%s query needs an "
                        "unadmitted cache\n", info.rank, mode.c_str());

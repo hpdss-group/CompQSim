@@ -162,6 +162,28 @@ TEST_CASE("minimum_waves edge cases", "[comm][wave]") {
   CHECK(comm::waves_fit(zeros, 2, zeros, 2, 0, 0) == true);
 }
 
+TEST_CASE("arena_capacity never exceeds available/2 (enumeration)", "[comm][wave]") {
+  // 审阅复现:available=34 时旧向上对齐给出 C=32(双 arena 需 64>34)。
+  // 属性:任何返回的 C 必须满足 2C + fixed + min_ws ≤ available。
+  const auto check = [](std::uint64_t avail, std::uint64_t fixed, std::uint64_t minws,
+                        int world) {
+    const auto c = comm::arena_capacity(avail, fixed, minws, world);
+    if (!c) return;
+    __uint128_t need = static_cast<__uint128_t>(*c) * 2 + fixed + minws;
+    CHECK(need <= avail);
+  };
+  for (std::uint64_t avail = 0; avail <= 65535; ++avail) {
+    check(avail, 0, 0, 2);
+    check(avail, 7, 3, 2);
+    check(avail, 1, 0, 8);
+  }
+  for (std::uint64_t avail : {std::uint64_t{1} << 40, (std::uint64_t{1} << 40) + 34,
+                              (std::uint64_t{64} << 30) - 1, (std::uint64_t{64} << 30)}) {
+    check(avail, 100, 50, 4);
+  }
+  CHECK(comm::arena_capacity(34, 0, 0, 2) == std::optional<std::uint64_t>{16});
+}
+
 TEST_CASE("arena_capacity formula table (2C must fit)", "[comm][wave]") {
   // available=1GiB, fixed=100MiB, min=50MiB: limit=437MiB, target=64MiB -> C=64MiB。
   CHECK(comm::arena_capacity(std::uint64_t{1} << 30, 100 * kMiB, 50 * kMiB, 8) ==

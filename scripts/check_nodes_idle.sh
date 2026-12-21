@@ -57,7 +57,7 @@ check_one() {  # label, ssh-target-or-empty
   fi
   # 非基线高 CPU 进程:pcpu >= 50 的行(基线自身除外由评审结合日志判断)。
   local hot
-  hot="$(echo "$out" | awk 'NR>1 && $1 >= 50 {print}')"
+  hot="$(echo "$out" | awk 'NR>1 && ($1+0) >= 50 {print}')"
   if [[ -n "$hot" ]]; then
     echo "$label: FAIL (hot processes >=50% CPU:)" | tee -a "$log"
     echo "$hot" | tee -a "$log"

@@ -14,7 +14,9 @@
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/device_bulk_transport.hpp"
+#include "backend/execution_context.hpp"
 #include "core/errors.hpp"
+#include "core/fnv1a.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 
@@ -26,7 +28,6 @@ namespace {
 constexpr std::uint64_t kCommReserveBytes = std::uint64_t{512} << 20;
 constexpr std::uint64_t kTileMaxBytes = std::uint64_t{8} << 20;
 constexpr const char* kTransportLedgerKey = "rccl:transport";
-constexpr const char* kStagingLedgerKey = "rccl:staging";
 constexpr const char* kStagingHostLedgerKey = "rccl:staging_host";
 
 // 与会话单例镜像的账本登记状态(reset 钩子据此清零)。
@@ -34,7 +35,6 @@ struct LedgerState {
   bool installed = false;
   int device_id = -1;
   std::uint64_t transport_bytes = 0;   // comm footprint + 2C
-  std::uint64_t staging_device_bytes = 0;
   std::uint64_t staging_host_bytes = 0;
 };
 
@@ -48,7 +48,6 @@ void clear_ledger() {
   if (!state.installed) return;
   auto& mgr = memory::MemoryManager::instance();
   mgr.note_external_device_usage(state.device_id, kTransportLedgerKey, 0);
-  mgr.note_external_device_usage(state.device_id, kStagingLedgerKey, 0);
   mgr.note_external_host_usage(kStagingHostLedgerKey, 0);
   state = LedgerState{};
 }
@@ -83,6 +82,40 @@ SessionTransportStatus status_of() {
 
 void release_session_transport() {
   communication::detail::reset_session_bulk_transport();
+}
+
+void verify_device_uniqueness(int device_id, int local_rank) {
+  std::string physical_error;
+  std::uint64_t physical_hash = 0;
+  try {
+    detail::Fnv1a h;
+    const std::string pid = device_physical_id(device_id);
+    h.bytes(pid.data(), pid.size());
+    physical_hash = h.state;
+  } catch (const std::exception& e) {
+    physical_error = e.what();
+  }
+  if (!communication::allreduce_and(physical_error.empty())) {
+    throw UniformConfigError(
+        "device binding failed: " +
+        (physical_error.empty() ? std::string("peer rank failed") : physical_error));
+  }
+  const std::vector<std::uint64_t> node_ids =
+      communication::local_allgather_u64(physical_hash);
+  for (std::size_t i = 0; i < node_ids.size(); ++i) {
+    if (node_ids[i] == physical_hash && static_cast<int>(i) != local_rank) {
+      physical_error =
+          "device uniqueness violated on this node: local ranks " + std::to_string(i) +
+          " and " + std::to_string(local_rank) +
+          " bound the same physical device (one rank per device)";
+      break;
+    }
+  }
+  if (!communication::allreduce_and(physical_error.empty())) {
+    throw UniformConfigError(physical_error.empty()
+        ? "device uniqueness violated on a peer rank (one rank per device)"
+        : physical_error);
+  }
 }
 
 SessionTransportStatus ensure_session_transport(const SessionTransportRequest& request) {
@@ -121,7 +154,7 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
   // 本地释放是私有的,若某 rank 占用中则其本地抛错(编程前置条件破坏,
   // 调用方不得在交换/查询进行中调用 ensure)。
   if (key.installed) {
-    if (communication::detail::bulk_transport_users() != 0) {
+    if (communication::detail::bulk_transport_in_use()) {
       throw std::invalid_argument(
           "compqsim: ensure_session_transport during active transport use");
     }
@@ -135,6 +168,7 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
   memory::DeviceAllocator* allocator = mgr.device_allocator(device_id);
   std::optional<std::uint64_t> capacity;
   std::uint64_t occupied_before = 0;
+  try {
   if (allocator != nullptr) {
     occupied_before = mgr.device_occupied_bytes(device_id);
     const std::uint64_t budget =
@@ -156,6 +190,11 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
                                                request.min_workspace_bytes, info.size);
     }
   }
+  } catch (...) {
+    // 本地容量计算失败(分配器/HIP 查询等)收敛为容量票失败,全体一致拒绝,
+    // 不在此处单 rank 抛出(对端仍在等待票面)。
+    capacity = std::nullopt;
+  }
   if (!communication::allreduce_and(capacity.has_value())) {
     throw UniformConfigError(
         "device memory budget too small for RCCL communicator + dual arena");
@@ -164,13 +203,33 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
   // 3) 查询共同片长。
   const std::uint64_t tile =
       std::min(kTileMaxBytes, communication::allreduce_min_u64(local_capacity));
-  // 4) unique-id 广播(root 生成)。
+  // 4) unique-id 广播(root 生成;成功位与 ID 同包广播,单 rank 生成失败
+  //    不得让其余 rank 挂在广播上——失败汇入第 6 步成功票)。测试缝可注入失败。
   std::array<std::byte, 128> unique_id{};
-  if (info.rank == 0) unique_id = bulk::generate_rccl_unique_id();
+  bool uid_ok = true;
+  if (info.rank == 0) {
+    if (request.fail_unique_id_for_test) {
+      uid_ok = false;
+    } else {
+      try {
+        unique_id = bulk::generate_rccl_unique_id();
+      } catch (...) {
+        uid_ok = false;
+      }
+    }
+  }
   {
-    std::vector<std::byte> bytes(unique_id.begin(), unique_id.end());
+    std::vector<std::byte> bytes;
+    bytes.reserve(129);
+    bytes.push_back(static_cast<std::byte>(uid_ok ? 1 : 0));
+    bytes.insert(bytes.end(), unique_id.begin(), unique_id.end());
     communication::broadcast_bytes(bytes, 0);
-    std::copy(bytes.begin(), bytes.end(), unique_id.begin());
+    if (bytes.size() == 129) {
+      uid_ok = bytes[0] != std::byte{0};
+      std::copy(bytes.begin() + 1, bytes.end(), unique_id.begin());
+    } else {
+      uid_ok = false;
+    }
   }
   // 5) 本地创建(失败不抛穿:记为本 rank 不成功,走第 6 步全体回滚)。
   bulk::BulkTransportConfig cfg;
@@ -189,23 +248,22 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
   }
   cfg.tile_bytes = tile;
   cfg.unique_id = unique_id;
-  cfg.on_staging_grown = [device_id](std::uint64_t dev_delta, std::uint64_t host_delta) {
+  cfg.on_staging_changed = [](std::uint64_t host_total) {
     auto& state = ledger();
     if (!state.installed) return;
-    state.staging_device_bytes += dev_delta;
-    state.staging_host_bytes += host_delta;
+    state.staging_host_bytes = host_total;
     auto& manager = memory::MemoryManager::instance();
-    manager.note_external_device_usage(device_id, kStagingLedgerKey,
-                                       state.staging_device_bytes);
     manager.note_external_host_usage(kStagingHostLedgerKey, state.staging_host_bytes);
   };
   std::unique_ptr<bulk::DeviceBulkTransport> transport;
   bool created = false;
-  try {
-    transport = bulk::create_device_bulk_transport(cfg);
-    created = true;
-  } catch (...) {
-    created = false;
+  if (uid_ok) {
+    try {
+      transport = bulk::create_device_bulk_transport(cfg);
+      created = true;
+    } catch (...) {
+      created = false;
+    }
   }
   bool within_budget = created;
   if (created && request.device_memory_budget_mb != 0) {
@@ -227,7 +285,6 @@ SessionTransportStatus ensure_session_transport(const SessionTransportRequest& r
     state.installed = true;
     state.device_id = device_id;
     state.transport_bytes = transport->comm_footprint_bytes() + 2 * local_capacity;
-    state.staging_device_bytes = 0;
     state.staging_host_bytes = 0;
     mgr.note_external_device_usage(device_id, kTransportLedgerKey, state.transport_bytes);
   }

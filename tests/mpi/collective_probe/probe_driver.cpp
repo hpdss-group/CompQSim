@@ -270,7 +270,7 @@ std::vector<SeqEntry> expected_sequence(const char* scenario,
     exp.push_back(E(0, 4, 4, 1));  // 容量票 LAND
     exp.push_back(E(0, 1, 8, 1));  // tile MIN
     exp.push_back(E(4, 0, 8, 1, 0));   // unique-id 长度 Bcast
-    exp.push_back(E(4, 0, 1, 128, 0)); // unique-id 载荷 Bcast
+    exp.push_back(E(4, 0, 1, 129, 0)); // unique-id 成功位+载荷 Bcast
     exp.push_back(E(0, 4, 4, 1));  // 成功票 LAND
   };
   const auto ensure_keep = [&] {
@@ -306,8 +306,10 @@ std::vector<SeqEntry> expected_sequence(const char* scenario,
       if (!is_resident) exchange_round();
     }
     exp.push_back(E(0, 3, 8, 9));
-  } else if (s == "cold-amplitude" || s == "warm-amplitude") {
-    // RCCL 查询:零 MPI 集体/点对点(字节增量另行断言)。
+  } else if (s == "cold-amplitude") {
+    exp.push_back(E(0, 4, 4, 1));  // query staging AND 票(RCCL 载荷零 MPI)
+  } else if (s == "warm-amplitude") {
+    // 缓存命中:零 MPI(RCCL 增量亦为零,另行断言)。
   } else if (s == "norm") {
     exp.push_back(E(0, 3, 8, 1));
   } else if (s == "native-invalid") {
@@ -525,7 +527,7 @@ int main(int argc, char** argv) {
     cold = result0.amplitude(3);
     compqsim_probe_end();
     const Counts got_cold = snapshot();
-    const unsigned long long want[6] = {0, 0, 0, 0, 0, 0};
+    const unsigned long long want[6] = {1, 0, 0, 0, 0, 0};  // staging AND 票
     ok = report("cold-amplitude", got_cold, want, assert_mode) && ok;
     if (assert_mode) {
       ok = (got_cold.p2p_msgs == 0) && ok;

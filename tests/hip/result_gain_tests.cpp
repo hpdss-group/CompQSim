@@ -105,7 +105,7 @@ SimulationResult retained_result(const StateLayout& layout,
   auto state = mixed_state(layout, values, options);
   state.set_reconstruction_gain(gain);
   return make_simulation_result(SimulationResultParts{std::move(state), StageDistribution::initial(layout, session.size),
-      phase, RunStats{}, options, communication::allocate_run_id()});
+      phase, RunStats{}, options, communication::allocate_run_id(), options.device_id});
 }
 
 void check_queries(SimulationResult& result, const std::vector<StateAmplitude>& source,
@@ -234,7 +234,7 @@ TEST_CASE("host query cache and decode scratch are admitted and released",
   auto state = mixed_state(layout, source, options);
   auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, session.size), 0.0,
-      RunStats{}, options, communication::allocate_run_id()});
+      RunStats{}, options, communication::allocate_run_id(), session.local_rank});
 
   auto& manager = memory::MemoryManager::instance();
   const std::uint64_t before = manager.external_host_bytes();

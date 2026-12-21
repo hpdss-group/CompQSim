@@ -14,8 +14,8 @@ std::uint64_t ceil_div(std::uint64_t value, std::uint64_t unit) noexcept {
   return value / unit + (value % unit != 0 ? 1 : 0);
 }
 
-std::uint64_t align16(std::uint64_t value) noexcept {
-  return value > kMaxU64 - 15 ? kMaxU64 : (value + 15) & ~std::uint64_t{15};
+std::uint64_t align16_down(std::uint64_t value) noexcept {
+  return value & ~std::uint64_t{15};
 }
 
 // 饱和累加:溢出返回 UINT64_MAX(不可行判定自然失败)。
@@ -67,6 +67,9 @@ std::optional<std::uint64_t> minimum_waves(const std::uint64_t* out_lens,
   for (std::size_t i = 0; i < out_count; ++i) any = any || out_lens[i] != 0;
   for (std::size_t i = 0; i < in_count; ++i) any = any || in_lens[i] != 0;
   if (!any) return std::uint64_t{0};
+  if (waves_fit(out_lens, out_count, in_lens, in_count, 1, capacity)) {
+    return std::uint64_t{1};  // 常见单波场景直接判定,免二分
+  }
   if (!waves_fit(out_lens, out_count, in_lens, in_count, kMaxWaves, capacity)) {
     return std::nullopt;
   }
@@ -88,12 +91,13 @@ std::optional<std::uint64_t> arena_capacity(std::uint64_t available,
                                             int world_size) noexcept {
   const std::uint64_t reserve = sat_add(fixed_context, min_workspace);
   const std::uint64_t remaining = available > reserve ? available - reserve : 0;
-  const std::uint64_t limit = align16(remaining / 2);
+  // 双向各 C 必须同时容纳于 remaining:上限向下对齐(向上取整会突破总量)。
+  const std::uint64_t limit = align16_down(remaining / 2);
   constexpr std::uint64_t kTargetMin = std::uint64_t{32} << 20;
   constexpr std::uint64_t kTargetMax = std::uint64_t{128} << 20;
   std::uint64_t target = available / 16;
   target = std::max(kTargetMin, std::min(kTargetMax, target));
-  target = align16(target);
+  target = align16_down(target);
   const std::uint64_t capacity = std::min(target, limit);
   if (world_size > 1) {
     const std::uint64_t floor = kWaveAlign * static_cast<std::uint64_t>(world_size - 1);

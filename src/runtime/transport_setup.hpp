@@ -24,6 +24,8 @@ struct SessionTransportRequest {
   std::uint64_t staging_cap_bytes = std::uint64_t{8} << 20;  // ≤8MiB(计划 C6)
   // 内部工厂注入(测试小容量):覆盖公式结果,仍强制 C ≥ 16*(R-1) 地板。
   std::optional<std::uint64_t> arena_capacity_override;
+  // 测试缝:令 root 的 unique-id 生成失败(广播协调回归用;生产恒 false)。
+  bool fail_unique_id_for_test = false;
 };
 
 struct SessionTransportStatus {
@@ -32,6 +34,11 @@ struct SessionTransportStatus {
   std::uint64_t arena_capacity = 0;
   std::uint64_t tile_bytes = 0;
 };
+
+// 设备物理唯一性集体检查(启动序步骤 3d):节点内物理标识 Allgather +
+// 世界 AND 去重;重复/绑定失败全体一致抛 UniformConfigError。
+// 独立可测(CPU+MPI 契约测试以替身设备标识驱动)。
+void verify_device_uniqueness(int device_id, int local_rank);
 
 // 确保会话 transport 就绪。R==1:本地 no-op 返回 ready(不创建任何资源)。
 // R>1 一致拒绝路径抛 UniformConfigError(全体同结论)。

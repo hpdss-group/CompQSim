@@ -90,16 +90,20 @@ void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> t
                                     BulkTransportKey key, std::uint64_t tile_bytes);
 // 销毁并清空(触发 runtime 账本注销钩子 on_bulk_transport_reset)。
 void reset_session_bulk_transport();
-// 占用令牌计数(交换/查询互斥;ensure 重建在计数为 0 时进行)。
-std::uint64_t bulk_transport_users();
-void bulk_transport_acquire();  // 无 transport 时抛错
+// 集体代次:每次集体安装/销毁递增(全体一致);结果对象记录绑定代次,
+// 查询入口据此判定是否需要集体重建(本地判定不分叉,审阅 P0-1)。
+std::uint64_t session_bulk_generation();
+// 独占租约(交换/查询互斥;经 transport 对象独占标记实现):
+// 无 transport 时 acquire 抛错;已被占用时 acquire 抛 invalid_argument。
+void bulk_transport_acquire();
 void bulk_transport_release();
+bool bulk_transport_in_use();  // 当前 transport 是否被独占租约持有
 // runtime 适配器(transport_setup.cpp):注销 comm/arena/staging 外部账本。
 void on_bulk_transport_reset();
 
 }  // namespace detail
 
-// 会话级占用令牌 RAII:构造取得(无 transport 抛错),析构成对释放。
+// 会话级独占租约 RAII:构造取得(无 transport/已被占用抛错),析构成对释放。
 class BulkTransportLease {
  public:
   BulkTransportLease() { detail::bulk_transport_acquire(); }

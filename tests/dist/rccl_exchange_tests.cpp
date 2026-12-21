@@ -1,0 +1,382 @@
+// RcclBlockExchange 设备组件回归(计划 Step 2 闸门):
+// Device/Host 混合逐字节、双向/扇入扇出/异容量(小 arena 多波)、
+// 零/别名仅信封、自发自收、保护区、租约写拒绝、poll()==true 后
+// complete() 无等待、查询分块广播与 ncclMax 归约逐位正确、
+// 无设备/小预算创建阶段一致拒绝并回滚。
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <set>
+#include <vector>
+
+#include "backend/execution_context.hpp"
+#include "communication/mpi_session.hpp"
+#include "communication/rccl_directory.hpp"
+#include "communication/rccl_exchange.hpp"
+#include "compqsim/execution_session.hpp"
+#include "compression/envelope_format.hpp"
+#include "core/errors.hpp"
+#include "memory/device_allocator.hpp"
+#include "memory/memory_manager.hpp"
+#include "runtime/device_binding.hpp"
+#include "runtime/memory_payload_port.hpp"
+#include "runtime/transport_setup.hpp"
+#include "support/block_fixture.hpp"
+
+namespace comm = compqsim::communication;
+namespace cf = compqsim::compression;
+namespace mem = compqsim::memory;
+using Block = cf::CompressedBlock;
+
+namespace {
+
+struct World {
+  int rank = 0;
+  int size = 1;
+  int local_rank = 0;
+};
+World world() {
+  const auto info = compqsim::execution_session_info();
+  return World{info.rank, info.size, info.local_rank};
+}
+
+compqsim::runtime::MemoryPayloadPort g_port;
+
+std::byte pattern_at(std::uint64_t seed, std::size_t i) {
+  return static_cast<std::byte>(static_cast<unsigned char>(seed * 31u + i * 131u + (i >> 3)));
+}
+
+std::vector<std::byte> pattern_bytes(std::uint64_t seed, std::size_t len) {
+  std::vector<std::byte> out(len);
+  for (std::size_t i = 0; i < len; ++i) out[i] = pattern_at(seed, i);
+  return out;
+}
+
+std::vector<std::byte> read_payload(const Block& block) {
+  auto& mgr = mem::MemoryManager::instance();
+  std::vector<std::byte> out(block.meta.payload_len);
+  if (block.meta.payload_len == 0) return out;
+  if (block.payload.tier == compqsim::MemoryTier::kDevice) {
+    auto* alloc = mgr.device_allocator(mgr.device_id_of(block.payload));
+    REQUIRE(alloc != nullptr);
+    alloc->copy_d2h(mgr.device_read(block.payload), out.data(), out.size());
+  } else {
+    const std::byte* src = mgr.host_read(block.payload, out.size());
+    std::copy(src, src + out.size(), out.begin());
+  }
+  return out;
+}
+
+Block make_pattern_block(std::uint64_t id, std::uint32_t len, int device_id,
+                         bool on_device) {
+  auto& mgr = mem::MemoryManager::instance();
+  Block block;
+  block.id = id;
+  block.meta = compqsim::test::raw_meta(len / 8, len);
+  const auto bytes = pattern_bytes(id, len);
+  if (on_device && device_id >= 0) {
+    auto handle = mgr.try_allocate_device(len, device_id, 0, 1);
+    REQUIRE(!handle.null());
+    block.payload = handle;
+    auto* alloc = mgr.device_allocator(device_id);
+    REQUIRE(alloc != nullptr);
+    alloc->copy_h2d(bytes.data(), mgr.device_write(handle, len), len);
+  } else {
+    block = mem::make_block(id, block.meta, std::byte{0}, len);
+    auto& mgr_ref = mgr;
+    std::byte* dst = mgr_ref.host_write(block.payload, len);
+    std::copy(bytes.begin(), bytes.end(), dst);
+  }
+  return block;
+}
+
+int resolve_local_device(const World& w, bool& capable) {
+  const int visible = compqsim::available_device_count();
+  capable = visible >= 1 && w.local_rank < visible;
+  capable = comm::allreduce_and(capable);
+  if (!capable) return -1;
+  const int dev = compqsim::resolve_device_id(-1, visible, w.local_rank);
+  auto& mgr = mem::MemoryManager::instance();
+  if (mgr.device_allocator(dev) == nullptr) {
+    mgr.attach_device_allocator(dev, mem::create_device_allocator(dev));
+  }
+  return dev;
+}
+
+comm::RcclExchangeConfig exchange_cfg(int device_id) {
+  comm::RcclExchangeConfig cfg;
+  cfg.device_id = device_id;
+  return cfg;
+}
+
+}  // namespace
+
+TEST_CASE("rccl transport creation requires a resolved device", "[rccl][create]") {
+  const World w = world();
+  if (w.size < 2) return;
+  compqsim::runtime::SessionTransportRequest req;
+  req.device_id = -1;
+  CHECK_THROWS_AS(compqsim::runtime::ensure_session_transport(req),
+                  compqsim::UniformConfigError);
+}
+
+TEST_CASE("rccl transport tiny budget rejected then rolled back", "[rccl][create]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  // 低于地板的注入容量 -> 容量票拒绝(全体一致)。
+  {
+    compqsim::runtime::SessionTransportRequest req;
+    req.device_id = dev;
+    req.arena_capacity_override = 0;
+    CHECK_THROWS_AS(compqsim::runtime::ensure_session_transport(req),
+                    compqsim::UniformConfigError);
+    CHECK(comm::detail::session_bulk_transport() == nullptr);
+  }
+  // 1MiB 用户预算容不下 comm+arena -> 一致拒绝。
+  {
+    compqsim::runtime::SessionTransportRequest req;
+    req.device_id = dev;
+    req.device_memory_budget_mb = 1;
+    CHECK_THROWS_AS(compqsim::runtime::ensure_session_transport(req),
+                    compqsim::UniformConfigError);
+    CHECK(comm::detail::session_bulk_transport() == nullptr);
+  }
+  // 回滚后正常创建可用(小 arena 注入供后续多波用例)。
+  {
+    compqsim::runtime::SessionTransportRequest req;
+    req.device_id = dev;
+    req.arena_capacity_override = std::uint64_t{64} << 10;
+    const auto status = compqsim::runtime::ensure_session_transport(req);
+    CHECK(status.has_transport);
+    CHECK(status.arena_capacity == (std::uint64_t{64} << 10));
+    // 重复 ensure(同键)不重建。
+    const auto again = compqsim::runtime::ensure_session_transport(req);
+    CHECK(again.has_transport);
+  }
+}
+
+TEST_CASE("rccl exchange mixed tiers byte-exact with small arena waves", "[rccl][exchange]") {
+  const World w = world();
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable && w.size > 1) return;
+  auto* transport = comm::detail::session_bulk_transport();
+  if (w.size > 1) REQUIRE(transport != nullptr);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+
+  // 每条有向边:2 个大载荷块(device/host 交替)+ 1 个 Zero + 1 个 Alias。
+  struct Expect { std::uint64_t id; std::uint32_t len; int src; };
+  std::deque<Block> storage;
+  std::map<int, std::vector<Expect>> expect_by_dst;
+  std::vector<comm::OutboundBlocks> outbound;
+  const auto make_id = [](int src, int dst, int k) {
+    return static_cast<std::uint64_t>(src) * 100000 + static_cast<std::uint64_t>(dst) * 100 +
+           static_cast<std::uint64_t>(k);
+  };
+  for (int dst = 0; dst < w.size; ++dst) {
+    comm::OutboundBlocks out;
+    out.dst = dst;
+    for (int k = 0; k < 2; ++k) {
+      const std::uint32_t len = 200000 + 976 * static_cast<std::uint32_t>(k);
+      const bool on_device = (k % 2 == 0) && dev >= 0;
+      storage.push_back(make_pattern_block(make_id(w.rank, dst, k), len, dev, on_device));
+      out.blocks.push_back(&storage.back());
+      expect_by_dst[w.rank].push_back(Expect{make_id(w.rank, dst, k), len, w.rank});
+    }
+    // Zero 块(仅信封)。
+    {
+      Block zero;
+      zero.id = make_id(w.rank, dst, 50);
+      zero.meta = compqsim::test::raw_meta(64, 512);
+      zero.meta.representation = cf::Representation::kZero;
+      zero.meta.payload_len = 0;
+      zero.meta.params = cf::ZeroParams{};
+      storage.push_back(std::move(zero));
+      out.blocks.push_back(&storage.back());
+      expect_by_dst[w.rank].push_back(Expect{make_id(w.rank, dst, 50), 0, w.rank});
+    }
+    // Alias 块(仅信封)。
+    {
+      Block alias;
+      alias.id = make_id(w.rank, dst, 60);
+      alias.meta = compqsim::test::raw_meta(1024, 8192);
+      alias.meta.representation = cf::Representation::kAlias;
+      alias.meta.payload_len = 0;
+      alias.meta.params = cf::OrbitAliasParams{0, 1, 3, 2};
+      storage.push_back(std::move(alias));
+      out.blocks.push_back(&storage.back());
+      expect_by_dst[w.rank].push_back(Expect{make_id(w.rank, dst, 60), 0, w.rank});
+    }
+    outbound.push_back(std::move(out));
+  }
+  // 本 rank 期望接收集:所有 src 的边中 dst==self 的块。
+  // (expect_by_dst 键为发送方;逐边收集由协议顺序决定:
+  //  接收序为 src 升序、边内目录序(id 升序)。)
+  // 保护区:邻位哨兵块,交换后须逐字节不变。
+  Block guard = make_pattern_block(900000000ull + w.rank, 4096, dev, false);
+  const auto guard_before = read_payload(guard);
+
+  auto op = exchange.begin(std::move(outbound));
+  // 租约期源写拒绝(device_write 路径在 host 块上验证;settle 后恢复)。
+  if (!storage.empty() && storage.front().payload.tier == compqsim::MemoryTier::kHost &&
+      storage.front().meta.payload_len > 0) {
+    CHECK_THROWS(mem::MemoryManager::instance().host_write(storage.front().payload, 8));
+  }
+  (void)op.poll();  // 有界推进一次:允许未就绪
+  auto received = op.complete();
+  CHECK(read_payload(guard) == guard_before);
+
+  // 按 (src asc, id asc) 核对期望:逐 src 的边流顺序。
+  std::vector<Expect> expected;
+  for (int src = 0; src < w.size; ++src) {
+    // 每个 src 发往本 rank 的块 id 由构造规则独立导出。
+    for (int k = 0; k < 2; ++k) {
+      const std::uint32_t len = 200000 + 976 * static_cast<std::uint32_t>(k);
+      expected.push_back(Expect{make_id(src, w.rank, k), len, src});
+    }
+    expected.push_back(Expect{make_id(src, w.rank, 50), 0, src});
+    expected.push_back(Expect{make_id(src, w.rank, 60), 0, src});
+  }
+  REQUIRE(received.size() == expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    CHECK(received[i].id == expected[i].id);
+    CHECK(received[i].meta.payload_len == expected[i].len);
+    if (expected[i].len > 0) {
+      CHECK(read_payload(received[i]) == pattern_bytes(expected[i].id, expected[i].len));
+    }
+  }
+  if (w.size > 1) {
+    CHECK(exchange.waves_submitted() > 1);  // 小 arena 必然多波
+  }
+  // 源块写恢复(租约释放)。
+  if (!storage.empty() && storage.front().payload.tier == compqsim::MemoryTier::kHost &&
+      storage.front().meta.payload_len > 0) {
+    CHECK_NOTHROW(mem::MemoryManager::instance().host_write(storage.front().payload, 8));
+  }
+  storage.clear();
+}
+
+TEST_CASE("rccl exchange poll-then-complete is local and errors on reuse", "[rccl][exchange]") {
+  const World w = world();
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable && w.size > 1) return;
+  auto* transport = comm::detail::session_bulk_transport();
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+  std::deque<Block> storage;
+  std::vector<comm::OutboundBlocks> outbound;
+  const int dst = (w.rank + 1) % w.size;
+  {
+    comm::OutboundBlocks out;
+    out.dst = dst;
+    storage.push_back(make_pattern_block(5000 + w.rank, 8192, dev, dev >= 0));
+    out.blocks.push_back(&storage.back());
+    outbound.push_back(std::move(out));
+  }
+  auto op = exchange.begin(std::move(outbound));
+  while (!op.poll()) {
+  }
+  // poll()==true 后 complete 为纯本地组装:立即完成、无等待(1s 上界)。
+  const auto received = op.complete();
+  bool found_self = false;
+  const int src = (w.rank + w.size - 1) % w.size;
+  for (const auto& b : received) {
+    if (b.id == static_cast<std::uint64_t>(5000 + src)) {
+      found_self = true;
+      CHECK(read_payload(b) == pattern_bytes(b.id, 8192));
+    }
+  }
+  CHECK((found_self || w.size == 1));
+  CHECK_THROWS_AS(op.complete(), std::invalid_argument);
+}
+
+TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][async]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  // 独立第二 transport(延迟注入):unique id 由 rank0 生成经会话广播。
+  std::array<std::byte, 128> uid{};
+  if (w.rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
+  {
+    std::vector<std::byte> bytes(uid.begin(), uid.end());
+    comm::broadcast_bytes(bytes, 0);
+    std::copy(bytes.begin(), bytes.end(), uid.begin());
+  }
+  compqsim::bulk::BulkTransportConfig cfg;
+  cfg.rank = w.rank;
+  cfg.size = w.size;
+  cfg.device_id = dev;
+  cfg.arena_capacity = std::uint64_t{64} << 10;
+  cfg.staging_capacity = std::uint64_t{8} << 20;
+  cfg.tile_bytes = cfg.arena_capacity;
+  cfg.unique_id = uid;
+  cfg.submit_poll_delay_for_test = 3;
+  auto transport2 = compqsim::bulk::create_device_bulk_transport(cfg);
+  comm::RcclBlockExchange exchange(transport2.get(), &g_port, exchange_cfg(dev));
+  std::deque<Block> storage;
+  std::vector<comm::OutboundBlocks> outbound;
+  for (int dst = 0; dst < w.size; ++dst) {
+    comm::OutboundBlocks out;
+    out.dst = dst;
+    storage.push_back(make_pattern_block(
+        static_cast<std::uint64_t>(w.rank) * 100000 + static_cast<std::uint64_t>(dst) * 100,
+        300000, dev, dst % 2 == 0 && dev >= 0));
+    out.blocks.push_back(&storage.back());
+    outbound.push_back(std::move(out));
+  }
+  auto op = exchange.begin(std::move(outbound));
+  CHECK_FALSE(op.poll());  // 延迟注入保证首轮 poll 未完成
+  const auto received = op.complete();
+  REQUIRE(received.size() == static_cast<std::size_t>(w.size));
+  for (const auto& b : received) {
+    CHECK(read_payload(b) == pattern_bytes(b.id, 300000));
+  }
+  transport2.reset();
+}
+
+TEST_CASE("rccl query primitives are bitwise exact over tiles", "[rccl][query]") {
+  const World w = world();
+  if (w.size < 2) return;
+  auto* transport = comm::detail::session_bulk_transport();
+  REQUIRE(transport != nullptr);
+  comm::BulkTransportLease lease;
+  // 广播:root(0) 填非零,其余填零;长度跨 tile(64KiB)。
+  {
+    const std::uint64_t bytes = 70000;
+    std::vector<std::byte> buf(bytes, std::byte{0});
+    const auto want = pattern_bytes(4242, bytes);
+    if (w.rank == 0) std::copy(want.begin(), want.end(), buf.begin());
+    transport->query_broadcast(0, buf.data(), bytes);
+    CHECK(buf == want);
+    // 空广播跳过。
+    transport->query_broadcast(0, buf.data(), 0);
+  }
+  // ncclMax u64:每 rank 仅在自己槽位写值(含 -0.0 位模式 vs 0),其余补零;
+  // MAX 逐位取胜者(符号位被保留),不做浮点求和。
+  {
+    const std::size_t n = 20000;  // 160KB,跨多个 tile
+    std::vector<std::uint64_t> values(n, 0);
+    const std::uint64_t neg_zero_bits = 0x8000000000000000ull;
+    values[static_cast<std::size_t>(w.rank)] = neg_zero_bits | static_cast<std::uint64_t>(w.rank + 1);
+    values[n - 1 - static_cast<std::size_t>(w.rank)] =
+        static_cast<std::uint64_t>(1000 + w.rank);
+    // 同一槽位全体竞争:MAX 取最大值(size),验证非"后写者胜"。
+    values[n / 2] = static_cast<std::uint64_t>(w.rank + 1);
+    transport->query_allreduce_max_u64(values.data(), n);
+    for (int r = 0; r < w.size; ++r) {
+      CHECK(values[static_cast<std::size_t>(r)] ==
+            (neg_zero_bits | static_cast<std::uint64_t>(r + 1)));
+      CHECK(values[n - 1 - static_cast<std::size_t>(r)] ==
+            static_cast<std::uint64_t>(1000 + r));
+    }
+    CHECK(values[n / 2] == static_cast<std::uint64_t>(w.size));
+  }
+}

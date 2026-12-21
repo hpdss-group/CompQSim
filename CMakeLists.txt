@@ -232,6 +232,23 @@ if(COMPQSIM_BUILD_HIP)
     PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops
             compqsim::fidelity_ops compqsim_build_config)
 
+  if(COMPQSIM_WITH_MPI)
+    # HIP+MPI 硬依赖 librccl(计划 C10):找不到即 FATAL_ERROR,不静默降级。
+    # HIP-only(无 MPI)零 RCCL:rccl_transport 不进构建,工厂无引用方。
+    find_path(COMPQSIM_RCCL_INCLUDE_DIR rccl/rccl.h
+      HINTS "$ENV{ROCM_PATH}/include" /opt/dtk/include /opt/dtk-26.04/include)
+    find_library(COMPQSIM_RCCL_LIBRARY NAMES rccl
+      HINTS "$ENV{ROCM_PATH}/lib" /opt/dtk/lib /opt/dtk-26.04/lib)
+    if(NOT COMPQSIM_RCCL_INCLUDE_DIR OR NOT COMPQSIM_RCCL_LIBRARY)
+      message(FATAL_ERROR
+        "COMPQSIM_WITH_MPI=ON + HIP requires librccl (rccl/rccl.h + librccl); "
+        "set ROCM_PATH or install DTK RCCL.")
+    endif()
+    target_sources(compqsim_hip PRIVATE src/backend/hip/comm/rccl_transport.hip)
+    target_include_directories(compqsim_hip PRIVATE ${COMPQSIM_RCCL_INCLUDE_DIR})
+    target_link_libraries(compqsim_hip PRIVATE ${COMPQSIM_RCCL_LIBRARY})
+  endif()
+
   set_target_properties(compqsim_hip_gate_ops compqsim_hip_codec_ops
     PROPERTIES POSITION_INDEPENDENT_CODE ON)
   foreach(hip_target IN ITEMS compqsim_hip compqsim_hip_gate_ops compqsim_hip_codec_ops)
@@ -284,12 +301,18 @@ if(COMPQSIM_WITH_MPI)
     src/communication/mpi_session.cpp
     src/communication/mpi_exchange.cpp
     src/communication/ipc_slab_manager.cpp
+    src/communication/rccl_exchange.cpp
+    src/runtime/transport_setup.cpp
     src/runtime/distributed_result.cpp
     src/runtime/distributed_simulator.cpp
     src/runtime/orbit_alias_exchange.cpp
     src/runtime/window_alias.cpp
     src/runtime/window_driver.cpp
     src/runtime/window_pipeline.cpp)
+  if(NOT COMPQSIM_BUILD_HIP)
+    # HIP-less MPI 构建:transport 工厂桩(仅会话契约测试)+ 无 Host 传输实现。
+    target_sources(compqsim_dist PRIVATE src/communication/device_bulk_transport_stub.cpp)
+  endif()
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm compqsim_payload_port MPI::MPI_CXX
     PRIVATE compqsim::group_ops compqsim::fidelity_ops compqsim_build_config)
@@ -794,6 +817,29 @@ if(COMPQSIM_WITH_TESTS)
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
                 $<TARGET_FILE:compqsim_dist_tests> "~[mqt24]")
       set_tests_properties(dist_exec_np${np} PROPERTIES LABELS "premerge;dist;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu")
+    endforeach()
+
+    # RCCL 设备组件(np2 进 premerge,np3/4/8 进 extended;真机 1N×2/3/4/8)。
+    add_executable(compqsim_rccl_exchange_tests
+      tests/dist/main.cpp
+      tests/dist/rccl_exchange_tests.cpp)
+    target_link_libraries(compqsim_rccl_exchange_tests
+      PRIVATE compqsim_dist compqsim_hip Catch2::Catch2 compqsim_build_config)
+    target_include_directories(compqsim_rccl_exchange_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    foreach(np 1 2)
+      add_test(NAME rccl_exchange_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
+                $<TARGET_FILE:compqsim_rccl_exchange_tests>)
+      set_tests_properties(rccl_exchange_np${np} PROPERTIES LABELS "premerge;dist;hip;mpi;rccl"
+        RESOURCE_LOCK "compqsim_gpu")
+    endforeach()
+    foreach(np 3 4 8)
+      add_test(NAME rccl_exchange_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
+                $<TARGET_FILE:compqsim_rccl_exchange_tests>)
+      set_tests_properties(rccl_exchange_np${np} PROPERTIES LABELS "extended;dist;hip;mpi;rccl"
         RESOURCE_LOCK "compqsim_gpu")
     endforeach()
     foreach(np 4 8)

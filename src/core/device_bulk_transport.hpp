@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace compqsim {
@@ -47,6 +48,11 @@ struct BulkTransportConfig {
   // ncclUniqueId 原始字节(128 B;native 布局由 HIP 实现解释;零值 = 根 rank 现生成)。
   std::array<std::byte, 128> unique_id{};
   std::uint64_t init_timeout_ms = 120000;  // 非阻塞 init 发起后等待上限
+  // staging 按需增长回调(设备增量, 宿主 pinned 增量);会话 setup 据此登记账本。
+  std::function<void(std::uint64_t device_delta, std::uint64_t host_delta)> on_staging_grown;
+  // 测试缝:令前 N 次 poll_submit 返回 false(模拟 GroupEnd InProgress 观察);
+  // 生产配置恒 0。仅测试工厂注入使用。
+  std::uint64_t submit_poll_delay_for_test = 0;
 };
 
 class DeviceBulkTransport {
@@ -63,6 +69,12 @@ class DeviceBulkTransport {
 
   virtual void* send_arena() = 0;
   virtual void* recv_arena() = 0;
+
+  // 单块 pinned staging 按需分配(无搬运不分配;上限为构造时的 staging_capacity):
+  // 请求 granted = min(requested, capacity) 并确保缓冲就绪;返回 granted 字节。
+  // 宿主预算由调用方在请求量上把关(见计划 C6)。
+  virtual std::uint64_t ensure_staging(std::uint64_t requested_bytes) = 0;
+  virtual std::uint64_t staging_in_use() const = 0;  // 当前 pinned 占用(宿主口径)
 
   // 异步拷贝(排队到传输流;host 侧源/目的缓冲须存活到 event_ready)。
   virtual void copy_h2d(void* dst_device, const void* src_host, std::uint64_t bytes) = 0;
@@ -97,6 +109,10 @@ class DeviceBulkTransport {
 // 无 HIP 时 stub 抛错(同 create_device_allocator 模式)。
 std::unique_ptr<DeviceBulkTransport> create_device_bulk_transport(
     const BulkTransportConfig& config);
+
+// 生成 RCCL 唯一 ID(仅 root rank 调用,结果经会话广播;HIP 实现在
+// backend/hip/comm,无 HIP 时 stub 抛错)。
+std::array<std::byte, 128> generate_rccl_unique_id();
 
 }  // namespace bulk
 }  // namespace compqsim

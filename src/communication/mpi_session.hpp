@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/device_bulk_transport.hpp"
 #include "core/schedule_math.hpp"
 #include "core/types.hpp"
 
@@ -72,7 +73,65 @@ int checked_mpi_count(std::uint64_t bytes, const char* what);
 // 交换轮计数声明已移至 mpi_internal.hpp。
 bool memory_sets_empty();
 
+// finalize 活跃读租约守卫(runtime 适配器实现,同 memory_sets_empty 口径)。
+std::uint64_t memory_active_read_leases();
+
+// ---- 会话 transport 所有权(计划 C9)----
+// ExecutionSession 唯一持有 DeviceBulkTransport;runtime(transport_setup)
+// 创建并注入,finalize 在守卫后 reset()。重建键由 setup 管理并经 install 传入。
+struct BulkTransportKey {
+  bool installed = false;
+  int world_size = 0;
+  int device_id = -1;
+  std::uint32_t physical_hash = 0;
+};
+
+BulkTransportKey session_bulk_transport_key();
+bulk::DeviceBulkTransport* session_bulk_transport();  // 未安装返回 nullptr
+std::uint64_t session_bulk_tile_bytes();
+// 安装(占用计数须为 0;旧实例由先行 reset 负责——setup 串行保证)。
+void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
+                                    BulkTransportKey key, std::uint64_t tile_bytes);
+// 销毁并清空(触发 runtime 账本注销钩子 on_bulk_transport_reset)。
+void reset_session_bulk_transport();
+// 占用令牌计数(交换/查询互斥;ensure 重建在计数为 0 时进行)。
+std::uint64_t bulk_transport_users();
+void bulk_transport_acquire();  // 无 transport 时抛错
+void bulk_transport_release();
+// runtime 适配器(transport_setup.cpp):注销 comm/arena/staging 外部账本。
+void on_bulk_transport_reset();
+
 }  // namespace detail
+
+// 会话级占用令牌 RAII:构造取得(无 transport 抛错),析构成对释放。
+class BulkTransportLease {
+ public:
+  BulkTransportLease() { detail::bulk_transport_acquire(); }
+  ~BulkTransportLease() { release(); }
+  BulkTransportLease(const BulkTransportLease&) = delete;
+  BulkTransportLease& operator=(const BulkTransportLease&) = delete;
+  BulkTransportLease(BulkTransportLease&& other) noexcept : active_(other.active_) {
+    other.active_ = false;
+  }
+  BulkTransportLease& operator=(BulkTransportLease&& other) noexcept {
+    if (this != &other) {
+      release();
+      active_ = other.active_;
+      other.active_ = false;
+    }
+    return *this;
+  }
+  bulk::DeviceBulkTransport* get() const { return detail::session_bulk_transport(); }
+  void release() noexcept {
+    if (active_) {
+      active_ = false;
+      detail::bulk_transport_release();
+    }
+  }
+
+ private:
+  bool active_ = true;
+};
 
 }  // namespace communication
 }  // namespace compqsim

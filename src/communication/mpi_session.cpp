@@ -41,6 +41,13 @@ struct ExecutionSession {
   // 未完成交换轮计数(begin 开启、complete 关闭):finalize 前置守卫。
   std::uint64_t open_exchange_rounds = 0;
   std::uint64_t sparse_exchange_seq = 0;
+  // 会话唯一持有的设备块传输(计划 C9):setup 注入,finalize reset。
+  std::unique_ptr<bulk::DeviceBulkTransport> transport;
+  int transport_world_size = 0;
+  int transport_device_id = -1;
+  std::uint32_t transport_physical_hash = 0;
+  std::uint64_t transport_tile_bytes = 0;
+  std::uint64_t transport_users = 0;  // 占用令牌计数(交换/查询互斥)
 };
 
 ExecutionSession& session() {
@@ -60,6 +67,8 @@ void require_active(const char* where) {
 // MPI_ERRORS_RETURN,吞掉返回码会静默损坏)。可能单 rank 不对称 →
 // 与既有 poll() fail-fast 先例一致,走作业级中止,不新增集体。
 [[noreturn]] void abort_job(MPI_Comm comm, int code) {
+  // C9:作业级中止先尽力中止在途 RCCL 工作(不经全局回调注册表)。
+  if (session().transport) session().transport->abort_in_flight();
   MPI_Abort(comm, code);
   std::abort();  // MPI_Abort 未生效时兜底
 }
@@ -229,13 +238,23 @@ void finalize_execution_session() {
   }
   // 存储集合生命周期契约(仅契约构建):结果对象不得跨 finalize 存活
   //(公共契约既有要求);集合残留 = 调用误用,本地抛出,不动会话资源。
+  if (st.transport_users != 0) {
+    throw_invalid("finalize_execution_session: " + std::to_string(st.transport_users) +
+                  " bulk transport user(s) still active");
+  }
   if constexpr (kContractChecks) {
     if (!communication::detail::memory_sets_empty()) {
       throw_invalid(
           "finalize_execution_session: storage set(s) still alive (results must be "
           "destroyed before finalizing the session)");
     }
+    if (communication::detail::memory_active_read_leases() != 0) {
+      throw_invalid(
+          "finalize_execution_session: active payload read leases still alive");
+    }
   }
+  // C9:守卫通过后先销毁 transport(注销账本在其析构回调中),再释放 MPI。
+  communication::detail::reset_session_bulk_transport();
   // 清理本库资源(借用与拥有同);仅拥有模式调用 MPI_Finalize。
   if (st.local_comm != MPI_COMM_NULL) {
     check_mpi(MPI_Comm_free(&st.local_comm), "MPI_Comm_free(local)");
@@ -563,6 +582,68 @@ void note_exchange_round_closed() {
     throw_invalid("note_exchange_round_closed: exchange round accounting underflow");
   }
   --session().open_exchange_rounds;
+}
+
+BulkTransportKey session_bulk_transport_key() {
+  const ExecutionSession& st = session();
+  BulkTransportKey key;
+  key.installed = st.transport != nullptr;
+  key.world_size = st.transport_world_size;
+  key.device_id = st.transport_device_id;
+  key.physical_hash = st.transport_physical_hash;
+  return key;
+}
+
+bulk::DeviceBulkTransport* session_bulk_transport() {
+  return session().transport.get();
+}
+
+std::uint64_t session_bulk_tile_bytes() { return session().transport_tile_bytes; }
+
+void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
+                                    BulkTransportKey key, std::uint64_t tile_bytes) {
+  ExecutionSession& st = session();
+  if (st.transport_users != 0) {
+    throw_invalid("install_session_bulk_transport: transport in use");
+  }
+  st.transport = std::move(transport);
+  st.transport_world_size = key.world_size;
+  st.transport_device_id = key.device_id;
+  st.transport_physical_hash = key.physical_hash;
+  st.transport_tile_bytes = tile_bytes;
+}
+
+void reset_session_bulk_transport() {
+  ExecutionSession& st = session();
+  if (!st.transport) return;
+  if (st.transport_users != 0) {
+    throw_invalid("reset_session_bulk_transport: transport in use");
+  }
+  // 先注销账本(runtime 适配器),再析构 transport(其 staging 回调不再触发)。
+  on_bulk_transport_reset();
+  st.transport.reset();
+  st.transport_world_size = 0;
+  st.transport_device_id = -1;
+  st.transport_physical_hash = 0;
+  st.transport_tile_bytes = 0;
+}
+
+std::uint64_t bulk_transport_users() { return session().transport_users; }
+
+void bulk_transport_acquire() {
+  ExecutionSession& st = session();
+  if (!st.transport) {
+    throw_invalid("bulk_transport_acquire: no session transport installed");
+  }
+  ++st.transport_users;
+}
+
+void bulk_transport_release() {
+  ExecutionSession& st = session();
+  if (st.transport_users == 0) {
+    throw_invalid("bulk_transport_release: occupancy underflow");
+  }
+  --st.transport_users;
 }
 
 }  // namespace detail

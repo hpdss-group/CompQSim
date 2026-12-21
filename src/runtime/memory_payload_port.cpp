@@ -124,6 +124,13 @@ void MemoryPayloadPort::close_ipc_buffer(int device_id, void* ptr) {
   require_allocator(device_id)->close_ipc_buffer(ptr);
 }
 
+void MemoryPayloadPort::release_payload_handle(const BufferHandle& handle) {
+  if (!handle.null()) memory::MemoryManager::instance().release_payload(handle);
+}
+std::uint64_t MemoryPayloadPort::host_occupied_bytes() const {
+  return memory::MemoryManager::instance().host_usage().occupied_bytes();
+}
+
 void MemoryPayloadPort::acquire_read_leases(const BufferHandle* handles, std::size_t count) {
   auto& manager = memory::MemoryManager::instance();
   for (std::size_t i = 0; i < count; ++i) manager.acquire_read_lease(handles[i]);
@@ -147,6 +154,9 @@ namespace communication::detail {
 // adapter TU; communication headers stay memory-free.
 bool memory_sets_empty() {
   return memory::MemoryManager::instance().sets_empty();
+}
+std::uint64_t memory_active_read_leases() {
+  return memory::MemoryManager::instance().active_read_leases();
 }
 }  // namespace communication::detail
 }  // namespace compqsim

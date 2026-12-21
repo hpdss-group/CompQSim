@@ -207,7 +207,9 @@ struct LoopbackOp : ExchangeOperation::Impl {
           compression::CompressedBlock block;
           block.id = entry.id;
           block.meta = entry.meta;
-          block.payload = net->port->allocate_host_payload(entry.meta.payload_len);
+          block.payload = entry.meta.payload_len == 0
+                              ? kNullBuffer
+                              : net->port->allocate_host_payload(entry.meta.payload_len);
           if (entry.meta.payload_len > 0) {
             std::memcpy(net->port->host_write(block.payload, entry.meta.payload_len),
                         in.landed.data() + offset + env, entry.meta.payload_len);

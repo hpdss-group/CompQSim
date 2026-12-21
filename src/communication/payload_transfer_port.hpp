@@ -41,6 +41,10 @@ class PayloadTransferPort {
 
   // ---- 分配 ----
   virtual BufferHandle allocate_host_payload(std::uint64_t bytes) = 0;
+  // 归还一次性租约句柄(交换准备期失败清理用;块所有权句柄不得经此归还)。
+  virtual void release_payload_handle(const BufferHandle& handle) = 0;
+  // Host 账本当前占用(in-use+idle+external+metadata;staging 预算口径)。
+  virtual std::uint64_t host_occupied_bytes() const = 0;
   // 无路径(预算/容量)时返回空句柄(调用方降级 Host),语义同
   // MemoryManager::try_allocate_device(remaining=1)。
   virtual BufferHandle try_allocate_device_payload(std::uint64_t bytes, int device_id,

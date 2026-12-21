@@ -1,13 +1,24 @@
+// LoopbackExchange:进程内多端点回环传输(测试专用,计划 Step 1 迁移)。
+// 与生产路径同一新契约:RCL1 目录 + 全局波数 W + 双 arena 波次搬运;
+// 差异仅在传输介质为进程内内存拷贝(无 MPI/RCCL)。begin 快照边缘字节流
+// (调用方存储释放后仍有效);poll()/complete() 在全体 begin 后驱动
+// 波次(const 同步锁步),未齐即 complete 抛死锁检测错误。
 #include "communication/loopback_exchange.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "build_config.hpp"
+#include "communication/bulk_wave_plan.hpp"
+#include "communication/rccl_directory.hpp"
+#include "communication/wire_codec_internal.hpp"
+#include "compression/envelope_format.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -17,31 +28,47 @@ namespace {
   throw std::runtime_error("compqsim: loopback: " + what);
 }
 
+constexpr std::uint64_t kLoopbackArenaBytes = std::uint64_t{4} << 20;
+
 }  // namespace
 
 struct LoopbackNetwork::Impl {
   PayloadTransferPort* port = nullptr;  // 非拥有;测试注入并存活至析构
+  struct Edge {
+    int dst = -1;
+    std::vector<std::byte> stream;     // 信封+载荷拼接的边缘字节流(快照)
+    std::vector<std::byte> directory;  // RCL1 目录帧
+  };
   struct EndpointState {
     int rank = 0;
-    bool submitted = false;   // 本轮已 begin 且未消费(= 操作在途)
-    bool delivered = false;   // 本轮传输已完成(未消费)
-    bool errored = false;     // begin 校验失败(仍参与本轮确认)
-    bool poisoned = false;    // 曾有操作被放弃 → 拒绝后续 begin
-    std::vector<std::pair<int, std::vector<std::vector<std::byte>>>> outbound;
+    bool submitted = false;
+    bool delivered = false;
+    bool errored = false;
+    bool poisoned = false;
+    std::vector<Edge> outbound;  // 按 dst 升序
+    std::vector<std::byte> send_arena;
+    std::vector<std::byte> recv_arena;
     std::vector<compression::CompressedBlock> received;
     std::string error;
   };
 
   ExchangeConfig cfg;
+  std::uint64_t arena_capacity = kLoopbackArenaBytes;
+  std::uint64_t round_seq = 0;
   std::vector<EndpointState> endpoints;
   std::vector<std::unique_ptr<BlockExchange>> exchanges;
   std::function<void()> abort_hook;  // 测试注入的作业级失败入口
   bool fail_after_post = false;      // 测试注入:"贴出"后失败
+
+  bool all_submitted() const {
+    for (const auto& ep : endpoints) {
+      if (!ep.submitted) return false;
+    }
+    return true;
+  }
 };
 
-// 回环操作实现:与 MpiBlockExchange::Op 同一状态机;锁步模型的"贴出"
-// 等价时刻 = transfer_once()(全网一次性投递)。命名空间作用域
-//(非匿名):LoopbackNetwork 的 friend 声明指向此类型。
+// 回环操作实现:锁步模型的波次驱动(全体 begin 后 complete()/poll() 推进)。
 struct LoopbackOp : ExchangeOperation::Impl {
   LoopbackNetwork::Impl* net = nullptr;
   LoopbackNetwork::Impl::EndpointState* st = nullptr;
@@ -56,27 +83,146 @@ struct LoopbackOp : ExchangeOperation::Impl {
     std::abort();  // 生产兜底
   }
 
+  bool poll() override {
+    if (st->delivered) return true;
+    if (!net->all_submitted()) return false;
+    transfer_once();
+    return true;
+  }
+
   void transfer_once() {
-    if (st->delivered) {
-      return;  // 已由其他端点的 complete() 推进
+    if (st->delivered) return;
+    const std::size_t count = net->endpoints.size();
+    // 1) 目录解码(严格校验;发送侧内存自洽,失败属内部错误)。
+    struct InEdge {
+      int src = -1;
+      const LoopbackNetwork::Impl::Edge* edge = nullptr;
+      BlockDirectory directory;
+      std::vector<std::byte> landed;  // 接收端落点字节流
+    };
+    std::vector<std::vector<InEdge>> inbound(count);
+    for (std::size_t s = 0; s < count; ++s) {
+      for (const auto& edge : net->endpoints[s].outbound) {
+        InEdge in;
+        in.src = static_cast<int>(s);
+        in.edge = &edge;
+        in.directory = decode_directory(edge.directory.data(), edge.directory.size(),
+                                        static_cast<int>(s), edge.dst, net->round_seq);
+        in.landed.assign(edge.stream.size(), std::byte{0});
+        inbound[static_cast<std::size_t>(edge.dst)].push_back(std::move(in));
+      }
     }
-    for (auto& ep : net->endpoints) {
-      ep.received.clear();
-      ep.delivered = true;
+    // 2) 全局 W(每端点最小波数 + max;与生产同一纯函数契约)。
+    std::uint64_t waves = 0;
+    for (std::size_t r = 0; r < count; ++r) {
+      std::vector<std::uint64_t> out_lens, in_lens;
+      for (const auto& edge : net->endpoints[r].outbound) out_lens.push_back(edge.stream.size());
+      for (const auto& in : inbound[r]) in_lens.push_back(in.edge->stream.size());
+      const auto local = minimum_waves(out_lens.data(), out_lens.size(), in_lens.data(),
+                                       in_lens.size(), net->arena_capacity);
+      if (!local) throw_loopback("no feasible wave count within capacity");
+      waves = std::max(waves, *local);
     }
-    for (const auto& ep : net->endpoints) {
-      for (const auto& [dst, packets] : ep.outbound) {
-        for (const auto& packet : packets) {
-          // 回环传输:逐包走完整线格式解析与校验(与 MPI 接收路径同源)。
-          std::vector<compression::CompressedBlock> blocks =
-              decode_message(packet.data(), packet.size(), *net->port);
-          auto& dst_state = net->endpoints[static_cast<std::size_t>(dst)];
-          dst_state.received.insert(dst_state.received.end(),
-                                    std::make_move_iterator(blocks.begin()),
-                                    std::make_move_iterator(blocks.end()));
+    // 3) 波次搬运:发送 arena 打包 -> 对端 recv arena -> 落点。
+    if (waves > 0) {
+      struct Cursor {
+        WaveSlicer slicer;
+        const std::byte* base = nullptr;
+      };
+      std::vector<std::vector<Cursor>> out_cursors(count);
+      std::vector<std::vector<Cursor>> in_cursors(count);
+      for (std::size_t s = 0; s < count; ++s) {
+        for (const auto& edge : net->endpoints[s].outbound) {
+          out_cursors[s].push_back(Cursor{make_wave_slicer(edge.stream.size(), waves),
+                                          edge.stream.data()});
+        }
+      }
+      for (std::size_t d = 0; d < count; ++d) {
+        for (const auto& in : inbound[d]) {
+          in_cursors[d].push_back(Cursor{make_wave_slicer(in.edge->stream.size(), waves),
+                                         in.landed.data()});
+        }
+      }
+      for (std::uint64_t w = 0; w < waves; ++w) {
+        std::uint64_t any = 0;
+        // 发送侧 gather(槽位按本端点累计,保证 ≤ C)。
+        struct Seg { int dst; std::uint64_t arena_off; std::uint64_t bytes; std::uint64_t stream_off; };
+        std::vector<std::vector<Seg>> segs(count);
+        for (std::size_t s = 0; s < count; ++s) {
+          std::uint64_t slot = 0;
+          const auto& edges = net->endpoints[s].outbound;
+          for (std::size_t e = 0; e < edges.size(); ++e) {
+            auto& cur = out_cursors[s][e];
+            const std::uint64_t before = cur.slicer.cursor;
+            const std::uint64_t chunk = cur.slicer.take();
+            if (chunk == 0) continue;
+            if (chunk > net->arena_capacity || slot > net->arena_capacity - chunk) {
+              throw_loopback("send arena overflow");
+            }
+            any += chunk;
+            std::memcpy(net->endpoints[s].send_arena.data() + slot, cur.base + before, chunk);
+            segs[s].push_back(Seg{edges[e].dst, slot, chunk, before});
+            slot += chunk;
+          }
+        }
+        if (any == 0) break;
+        // 投递到对端 recv arena(接收槽位按源 rank 升序累计)。
+        std::vector<std::uint64_t> dst_slots(count, 0);
+        for (std::size_t s = 0; s < count; ++s) {
+          for (const auto& seg : segs[s]) {
+            auto& dst_ep = net->endpoints[static_cast<std::size_t>(seg.dst)];
+            if (seg.bytes > net->arena_capacity ||
+                dst_slots[seg.dst] > net->arena_capacity - seg.bytes) {
+              throw_loopback("recv arena overflow");
+            }
+            std::memcpy(dst_ep.recv_arena.data() + dst_slots[seg.dst],
+                        net->endpoints[s].send_arena.data() + seg.arena_off, seg.bytes);
+            dst_slots[seg.dst] += seg.bytes;
+          }
+        }
+        // arena -> landed 流(按接收端游标推进,与发送侧逐波一致)。
+        for (std::size_t d = 0; d < count; ++d) {
+          std::uint64_t slot = 0;
+          std::size_t edge_idx = 0;
+          for (const auto& in : inbound[d]) {
+            auto& cur = in_cursors[d][edge_idx++];
+            const std::uint64_t before = cur.slicer.cursor;
+            const std::uint64_t chunk = cur.slicer.take();
+            if (chunk == 0) continue;
+            std::memcpy(const_cast<std::byte*>(cur.base) + before,
+                        net->endpoints[d].recv_arena.data() + slot, chunk);
+            slot += chunk;
+          }
         }
       }
     }
+    // 4) 按目录落块(源升序、目录序;Host 落点经 port 租约)。
+    for (std::size_t d = 0; d < count; ++d) {
+      auto& ep = net->endpoints[d];
+      ep.received.clear();
+      for (const auto& in : inbound[d]) {
+        std::uint64_t offset = 0;
+        for (const auto& entry : in.directory.entries) {
+          const std::uint64_t env = compression::envelope_header_size(entry.meta);
+          compression::CompressedBlock block;
+          block.id = entry.id;
+          block.meta = entry.meta;
+          block.payload = net->port->allocate_host_payload(entry.meta.payload_len);
+          if (entry.meta.payload_len > 0) {
+            std::memcpy(net->port->host_write(block.payload, entry.meta.payload_len),
+                        in.landed.data() + offset + env, entry.meta.payload_len);
+          }
+          compression::validate_host_block_payload(
+              entry.meta,
+              entry.meta.payload_len == 0 ? nullptr : in.landed.data() + offset + env,
+              entry.meta.payload_len);
+          ep.received.push_back(std::move(block));
+          offset += env + entry.meta.payload_len;
+        }
+      }
+      ep.delivered = true;
+    }
+    ++net->round_seq;
   }
 
   std::vector<compression::CompressedBlock> complete() override {
@@ -85,8 +231,6 @@ struct LoopbackOp : ExchangeOperation::Impl {
                                   " complete() called twice on the same exchange operation");
     }
     if (!st->delivered) {
-      // 本轮尚未传输:全体 begin(或已带错)是推进的前提;否则属于会
-      // 死锁的调用序。已传输过的端点走消费分支,不再要求其 submitted。
       for (const auto& ep : net->endpoints) {
         if (!ep.submitted) {
           throw_loopback("cannot advance: rank " + std::to_string(ep.rank) +
@@ -94,16 +238,11 @@ struct LoopbackOp : ExchangeOperation::Impl {
         }
       }
       transfer_once();
-      // 保护区等价:"贴出"后注入的失败走作业级失败入口(不普通返回)。
       if (net->fail_after_post) {
         fail_job("injected post-transfer failure");
       }
     }
     if constexpr (kContractChecks) {
-      // 就绪确认:任一端点校验失败 → 全体协同失败(不悬挂)。契约检查
-      // 专用;正式构建无延迟失败机制。协同失败 = 可清理
-      // 失败(请求未"贴出"数据未消费语义对齐 MPI):消费本轮后抛出,
-      // 交换器可复用。
       for (const auto& ep : net->endpoints) {
         if (ep.errored) {
           const std::string reason =
@@ -117,8 +256,6 @@ struct LoopbackOp : ExchangeOperation::Impl {
   }
 
   void abandon() override {
-    // 仅异常展开路径(正常控制流不得丢弃 pending 操作):本地清理 +
-    // 毒化 + 契约构建诊断(回环无会话,不参与交换轮计数)。
     st->poisoned = true;
     consume();
     if constexpr (kContractChecks) {
@@ -134,9 +271,6 @@ struct LoopbackOp : ExchangeOperation::Impl {
   void consume() {
     st->submitted = false;
     st->delivered = false;
-    // errored/error intentionally survive consume(): the readiness
-    // confirmation must stay visible to endpoints that complete later in
-    // this round. The next begin() overwrites both unconditionally.
     finished = true;
   }
 
@@ -146,7 +280,6 @@ struct LoopbackOp : ExchangeOperation::Impl {
   }
 };
 
-// 命名空间作用域(非匿名):LoopbackNetwork 的 friend 声明指向此类型。
 class LoopbackExchange final : public BlockExchange {
  public:
   LoopbackExchange(LoopbackNetwork::Impl& net, LoopbackNetwork::Impl::EndpointState& st)
@@ -172,24 +305,18 @@ class LoopbackExchange final : public BlockExchange {
                      "'s exchange was poisoned by an abandoned operation"
                      " (a job-level failure path must follow)");
     }
-    // 对应 MPI 集体顺序约束:前一轮未全部取回时不得开启新一轮。
     for (const auto& ep : net_.endpoints) {
       if (&ep != &st_ && ep.submitted && ep.delivered) {
         throw_loopback("rank " + std::to_string(ep.rank) +
                        " finished transfer but has not consumed complete()");
       }
     }
-    // 打包先行,成功后才落实端点状态(失败路径不留半开槽位)。
-    // 与 MpiBlockExchange 对齐:重复 dst 条目按出现序合并后再打包
-    // (append 保序),使回环与生产路径的分包边界一致。
     bool errored = false;
     std::string error;
-    std::vector<std::pair<int, std::vector<std::vector<std::byte>>>> packed;
     std::map<int, std::vector<const compression::CompressedBlock*>> per_dst_blocks;
     for (OutboundBlocks& out : outbound) {
       if (out.dst < 0 || out.dst >= size()) {
         if constexpr (kContractChecks) {
-          // 与 MpiBlockExchange 一致:本地校验失败延迟到就绪确认协同抛出。
           errored = true;
           error = "outbound dst " + std::to_string(out.dst) + " out of range";
           continue;
@@ -200,28 +327,74 @@ class LoopbackExchange final : public BlockExchange {
       auto& dst_blocks = per_dst_blocks[out.dst];
       dst_blocks.insert(dst_blocks.end(), out.blocks.begin(), out.blocks.end());
     }
+    std::vector<LoopbackNetwork::Impl::Edge> edges;
+    const ScratchBudget budget{net_.cfg.device_memory_budget_mb,
+                                net_.cfg.host_memory_budget_mb};
     for (auto& [dst, blocks] : per_dst_blocks) {
-      std::vector<std::vector<std::byte>> packets =
-          pack_blocks(blocks, net_.cfg.packing,
-                      {net_.cfg.device_memory_budget_mb, net_.cfg.host_memory_budget_mb},
-                      *net_.port);
-      if constexpr (kContractChecks) {
-        if (net_.cfg.message_bound != 0) {
-          for (const auto& packet : packets) {
-            if (packet.size() > net_.cfg.message_bound) {
-              errored = true;
-              error = "packet of " + std::to_string(packet.size()) +
-                      " bytes exceeds message bound " + std::to_string(net_.cfg.message_bound);
-            }
+      // 目录合同:每 dst 一条严格递增目录(按 id 排序;重复即拒)。
+      std::sort(blocks.begin(), blocks.end(),
+                [](const compression::CompressedBlock* a,
+                   const compression::CompressedBlock* b) { return a->id < b->id; });
+      for (std::size_t i = 1; i < blocks.size(); ++i) {
+        if (blocks[i - 1]->id == blocks[i]->id) {
+          const std::string what =
+              "duplicate block id " + std::to_string(blocks[i]->id) + " for dst " +
+              std::to_string(dst);
+          if constexpr (kContractChecks) {
+            errored = true;
+            error = what;
+            blocks.clear();
+            break;
+          } else {
+            throw_loopback(what);
           }
         }
       }
-      packed.emplace_back(dst, std::move(packets));
+      if (blocks.empty()) continue;
+      LoopbackNetwork::Impl::Edge edge;
+      edge.dst = dst;
+      try {
+        edge.directory = encode_directory(st_.rank, dst, net_.round_seq, blocks);
+      } catch (const std::exception& e) {
+        if constexpr (kContractChecks) {
+          errored = true;
+          error = e.what();
+          continue;
+        } else {
+          throw;
+        }
+      }
+      // 快照边缘字节流(信封头 + 载荷;设备载荷经 port D2H)。
+      for (const auto* block : blocks) {
+        wire_codec::write_envelope_header(
+            edge.stream, *block, "compqsim: loopback: no wire encoding");
+        if (block->meta.payload_len == 0) continue;
+        std::vector<std::byte> payload(block->meta.payload_len);
+        if (block->payload.tier == MemoryTier::kDevice && !block->payload.null()) {
+          const GatherItem item{net_.port->device_read(block->payload), 0,
+                                block->meta.payload_len};
+          net_.port->gather_d2h_batch(net_.port->device_id_of(block->payload),
+                                      payload.data(), &item, 1, budget);
+        } else {
+          const std::byte* src = net_.port->block_payload_read(*block);
+          std::memcpy(payload.data(), src, block->meta.payload_len);
+        }
+        edge.stream.insert(edge.stream.end(), payload.begin(), payload.end());
+      }
+      if constexpr (kContractChecks) {
+        if (net_.cfg.message_bound != 0 && edge.stream.size() > net_.cfg.message_bound) {
+          errored = true;
+          error = "edge stream of " + std::to_string(edge.stream.size()) +
+                  " bytes exceeds message bound " +
+                  std::to_string(net_.cfg.message_bound);
+        }
+      }
+      edges.push_back(std::move(edge));
     }
     st_.submitted = true;
     st_.errored = errored;
     st_.error = std::move(error);
-    st_.outbound = std::move(packed);
+    st_.outbound = std::move(edges);
     st_.received.clear();
 
     auto op = std::make_unique<LoopbackOp>();
@@ -243,13 +416,16 @@ LoopbackNetwork::LoopbackNetwork(int endpoints, ExchangeConfig cfg,
   }
   impl_->port = port;
   impl_->cfg = std::move(cfg);
+  if (impl_->cfg.arena_capacity != 0) impl_->arena_capacity = impl_->cfg.arena_capacity;
   impl_->endpoints.resize(static_cast<std::size_t>(endpoints));
   impl_->exchanges.resize(static_cast<std::size_t>(endpoints));
   for (int r = 0; r < endpoints; ++r) {
-    impl_->endpoints[static_cast<std::size_t>(r)].rank = r;
+    auto& ep = impl_->endpoints[static_cast<std::size_t>(r)];
+    ep.rank = r;
+    ep.send_arena.assign(static_cast<std::size_t>(impl_->arena_capacity), std::byte{0});
+    ep.recv_arena.assign(static_cast<std::size_t>(impl_->arena_capacity), std::byte{0});
     impl_->exchanges[static_cast<std::size_t>(r)] =
-        std::make_unique<LoopbackExchange>(*impl_,
-                                           impl_->endpoints[static_cast<std::size_t>(r)]);
+        std::make_unique<LoopbackExchange>(*impl_, ep);
   }
 }
 
@@ -265,9 +441,6 @@ BlockExchange& LoopbackNetwork::endpoint(int rank) {
 int LoopbackNetwork::unsubmitted() const {
   int n = 0;
   for (const auto& ep : impl_->endpoints) {
-    // "Not yet begun this round" is defined by submitted alone. The stale
-    // errored flag of a consumed failed round must not hide the endpoint:
-    // it has not begun the next round either way.
     if (!ep.submitted) n++;
   }
   return n;

@@ -55,7 +55,7 @@ MemoryManager::~MemoryManager() {
       std::abort();
     }
     for (const auto& slot : slots_) {
-      if (slot && slot->leased) {
+      if (slot && (slot->leased || slot->retiring)) {
         std::fprintf(stderr, "compqsim: memory: leased slot alive at destruction\n");
         std::abort();
       }
@@ -211,7 +211,7 @@ MemoryManager::Slot& MemoryManager::leased_slot(const BufferHandle& handle) cons
                   " reused; generation " + std::to_string(handle.generation) +
                   " != " + std::to_string(slot.generation) + ")");
   }
-  if (!slot.leased) {
+  if (!slot.leased && !slot.retiring) {
     throw_invalid("buffer handle slot " + std::to_string(handle.slot) + " is not leased");
   }
   return slot;
@@ -508,9 +508,7 @@ BufferHandle MemoryManager::allocate_payload(std::uint64_t len, MemoryTier tier,
   return handle.null() ? activate(create_slot(tier, capacity, device_id)) : handle;
 }
 
-void MemoryManager::release_payload(const BufferHandle& handle) {
-  Slot& slot = leased_slot(handle);
-  slot.leased = false;
+void MemoryManager::finish_slot_release(Slot& slot) {
   note_released(slot);
   // Retire now if either this release or the next lease would wrap.
   const auto next = detail::next_generation(slot.generation);
@@ -520,6 +518,42 @@ void MemoryManager::release_payload(const BufferHandle& handle) {
     slot.generation = *next;
   }
   slot.enqueue();
+}
+
+void MemoryManager::release_payload(const BufferHandle& handle) {
+  Slot& slot = leased_slot(handle);
+  if (!slot.leased) {
+    throw_invalid("release_payload: payload lease already released (slot " +
+                  std::to_string(handle.slot) + ")");
+  }
+  slot.leased = false;
+  if (slot.read_leases > 0) {
+    // 只读租约存活:物理槽转 retiring(仍计 reserved_in_use、不进空闲链、
+    // 代次不推进),待最后一个读租约释放时 finish_slot_release。
+    slot.retiring = true;
+    return;
+  }
+  finish_slot_release(slot);
+}
+
+void MemoryManager::acquire_read_lease(const BufferHandle& handle) {
+  Slot& slot = leased_slot(handle);
+  ++slot.read_leases;
+  ++active_read_leases_;
+}
+
+void MemoryManager::release_read_lease(const BufferHandle& handle) {
+  Slot& slot = leased_slot(handle);
+  if (slot.read_leases == 0) {
+    throw_invalid("release_read_lease: no active read lease (slot " +
+                  std::to_string(handle.slot) + ")");
+  }
+  --slot.read_leases;
+  --active_read_leases_;
+  if (slot.read_leases == 0 && slot.retiring) {
+    slot.retiring = false;
+    finish_slot_release(slot);
+  }
 }
 
 MemoryManager::Slot& MemoryManager::leased_host_slot(const BufferHandle& handle,
@@ -542,7 +576,12 @@ const std::byte* MemoryManager::host_read(const BufferHandle& handle,
 }
 
 std::byte* MemoryManager::host_write(const BufferHandle& handle, std::uint64_t len) {
-  return leased_host_slot(handle, len, "write").host;
+  Slot& slot = leased_host_slot(handle, len, "write");
+  if (slot.read_leases > 0) {
+    throw_invalid("host_write rejected: active read lease on slot " +
+                  std::to_string(handle.slot));
+  }
+  return slot.host;
 }
 
 Accounting MemoryManager::set_accounting(std::uint64_t set_id) const {
@@ -1028,6 +1067,10 @@ void* MemoryManager::device_write(const BufferHandle& handle, std::uint64_t len)
     throw_invalid("write length " + std::to_string(len) + " exceeds capacity " +
                   std::to_string(slot.capacity));
   }
+  if (slot.read_leases > 0) {
+    throw_invalid("device_write rejected: active read lease on slot " +
+                  std::to_string(handle.slot));
+  }
   return slot.device;
 }
 
@@ -1070,6 +1113,10 @@ void MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   }
   // 设备槽自持 device_id(分配时记录);按其归属设备取分配器。
   const Slot& slot = leased_slot(block.payload);
+  if (slot.read_leases > 0) {
+    throw_invalid("demote_block rejected: active read lease on block " +
+                  std::to_string(id));
+  }
   DeviceAllocator* allocator = device_allocator(slot.device_id);
   if (allocator == nullptr) {
     throw_invalid("no device allocator for demotion (device " +

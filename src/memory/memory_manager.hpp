@@ -149,6 +149,16 @@ class MemoryManager {
   // 归还租约(陈旧/重复释放抛 std::invalid_argument)。
   void release_payload(const BufferHandle& handle);
 
+  // ---- 只读载荷租约(计数型;计划 C2)----
+  // 交换 begin 时对每个源块槽位取得只读租约(按 (slot, generation) 去重由
+  // 调用方保证),complete/failed-clean/abandon 成对释放。租约 >0 时:
+  // host_write/device_write 拒绝,槽位不可复用/回收。逻辑移除
+  // (remove/install 替换)立即扣减 payload_bytes,但物理槽保持在用
+  // (retiring),最后一个 release_read_lease 才推进 generation 转空闲。
+  void acquire_read_lease(const BufferHandle& handle);
+  void release_read_lease(const BufferHandle& handle);
+  std::uint64_t active_read_leases() const noexcept { return active_read_leases_; }
+
   // 测试缝:直接改写槽位代次(代次耗尽分支覆盖);生产代码不得调用。
   void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
   // 测试缝:在下一次外部设备账本 map 分配点抛出 std::bad_alloc
@@ -318,10 +328,13 @@ class MemoryManager {
     std::uint64_t capacity = 0;
     std::uint64_t generation = 0;   // 0 = 从未租出;每次租出/归还推进
     bool leased = false;
+    bool retiring = false;       // payload 租约已归还、读租约未清零:物理槽仍在用
+    std::uint32_t read_leases = 0;  // 活跃只读租约计数
     bool fresh = true;
     // A fresh page segment is held for another packet in its size class.
     bool reusable(std::uint64_t requested, int device) const noexcept {
-      return generation && (device < 0 || device_id == device) && (!fresh || capacity == requested);
+      return generation && read_leases == 0 && !retiring &&
+             (device < 0 || device_id == device) && (!fresh || capacity == requested);
     }
     std::uint8_t segment = 0;
     std::shared_ptr<DevicePage> page;
@@ -360,6 +373,9 @@ class MemoryManager {
     std::int64_t pool_delta = 0;  // 采样后池物理净增(申请+/释放-)
     std::uint64_t scratch_bytes = 0;  // 采样时分配器工作区容量(增长校正基准)
   };
+  // 槽位物理释放的收尾(记账转 idle + 代次推进 + 入空闲链),payload 归还
+  // 与最后一个读租约释放共用;到达点须保证无活跃读租约。
+  void finish_slot_release(Slot& slot);
   void note_leased(const Slot& slot);
   void note_host_transient();
   void note_released(const Slot& slot);
@@ -424,6 +440,7 @@ class MemoryManager {
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t external_host_total_ = 0;  // external_host_ 值之和(增量维护)
   std::uint64_t host_transient_peak_bytes_ = 0;
+  std::uint64_t active_read_leases_ = 0;  // 全局活跃读租约计数(finalize 断言)
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计
   // OOM 恢复计量(oom_events 口径:进入恢复流程的请求数;异常逃出路径

@@ -124,6 +124,18 @@ void MemoryPayloadPort::close_ipc_buffer(int device_id, void* ptr) {
   require_allocator(device_id)->close_ipc_buffer(ptr);
 }
 
+void MemoryPayloadPort::acquire_read_leases(const BufferHandle* handles, std::size_t count) {
+  auto& manager = memory::MemoryManager::instance();
+  for (std::size_t i = 0; i < count; ++i) manager.acquire_read_lease(handles[i]);
+}
+void MemoryPayloadPort::release_read_leases(const BufferHandle* handles, std::size_t count) {
+  auto& manager = memory::MemoryManager::instance();
+  for (std::size_t i = 0; i < count; ++i) manager.release_read_lease(handles[i]);
+}
+std::uint64_t MemoryPayloadPort::active_read_leases() const {
+  return memory::MemoryManager::instance().active_read_leases();
+}
+
 void MemoryPayloadPort::note_external_host_usage(const std::string& key, std::uint64_t bytes) {
   memory::MemoryManager::instance().note_external_host_usage(key, bytes);
 }

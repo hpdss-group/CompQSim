@@ -70,6 +70,7 @@ struct ExchangeConfig {
   std::uint64_t device_memory_budget_mb = 0;  // Receiver device budget (0 = auto)
   std::uint64_t host_memory_budget_mb = 0;    // Scratch pinned-host budget (0 = unlimited)
   bool enable_device_ipc = true;      // Enable native intra-node IPC when supported
+  std::uint64_t arena_capacity = 0;   // Loopback/单测注入的单方向容量 C(0=生产自动策略)
 };
 
 // 一次交换的生命周期持有者(move-only;具体实现经 make() 构造)。

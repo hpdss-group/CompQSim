@@ -512,6 +512,9 @@ class SlabTeardownFaultPort final : public compqsim::communication::PayloadTrans
   const void* device_read(const compqsim::BufferHandle&) const override { return nullptr; }
   void* device_write(const compqsim::BufferHandle&, std::uint64_t) override { return nullptr; }
   int device_id_of(const compqsim::BufferHandle&) const override { return -1; }
+  void acquire_read_leases(const compqsim::BufferHandle*, std::size_t) override {}
+  void release_read_leases(const compqsim::BufferHandle*, std::size_t) override {}
+  std::uint64_t active_read_leases() const override { return 0; }
   compqsim::BufferHandle allocate_host_payload(std::uint64_t) override { return {}; }
   compqsim::BufferHandle try_allocate_device_payload(std::uint64_t, int,
                                                      std::uint64_t) override {

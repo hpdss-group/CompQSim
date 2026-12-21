@@ -250,7 +250,9 @@ endif()
 add_library(compqsim_comm
   src/communication/exchange.cpp
   src/communication/wire_format.cpp
-  src/communication/ipc_wire_format.cpp)
+  src/communication/ipc_wire_format.cpp
+  src/communication/bulk_wave_plan.cpp
+  src/communication/rccl_directory.cpp)
 target_link_libraries(compqsim_comm
   PUBLIC compqsim::compqsim
   PRIVATE compqsim_build_config)
@@ -467,6 +469,9 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/batch_width_selection_tests.cpp
     tests/unit/gate_program_tests.cpp
     tests/unit/pitch_nomination_tests.cpp
+    tests/unit/bulk_wave_plan_tests.cpp
+    tests/unit/rccl_directory_tests.cpp
+    tests/unit/read_lease_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests
     PRIVATE compqsim::compqsim compqsim_comm compqsim_loopback_support compqsim_payload_port

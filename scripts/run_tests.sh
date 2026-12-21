@@ -71,13 +71,43 @@ require_configured() {  # 构建目录 预设名
   fi
 }
 
+assert_cache_bits() {  # 构建目录 预设名 KEY=VAL... (缓存位与档位预期不一致即停,避免静默零收集)
+  local dir="$1" preset="$2"; shift 2
+  local kv key want got
+  for kv in "$@"; do
+    key="${kv%%=*}"; want="${kv#*=}"
+    got="$(grep -E "^${key}:BOOL=" "$dir/CMakeCache.txt" | head -n 1 | cut -d= -f2- || true)"
+    if [[ "$got" != "$want" ]]; then
+      echo "run_tests: 缓存位不匹配 $dir: $key=$got(期望 $want);请重配: cmake --preset $preset" >&2
+      exit 1
+    fi
+  done
+}
+
+assert_registered() {  # 预设名 (按当前档位标签:${label_for tier};零收集即失败并打印重配命令)
+  local preset="$1" label_re total
+  label_re="$(label_for "$tier")"
+  total="$(ctest --preset "$preset" -N -L "$label_re" 2>/dev/null | sed -n 's/.*Total Tests: \([0-9]*\).*/\1/p' | tail -n 1)"
+  if [[ -z "$total" || "$total" == "0" ]]; then
+    echo "run_tests: $preset 按标签 '$label_re' 零收集(注册数='${total:-解析失败}');请重配: cmake --preset $preset 后重跑" >&2
+    exit 1
+  fi
+  echo "run_tests: [$tier] $preset 注册数=$total (标签 '$label_re')"
+}
+
 case "$tier" in
   fast)
     require_configured "$root/build/cpu-release" cpu-release
+    assert_cache_bits "$root/build/cpu-release" cpu-release \
+      COMPQSIM_BUILD_HIP=OFF COMPQSIM_WITH_MPI=OFF COMPQSIM_WITH_TESTS=ON
     ;;
   premerge|extended)
     require_configured "$rel" hip-release
     require_configured "$dbg" hip-debug
+    assert_cache_bits "$rel" hip-release \
+      COMPQSIM_BUILD_HIP=ON COMPQSIM_WITH_MPI=ON COMPQSIM_WITH_TESTS=ON
+    assert_cache_bits "$dbg" hip-debug \
+      COMPQSIM_BUILD_HIP=ON COMPQSIM_WITH_MPI=ON COMPQSIM_WITH_TESTS=ON
     if ! command -v mpirun >/dev/null 2>&1; then
       echo "run_tests: 未找到 MPI 启动器 mpirun(PATH=$PATH);请安装 MPI 并加入 PATH(或确认 /opt/mpi/bin/mpirun 存在)" >&2
       exit 1
@@ -125,8 +155,11 @@ run_ctest() {  # test preset(携带 LD_LIBRARY_PATH/ASAN_OPTIONS 的净化器口
 
 rc=0
 case "$tier" in
-  fast)     run_ctest cpu-release "${extra[@]+"${extra[@]}"}" || rc=1 ;;
+  fast)     assert_registered cpu-release
+            run_ctest cpu-release "${extra[@]+"${extra[@]}"}" || rc=1 ;;
   premerge|extended)
+            assert_registered hip-release
+            assert_registered hip-debug
             run_ctest hip-release "${extra[@]+"${extra[@]}"}" || rc=1
             run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1 ;;
 esac

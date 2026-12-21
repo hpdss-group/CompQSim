@@ -23,6 +23,8 @@
       "displayName": "HIP debug (host C++ ASan/UBSan; .hip TUs stay -O0 -g; toolchain via CMakeUserPresets.json)",
       "inherits": "hip-base",
       "cacheVariables": {
+        "COMPQSIM_WITH_MPI": "ON",
+        "COMPQSIM_WITH_TESTS": "ON",
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined"
@@ -32,7 +34,11 @@
       "name": "hip-release",
       "displayName": "HIP release (toolchain via CMakeUserPresets.json)",
       "inherits": "hip-base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+      "cacheVariables": {
+        "COMPQSIM_WITH_MPI": "ON",
+        "COMPQSIM_WITH_TESTS": "ON",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     },
     {
       "name": "cpu-debug",

@@ -14,9 +14,10 @@
 
 namespace compqsim::schedule_cost {
 
-Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-              const Options& options, unsigned ranks, TrafficCache& quotes,
-              bool execution_price) {
+enum class Quote { Search, Execution, FinalHandoff };
+
+static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+                     const Options& options, unsigned ranks, TrafficCache& quotes, Quote use) {
   const auto masks = quotes.stage_masks(circuit, p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
@@ -170,6 +171,7 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
     if (groups > 1.) tail = std::max(tail, batches * store);
     const bool contiguous = !raw && !paired && !real && !sparse && !constant &&
                             shape.block_bits == p.layout.num_qubits - b;
+    double serial = 0.;
     for (unsigned m = 0; m < count; ++m) {
       auto& path = paths[m];
       const double run = m ? consecutive : 1.;
@@ -179,9 +181,12 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
       // full compare/decode work (store/reload passes above). First-touch
       // owner traffic is charged through the placement-aware exchange term
       // below via moved_fractions_for_schedules.
-      path.cost.work += groups + 2. * active + groups * batches +
-          active / run * pipeline_cost(run, reload_passes * batches, gate,
-                                       store * batches, path.direct && moved_total == 0.);
+      const double work = active / run * pipeline_cost(
+          run, reload_passes * batches, gate, store * batches, path.direct && moved_total == 0.);
+      path.cost.work += groups + 2. * active + groups * batches + work;
+      if (m == 0) serial = work;
+      else if (use == Quote::FinalHandoff)
+        path.cost.work += exposed_overlap(serial, work, moved_total);
     }
     // Decode prices describe the previous representation, even if the
     // next stage changes its group width or storage representation.
@@ -206,16 +211,36 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
       previous_payload[k] = packet.payload;
     }
   }
+  if (use == Quote::FinalHandoff && count == 2) {
+    // Stress the earlier receive: require the remaining overlap to cover
+    // one nominal exchange becoming exposed on the critical path. This
+    // reserve is used only for bank admission, never to price a cut.
+    paths[1].cost.work += kTransferPassesPerUnit * paths[1].cost.exchange[0];
+  }
   auto best = paths[0].cost;
   if (count == 2 && price(paths[1].cost) < price(best)) {
     best = paths[1].cost;
     best.pipeline_amortized = reuse.worthwhile(paths[0].cost, best, bank / kUnitBytes);
-    if (execution_price && !best.pipeline_amortized) best = paths[0].cost;
+    if (use != Quote::Search && !best.pipeline_amortized) best = paths[0].cost;
   }
   if (compact && best.execution_workspace() == WorkspaceMode::kSingle)
     best.codec_batch_cap = 1u << compact_bits;
   best.work += tail;
   return best;
+}
+
+Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+              const Options& options, unsigned ranks, TrafficCache& quotes, bool execution_price) {
+  return evaluate(circuit, p, limits, options, ranks, quotes,
+                  execution_price ? Quote::Execution : Quote::Search);
+}
+
+bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
+                            const NativePlanLimits& limits, const Options& options,
+                            unsigned ranks) {
+  TrafficCache quotes;
+  return evaluate(circuit, plan, limits, options, ranks, quotes,
+                  Quote::FinalHandoff).execution_workspace() == WorkspaceMode::kPipeline;
 }
 
 ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& base,

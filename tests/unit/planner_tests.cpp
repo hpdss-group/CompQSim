@@ -732,6 +732,14 @@ TEST_CASE("Pipeline choice counts useful successors per rank, not global state s
   }
 }
 
+TEST_CASE("Dependent windows only discount overlap on moved inputs", "[planner][workspace-choice]") {
+  using compqsim::schedule_cost::exposed_overlap;
+  CHECK(exposed_overlap(120., 80., 0.) == 0.);
+  CHECK(exposed_overlap(120., 80., .75) == 30.);
+  CHECK(exposed_overlap(120., 80., 1.) == 40.);
+  CHECK(exposed_overlap(80., 120., 1.) == 0.);
+}
+
 TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") {
   using compqsim::schedule_cost::pipeline_cost;
   CHECK(pipeline_cost(1, 2, 10, 8, true) == 20);
@@ -782,6 +790,40 @@ TEST_CASE("Final native cut only uses a second bank for sustained overlap",
   // same groups into shorter local runs, so the decision can change.
   CHECK(choose(32, 30, 2, 28) == WorkspaceMode::kPipeline);
   CHECK(choose(32, 30, 4, 28) == WorkspaceMode::kSingle);
+}
+
+TEST_CASE("Only the final bank choice is revised for a costly handoff",
+          "[planner][workspace-choice]") {
+  CircuitBuilder cb(32);
+  for (unsigned layer = 0; layer < 3; ++layer)
+    for (unsigned q = 0; q < 32; ++q) cb.ry(.27, q);
+  const auto circuit = cb.build();
+  Options options;
+  options.group_qubits = 24;
+  const auto check = [&](int ranks, double exchange, compqsim::WorkspaceMode expected) {
+    compqsim::NativePlanLimits limits{60ull << 30, 32, 16};
+    limits.exchange_multiplier = exchange;
+    const auto before = compqsim::schedule_cost::select(circuit, options, ranks, limits);
+    REQUIRE(before.config.workspace == compqsim::WorkspaceMode::kPipeline);
+    std::optional<Circuit> replacement;
+    auto chosen = compqsim::schedule_cost::select_native(circuit, options, ranks, limits, replacement);
+    CHECK_FALSE(replacement.has_value());
+    CHECK(chosen.config.workspace == expected);
+    CHECK(chosen.config.alias_mode == before.config.alias_mode);
+    CHECK(chosen.config.codec_batch_cap == before.config.codec_batch_cap);
+    REQUIRE(chosen.stages.size() == before.stages.size());
+    for (std::size_t i = 0; i < chosen.stages.size(); ++i) {
+      CHECK(chosen.stages[i].first_op == before.stages[i].first_op);
+      CHECK(chosen.stages[i].last_op == before.stages[i].last_op);
+      CHECK(chosen.stages[i].inner == before.stages[i].inner);
+    }
+    validate_plan_against_circuit(circuit, chosen);
+  };
+  check(1, 100., compqsim::WorkspaceMode::kPipeline);
+  check(2, 1., compqsim::WorkspaceMode::kPipeline);
+  check(4, 1., compqsim::WorkspaceMode::kPipeline);
+  check(4, 100., compqsim::WorkspaceMode::kSingle);
+  check(8, 1., compqsim::WorkspaceMode::kSingle);
 }
 
 TEST_CASE("Compact codec scratch requires small support at every stage", "[planner][compact]") {

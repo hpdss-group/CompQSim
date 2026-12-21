@@ -64,7 +64,7 @@ inline bool prefer_split(const ExecutionPlan& trial, const Cost& next,
 
 // Rebuild stage decisions, including alias mode and placement, for each
 // candidate. Only a winning reorientation replaces the execution circuit.
-inline ExecutionPlan select_native(const Circuit& circuit, const Options& options, int ranks,
+inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options& options, int ranks,
                                    const NativePlanLimits& limits,
                                    std::optional<Circuit>& replacement) {
   auto best = select(circuit, options, ranks, limits);
@@ -121,6 +121,18 @@ inline ExecutionPlan select_native(const Circuit& circuit, const Options& option
       }
     }
   }
+  return best;
+}
+
+// Only reconsider the final bank count, after cuts, aliasing, placement
+// and any circuit rewrite are settled. Admission still checks the result.
+inline ExecutionPlan select_native(const Circuit& circuit, const Options& options, int ranks,
+                                   const NativePlanLimits& limits,
+                                   std::optional<Circuit>& replacement) {
+  auto best = select_native_layout(circuit, options, ranks, limits, replacement);
+  if (ranks > 1 && best.config.workspace == WorkspaceMode::kPipeline &&
+      !pipeline_fits_handoffs(replacement ? *replacement : circuit, best, limits, options, ranks))
+    best.config.workspace = WorkspaceMode::kSingle;
   return best;
 }
 

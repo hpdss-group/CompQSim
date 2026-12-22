@@ -206,13 +206,30 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
     if (finalists.size() > capacity) finalists.pop_back();
   };
 
-  for (auto w = std::max(b + 1, peak - 1); w <= std::min(ceiling, peak + 1); ++w) {
-    for (const auto& sets : layer_candidates(circuit, b, w, rank_bits)) {
-      if (auto order = schedule_layers(circuit, b, sets)) consider(*order, w);
+  const auto consider_width = [&](unsigned width) {
+    for (const auto& sets : layer_candidates(circuit, b, width, rank_bits)) {
+      if (auto order = schedule_layers(circuit, b, sets)) consider(*order, width);
     }
-  }
-  auto paths = beam_orders(circuit, b, peak, rank_bits, baseline_stages + 1);
-  for (auto& order : paths) consider(order, peak);
+  };
+  const auto upper = std::min(ceiling, peak + 1);
+  for (auto w = std::max(b + 1, peak - 1); w <= upper; ++w) consider_width(w);
+
+  // A fixed-order cut can hide a shorter schedule beyond the initial width
+  // range. Extend a promising upper edge once when crossing nodes is costly.
+  const bool deep = baseline_stages >= 4 && best.config.alias_mode == AliasMode::kOff;
+  if (deep && upper < ceiling && limits.topology && limits.topology->multi_node() &&
+      !finalists.empty() && workspace_shape(finalists.front().plan).qubits == upper)
+    consider_width(upper + 1);
+
+  // Two equally sized inner sets can cover the high bits at this width.
+  // Price that narrower frontier independently of the fixed-order pass count.
+  const unsigned balanced = b + (circuit.num_qubits - b + 1) / 2;
+  const auto consider_beam = [&](unsigned width) {
+    for (auto& order : beam_orders(circuit, b, width, rank_bits, baseline_stages + 1))
+      consider(order, width);
+  };
+  consider_beam(peak);
+  if (deep && balanced < peak) consider_beam(balanced);
   if (baseline_stages >= 3) {
     // Preserve a useful prefix when early orbit trials have a different
     // traffic profile from the last interaction layer.

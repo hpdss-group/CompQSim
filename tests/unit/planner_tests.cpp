@@ -1749,6 +1749,46 @@ TEST_CASE("plan narrows below kDefaultGroupQubits when wider cuts are infeasible
 }
 
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Distributed layer planning can extend a promising frontier within the rank cap",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  constexpr unsigned n = 32;
+  constexpr int ranks = 8;
+  CircuitBuilder cb(n);
+  for (unsigned layer = 0; layer <= 6; ++layer) {
+    for (unsigned q = 0; q < n; ++q) cb.ry(.2, q).rz(.31, q);
+    if (layer < 6)
+      for (unsigned q = n - 1; q; --q) cb.cnot(q - 1, q);
+  }
+  const auto circuit = cb.build();
+  Options opts;
+  opts.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+  compqsim::NativePlanLimits limits{60ull << 30, 32, 16};
+  limits.topology = std::make_shared<compqsim::ClusterTopology>(
+      compqsim::ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
+
+  std::optional<Circuit> revised;
+  auto p = select_native_layout(circuit, opts, ranks, limits, revised);
+  const auto peak = compqsim::workspace_shape(p).qubits;
+  REQUIRE(p.stages.size() >= 4);
+  consider_layers(circuit, opts, ranks, limits, p, revised);
+  REQUIRE(revised.has_value());
+  validate_plan_against_circuit(*revised, p);
+  CHECK(p.stages.size() <= 3);
+  CHECK(compqsim::workspace_shape(p).qubits <= peak + 2);
+  CHECK(compqsim::workspace_shape(p).qubits <= n - 3);
+  CHECK(compqsim::workspace_shape(p).qubits <= limits.group_cap());
+
+  // An explicit width must bypass the entire automatic search.
+  opts.group_qubits = peak;
+  revised.reset();
+  auto fixed = select_native_layout(circuit, opts, ranks, limits, revised);
+  const auto count = fixed.stages.size();
+  consider_layers(circuit, opts, ranks, limits, fixed, revised);
+  CHECK_FALSE(revised);
+  CHECK(fixed.stages.size() == count);
+}
+
 TEST_CASE("first-touch planning narrows the last stage of a paired ring",
           "[planner][schedule-cost][hierarchical]") {
   using namespace compqsim::schedule_cost;

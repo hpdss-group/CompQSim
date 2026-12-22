@@ -103,7 +103,9 @@ if [[ "$multi" == 1 ]]; then
   # 数据面已启用,§② 的 NCCL_/RCCL_ 调优变量由 librccl 在远端 rank
   # 的 communicator 初始化时消费,值唯一来自 scripts/env.sh,本脚本
   # 不硬编码调优值,NCCL_NCHANNELS_PER_NET_PEER 仅在 env.sh 导出时传)。
-  for _v in HSA_FORCE_FINE_GRAIN_PCIE OMP_NUM_THREADS \
+  for _v in OMP_NUM_THREADS UCX_TLS UCX_WARN_UNUSED_ENV_VARS \
+            HSA_FORCE_FINE_GRAIN_PCIE COMPQSIM_IB_SUBNET COMPQSIM_OOB_SUBNET \
+            NCCL_IB_HCA NCCL_SOCKET_IFNAME NCCL_NET_GDR_LEVEL \
             NCCL_PXN_DISABLE NCCL_P2P_PXN_LEVEL RCCL_PXN_GPU_BALANCE \
             NCCL_NCHANNELS_PER_PEER NCCL_MIN_P2P_NCHANNELS \
             NCCL_MAX_P2P_NCHANNELS NCCL_NCHANNELS_PER_NET_PEER; do

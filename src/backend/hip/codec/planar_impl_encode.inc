@@ -1,5 +1,131 @@
 // PlanarCodec::Impl 分节片段:多子包/预算批准备、平面解压、预备完成与 Raw 回退。
 // 由 planar_codec.hip 在 Impl 类体内包含,不可独立包含。
+  bool valid_window_budget() const noexcept {
+    return window_budget.direction > 0. && window_budget.direction < 1. &&
+           window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
+           window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi);
+  }
+
+  void upload_multichunk_directory(const std::vector<std::uint32_t>& offsets, float bound,
+                                   std::size_t header_bytes, const char* upload_label,
+                                   const char* sync_label) {
+    std::vector<unsigned char> directory(header_bytes, 0);
+    const auto write_u32 = [&](std::size_t at, std::uint32_t value) {
+      directory[at] = static_cast<unsigned char>(value & 0xff);
+      directory[at + 1] = static_cast<unsigned char>((value >> 8) & 0xff);
+      directory[at + 2] = static_cast<unsigned char>((value >> 16) & 0xff);
+      directory[at + 3] = static_cast<unsigned char>((value >> 24) & 0xff);
+    };
+    write_u32(0, chunk_count);
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &bound, sizeof(bits));
+    for (std::uint32_t c = 0; c < chunk_count; ++c) {
+      const auto base = compression::kNativeChunkCountBytes +
+          c * compression::kNativeChunkDirectoryEntryBytes;
+      write_u32(base, offsets[c]);
+      write_u32(base + 4, bits);
+    }
+    checked(hipMemcpyAsync(generic_payload.data, directory.data(), header_bytes,
+                           hipMemcpyHostToDevice, stream), upload_label);
+    checked(hipStreamSynchronize(stream), sync_label);
+  }
+
+  template <typename Attempt>
+  bool try_rate_pitch_schedule(const RateNomination& plan, Attempt&& attempt) {
+    float last_half = plan.half;
+    if (attempt(plan.half)) return true;
+    if (plan.safe > 0.f && plan.safe < plan.half) {
+      last_half = plan.safe;
+      if (attempt(plan.safe)) return true;
+    }
+    if (credit_safe_half > 0.f && credit_safe_half < last_half) {
+      return attempt(credit_safe_half);
+    }
+    return false;
+  }
+
+  template <std::size_t Width>
+  void measure_multichunk_moments_and_headers(std::size_t candidate_count,
+                                              const NativePreparedInputs<Width>& header_inputs,
+                                              const NativeQualityViews<Width>& views,
+                                              std::array<Reduction, Width>& moment_rows,
+                                              std::array<Reduction, Width>& header_rows) {
+    auto& scratch = batch_scratch;
+    const auto partial_count = candidate_count * blocks;
+    const auto required = partial_count * sizeof(Reduction) +
+        2 * candidate_count * sizeof(Reduction) +
+        candidate_count * sizeof(QualityReduction) +
+        candidate_count * sizeof(Reduction);
+    if (required > scratch.bytes)
+      throw std::logic_error("compqsim: multichunk quality scratch exceeds allocation");
+    auto* partial = static_cast<Reduction*>(scratch.data);
+    auto* rows = partial + partial_count;
+    auto* quality = reinterpret_cast<QualityReduction*>(rows + candidate_count);
+    auto* headers = reinterpret_cast<Reduction*>(quality + candidate_count);
+    hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, unsigned(candidate_count)),
+                       dim3(1), 0, stream, header_inputs, native_values, headers);
+    checked(hipGetLastError(), "multichunk prepared header launch");
+    const dim3 per_stream(blocks, unsigned(candidate_count));
+    if (workspace_layout == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kSoA>),
+                         per_stream, dim3(kThreads), 0, stream, views,
+                         chunk_amplitudes, partial);
+    } else {
+      hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kAoS>),
+                         per_stream, dim3(kThreads), 0, stream, views,
+                         chunk_amplitudes, partial);
+    }
+    checked(hipGetLastError(), "multichunk stream moments launch");
+    hipLaunchKernelGGL(reduce_batch_rows, dim3(unsigned(candidate_count)),
+                       dim3(kThreads), 0, stream, partial, blocks, rows);
+    checked(hipGetLastError(), "multichunk stream moments reduction launch");
+    checked(hipMemcpyAsync(moment_rows.data(), rows,
+                           candidate_count * sizeof(Reduction),
+                           hipMemcpyDeviceToHost, stream), "read multichunk stream moments");
+    checked(hipMemcpyAsync(header_rows.data(), headers,
+                           candidate_count * sizeof(Reduction),
+                           hipMemcpyDeviceToHost, stream), "read multichunk stream headers");
+    checked(hipStreamSynchronize(stream), "finish multichunk stream moments");
+  }
+
+  template <std::size_t Width>
+  void measure_multichunk_residuals(std::size_t candidate_count,
+                                    const NativeQualityViews<Width>& views,
+                                    const std::array<QualityReduction, Width>& projected,
+                                    std::array<Reduction, Width>& tail_rows) {
+    auto& scratch = batch_scratch;
+    const auto partial_count = candidate_count * blocks;
+    const auto required = partial_count * sizeof(Reduction) +
+        candidate_count * sizeof(Reduction) +
+        candidate_count * sizeof(QualityReduction);
+    if (required > scratch.bytes)
+      throw std::logic_error("compqsim: multichunk residual scratch exceeds allocation");
+    auto* partial = static_cast<Reduction*>(scratch.data);
+    auto* rows = partial + partial_count;
+    auto* quality = reinterpret_cast<QualityReduction*>(rows + candidate_count);
+    checked(hipMemcpyAsync(quality, projected.data(),
+                           candidate_count * sizeof(QualityReduction),
+                           hipMemcpyHostToDevice, stream), "upload multichunk projections");
+    const dim3 per_stream(blocks, unsigned(candidate_count));
+    if (workspace_layout == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kSoA>),
+                         per_stream, dim3(kThreads), 0, stream, views,
+                         chunk_amplitudes, partial, quality);
+    } else {
+      hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kAoS>),
+                         per_stream, dim3(kThreads), 0, stream, views,
+                         chunk_amplitudes, partial, quality);
+    }
+    checked(hipGetLastError(), "multichunk stream residuals launch");
+    hipLaunchKernelGGL(reduce_batch_rows, dim3(unsigned(candidate_count)),
+                       dim3(kThreads), 0, stream, partial, blocks, rows);
+    checked(hipGetLastError(), "multichunk stream residuals reduction launch");
+    checked(hipMemcpyAsync(tail_rows.data(), rows,
+                           candidate_count * sizeof(Reduction),
+                           hipMemcpyDeviceToHost, stream), "read multichunk stream residuals");
+    checked(hipStreamSynchronize(stream), "finish multichunk stream residuals");
+  }
+
   std::size_t prepare_multichunk_batch(const std::vector<ConstComplexView>& inputs,
                                        const PlanarWindowBudget& budget,
                                        void (*after_submit)(void*), void* user) {
@@ -24,9 +150,7 @@
     prepared[0].has_scan = true;
     if (scan.flags[0] || scan.flags[1]) return 0;
     if (!scan.flags[2] && !scan.flags[3]) return 0;
-    if (!(window_budget.direction > 0. && window_budget.direction < 1. &&
-          window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
-          window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
+    if (!valid_window_budget())
       return 0;
     const auto plan = nominate_single_scan(scan);
     if (!(plan.half > 0.f)) return 0;
@@ -144,38 +268,11 @@
           !(measured.e >= 0.))
         return false;
       if (!unified_allows(scan.value[0], measured.o, measured.e)) return false;
-      // Publish the directory after the streams are complete.
-      std::vector<unsigned char> directory(header, 0);
-      const auto write_u32 = [&](std::size_t at, std::uint32_t value) {
-        directory[at] = static_cast<unsigned char>(value & 0xff);
-        directory[at + 1] = static_cast<unsigned char>((value >> 8) & 0xff);
-        directory[at + 2] = static_cast<unsigned char>((value >> 16) & 0xff);
-        directory[at + 3] = static_cast<unsigned char>((value >> 24) & 0xff);
-      };
-      write_u32(0, chunk_count);
-      for (std::uint32_t c = 0; c < chunk_count; ++c) {
-        const auto base = compression::kNativeChunkCountBytes +
-            c * compression::kNativeChunkDirectoryEntryBytes;
-        write_u32(base, offsets[c]);
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &bounds[c], sizeof(bits));
-        write_u32(base + 4, bits);
-      }
-      checked(hipMemcpyAsync(generic_payload.data, directory.data(), header,
-                             hipMemcpyHostToDevice, stream), "upload multichunk directory");
-      checked(hipStreamSynchronize(stream), "finish multichunk directory upload");
+      upload_multichunk_directory(offsets, eb, header, "upload multichunk directory", "finish multichunk directory upload");
       check_budget_output = true;
       return true;
     };
-    float last_half = plan.half;
-    bool done = attempt(plan.half);
-    if (!done && plan.safe > 0.f && plan.safe < plan.half) {
-      last_half = plan.safe;
-      done = attempt(plan.safe);
-    }
-    if (!done && credit_safe_half > 0.f && credit_safe_half < last_half) {
-      done = attempt(credit_safe_half);
-    }
+    const bool done = try_rate_pitch_schedule(plan, attempt);
     prepared[0].bound = done ? double(prepared[0].multichunk_bound) : 0.;
     if (!done) {
       prepared[0].multichunk_native = false;
@@ -223,9 +320,7 @@
       }
       stream_count_ = 0;
     };
-    if (!(window_budget.direction > 0. && window_budget.direction < 1. &&
-          window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
-          window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi))) {
+    if (!valid_window_budget()) {
       with_batch_width(inputs.size(), [&](auto shape) {
         scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
       });
@@ -329,18 +424,6 @@
       std::array<double, PlanarCodec::kNativeBatchBlocks> proj_im{};
       with_batch_width(candidate_count, [&](auto shape) {
         constexpr auto Width = decltype(shape)::value;
-        auto& scratch = batch_scratch;
-        const auto partial_count = candidate_count * blocks;
-        const auto required = partial_count * sizeof(Reduction) +
-            2 * candidate_count * sizeof(Reduction) +
-            candidate_count * sizeof(QualityReduction) +
-            candidate_count * sizeof(Reduction);
-        if (required > scratch.bytes)
-          throw std::logic_error("compqsim: multichunk quality scratch exceeds allocation");
-        auto* partial = static_cast<Reduction*>(scratch.data);
-        auto* rows = partial + partial_count;
-        auto* quality = reinterpret_cast<QualityReduction*>(rows + candidate_count);
-        auto* headers = reinterpret_cast<Reduction*>(quality + candidate_count);
         NativePreparedInputs<Width> header_inputs{};
         NativeQualityViews<Width> views{};
         for (std::size_t ci = 0; ci < candidate_count; ++ci) {
@@ -352,33 +435,10 @@
               reinterpret_cast<const float2*>(slot.decoded_plane(
                   static_cast<std::size_t>(entry.packet_index)))};
         }
-        hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, unsigned(candidate_count)),
-                           dim3(1), 0, stream, header_inputs, native_values, headers);
-        checked(hipGetLastError(), "multichunk prepared header launch");
-        const dim3 per_stream(blocks, unsigned(candidate_count));
-        if (workspace_layout == WorkspaceLayout::kSoA) {
-          hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kSoA>),
-                             per_stream, dim3(kThreads), 0, stream, views,
-                             chunk_amplitudes, partial);
-        } else {
-          hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kAoS>),
-                             per_stream, dim3(kThreads), 0, stream, views,
-                             chunk_amplitudes, partial);
-        }
-        checked(hipGetLastError(), "multichunk stream moments launch");
-        hipLaunchKernelGGL(reduce_batch_rows, dim3(unsigned(candidate_count)),
-                           dim3(kThreads), 0, stream, partial, blocks, rows);
-        checked(hipGetLastError(), "multichunk stream moments reduction launch");
         std::array<Reduction, Width> moment_rows{};
-        checked(hipMemcpyAsync(moment_rows.data(), rows,
-                               candidate_count * sizeof(Reduction),
-                               hipMemcpyDeviceToHost, stream), "read multichunk stream moments");
-        checked(hipStreamSynchronize(stream), "finish multichunk stream moments");
         std::array<Reduction, Width> header_rows{};
-        checked(hipMemcpyAsync(header_rows.data(), headers,
-                               candidate_count * sizeof(Reduction),
-                               hipMemcpyDeviceToHost, stream), "read multichunk stream headers");
-        checked(hipStreamSynchronize(stream), "finish multichunk stream headers");
+        measure_multichunk_moments_and_headers<Width>(candidate_count, header_inputs, views,
+                                                      moment_rows, header_rows);
         std::array<QualityReduction, Width> projected{};
         for (std::size_t ci = 0; ci < candidate_count; ++ci) {
           auto& entry = streams_[candidates[ci]];
@@ -404,28 +464,8 @@
           projected[ci].projection[0] = proj_re[entry.logical];
           projected[ci].projection[1] = proj_im[entry.logical];
         }
-        checked(hipMemcpyAsync(quality, projected.data(),
-                               candidate_count * sizeof(QualityReduction),
-                               hipMemcpyHostToDevice, stream), "upload multichunk projections");
-        checked(hipGetLastError(), "upload multichunk projections launch");
-        if (workspace_layout == WorkspaceLayout::kSoA) {
-          hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kSoA>),
-                             per_stream, dim3(kThreads), 0, stream, views,
-                             chunk_amplitudes, partial, quality);
-        } else {
-          hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kAoS>),
-                             per_stream, dim3(kThreads), 0, stream, views,
-                             chunk_amplitudes, partial, quality);
-        }
-        checked(hipGetLastError(), "multichunk stream residuals launch");
-        hipLaunchKernelGGL(reduce_batch_rows, dim3(unsigned(candidate_count)),
-                           dim3(kThreads), 0, stream, partial, blocks, rows);
-        checked(hipGetLastError(), "multichunk stream residuals reduction launch");
         std::array<Reduction, Width> tail_rows{};
-        checked(hipMemcpyAsync(tail_rows.data(), rows,
-                               candidate_count * sizeof(Reduction),
-                               hipMemcpyDeviceToHost, stream), "read multichunk stream residuals");
-        checked(hipStreamSynchronize(stream), "finish multichunk stream residuals");
+        measure_multichunk_residuals<Width>(candidate_count, views, projected, tail_rows);
         for (std::size_t ci = 0; ci < candidate_count; ++ci) {
           const auto& entry = streams_[candidates[ci]];
           if (!entry.packet_invalid) {
@@ -474,14 +514,7 @@
       drain.complete = true;
       return true;
     };
-    float last_half = plan.half;
-    if (attempt(plan.half)) return submitted_streams;
-    if (plan.safe > 0.f && plan.safe < plan.half) {
-      last_half = plan.safe;
-      if (attempt(plan.safe)) return submitted_streams;
-    }
-    if (credit_safe_half > 0.f && credit_safe_half < last_half && attempt(credit_safe_half))
-      return submitted_streams;
+    if (try_rate_pitch_schedule(plan, attempt)) return submitted_streams;
     reset_raw();
     check_budget_output = false;
     return 0;
@@ -524,9 +557,7 @@
       prepared[0].bound = 0.;
       stream_count_ = 0;
     };
-    if (!(window_budget.direction > 0. && window_budget.direction < 1. &&
-          window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
-          window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi))) {
+    if (!valid_window_budget()) {
       with_batch_width(inputs.size(), [&](auto shape) {
         scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
       });
@@ -633,18 +664,6 @@
         bool bad_header = false;
         with_batch_width(candidate_count, [&](auto shape) {
           constexpr auto Width = decltype(shape)::value;
-          auto& scratch = batch_scratch;
-          const auto partial_count = candidate_count * blocks;
-          const auto required = partial_count * sizeof(Reduction) +
-              2 * candidate_count * sizeof(Reduction) +
-              candidate_count * sizeof(QualityReduction) +
-              candidate_count * sizeof(Reduction);
-          if (required > scratch.bytes)
-            throw std::logic_error("compqsim: split multichunk quality scratch exceeds allocation");
-          auto* partial = static_cast<Reduction*>(scratch.data);
-          auto* rows = partial + partial_count;
-          auto* quality = reinterpret_cast<QualityReduction*>(rows + candidate_count);
-          auto* headers = reinterpret_cast<Reduction*>(quality + candidate_count);
           NativePreparedInputs<Width> header_inputs{};
           NativeQualityViews<Width> views{};
           for (std::size_t ci = 0; ci < candidate_count; ++ci) {
@@ -656,32 +675,10 @@
                 reinterpret_cast<const float2*>(slot.decoded_plane(
                     static_cast<std::size_t>(entry.packet_index)))};
           }
-          hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, unsigned(candidate_count)),
-                             dim3(1), 0, stream, header_inputs, native_values, headers);
-          checked(hipGetLastError(), "split multichunk prepared header launch");
-          const dim3 per_stream(blocks, unsigned(candidate_count));
-          if (workspace_layout == WorkspaceLayout::kSoA) {
-            hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kSoA>),
-                               per_stream, dim3(kThreads), 0, stream, views,
-                               chunk_amplitudes, partial);
-          } else {
-            hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kAoS>),
-                               per_stream, dim3(kThreads), 0, stream, views,
-                               chunk_amplitudes, partial);
-          }
-          checked(hipGetLastError(), "split multichunk stream moments launch");
-          hipLaunchKernelGGL(reduce_batch_rows, dim3(unsigned(candidate_count)),
-                             dim3(kThreads), 0, stream, partial, blocks, rows);
-          checked(hipGetLastError(), "split multichunk stream moments reduction launch");
           std::array<Reduction, Width> moment_rows{};
-          checked(hipMemcpyAsync(moment_rows.data(), rows,
-                                 candidate_count * sizeof(Reduction),
-                                 hipMemcpyDeviceToHost, stream), "read split stream moments");
           std::array<Reduction, Width> header_rows{};
-          checked(hipMemcpyAsync(header_rows.data(), headers,
-                                 candidate_count * sizeof(Reduction),
-                                 hipMemcpyDeviceToHost, stream), "read split stream headers");
-          checked(hipStreamSynchronize(stream), "finish split stream moments");
+          measure_multichunk_moments_and_headers<Width>(candidate_count, header_inputs, views,
+                                                        moment_rows, header_rows);
           for (std::size_t ci = 0; ci < candidate_count; ++ci) {
             auto& entry = streams_[ci];
             entry.packet_invalid = unpack_prepared_check(header_rows[ci]).invalid_header;
@@ -738,16 +735,6 @@
         const std::size_t candidate_count = end - begin;
         with_batch_width(candidate_count, [&](auto shape) {
           constexpr auto Width = decltype(shape)::value;
-          auto& scratch = batch_scratch;
-          const auto partial_count = candidate_count * blocks;
-          const auto required = partial_count * sizeof(Reduction) +
-              candidate_count * sizeof(Reduction) +
-              candidate_count * sizeof(QualityReduction);
-          if (required > scratch.bytes)
-            throw std::logic_error("compqsim: split residual scratch exceeds allocation");
-          auto* partial = static_cast<Reduction*>(scratch.data);
-          auto* rows = partial + partial_count;
-          auto* quality = reinterpret_cast<QualityReduction*>(rows + candidate_count);
           NativeQualityViews<Width> views{};
           std::array<QualityReduction, Width> projected{};
           for (std::size_t ci = 0; ci < candidate_count; ++ci) {
@@ -761,28 +748,8 @@
             projected[ci].projection[0] = proj_re;
             projected[ci].projection[1] = proj_im;
           }
-          checked(hipMemcpyAsync(quality, projected.data(),
-                                 candidate_count * sizeof(QualityReduction),
-                                 hipMemcpyHostToDevice, stream), "upload split residual projections");
-          const dim3 per_stream(blocks, unsigned(candidate_count));
-          if (workspace_layout == WorkspaceLayout::kSoA) {
-            hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kSoA>),
-                               per_stream, dim3(kThreads), 0, stream, views,
-                               chunk_amplitudes, partial, quality);
-          } else {
-            hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kAoS>),
-                               per_stream, dim3(kThreads), 0, stream, views,
-                               chunk_amplitudes, partial, quality);
-          }
-          checked(hipGetLastError(), "split stream residuals launch");
-          hipLaunchKernelGGL(reduce_batch_rows, dim3(unsigned(candidate_count)),
-                             dim3(kThreads), 0, stream, partial, blocks, rows);
-          checked(hipGetLastError(), "split stream residuals reduction launch");
           std::array<Reduction, Width> tail_rows{};
-          checked(hipMemcpyAsync(tail_rows.data(), rows,
-                                 candidate_count * sizeof(Reduction),
-                                 hipMemcpyDeviceToHost, stream), "read split stream residuals");
-          checked(hipStreamSynchronize(stream), "finish split stream residuals");
+          measure_multichunk_residuals<Width>(candidate_count, views, projected, tail_rows);
           for (std::size_t ci = 0; ci < candidate_count; ++ci) {
             for (unsigned j = 0; j < 5; ++j)
               agg_tails.value[j] += tail_rows[ci].value[j];
@@ -807,38 +774,13 @@
         check_budget_output = false;
         return false;
       }
-      std::vector<unsigned char> directory(header_bytes, 0);
-      const auto write_u32 = [&](std::size_t at, std::uint32_t value) {
-        directory[at] = static_cast<unsigned char>(value & 0xff);
-        directory[at + 1] = static_cast<unsigned char>((value >> 8) & 0xff);
-        directory[at + 2] = static_cast<unsigned char>((value >> 16) & 0xff);
-        directory[at + 3] = static_cast<unsigned char>((value >> 24) & 0xff);
-      };
-      write_u32(0, chunk_count);
-      std::uint32_t bits = 0;
-      std::memcpy(&bits, &eb, sizeof(bits));
-      for (std::uint32_t c = 0; c < chunk_count; ++c) {
-        const auto base = compression::kNativeChunkCountBytes +
-            c * compression::kNativeChunkDirectoryEntryBytes;
-        write_u32(base, offsets[c]);
-        write_u32(base + 4, bits);
-      }
-      checked(hipMemcpyAsync(generic_payload.data, directory.data(), header_bytes,
-                             hipMemcpyHostToDevice, stream), "upload split multichunk directory");
-      checked(hipStreamSynchronize(stream), "finish split multichunk directory upload");
+      upload_multichunk_directory(offsets, eb, header_bytes, "upload split multichunk directory", "finish split multichunk directory upload");
       stream_count_ = 0;
       check_budget_output = true;
       drain.complete = true;
       return true;
     };
-    float last_half = plan.half;
-    if (attempt(plan.half)) return submitted_streams;
-    if (plan.safe > 0.f && plan.safe < plan.half) {
-      last_half = plan.safe;
-      if (attempt(plan.safe)) return submitted_streams;
-    }
-    if (credit_safe_half > 0.f && credit_safe_half < last_half && attempt(credit_safe_half))
-      return submitted_streams;
+    if (try_rate_pitch_schedule(plan, attempt)) return submitted_streams;
     reset_raw();
     check_budget_output = false;
     return 0;
@@ -878,10 +820,7 @@
       // disabled grid. It does not submit compression with a zero step.
       return prepare_batch_impl(inputs, 0., early_submit, submit_user);
     };
-    if (!batch_width || inputs.size() > batch_width ||
-        !(window_budget.direction > 0. && window_budget.direction < 1. &&
-          window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
-          window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
+    if (!batch_width || inputs.size() > batch_width || !valid_window_budget())
       return exact();
     credit_safe_half=0.f;
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
@@ -1171,25 +1110,7 @@
         }
         if (offset != block.multichunk_length)
           throw std::logic_error("compqsim: batched multichunk length disagrees with certification");
-        std::vector<unsigned char> directory(header, 0);
-        const auto write_u32 = [&](std::size_t at, std::uint32_t value) {
-          directory[at] = static_cast<unsigned char>(value & 0xff);
-          directory[at + 1] = static_cast<unsigned char>((value >> 8) & 0xff);
-          directory[at + 2] = static_cast<unsigned char>((value >> 16) & 0xff);
-          directory[at + 3] = static_cast<unsigned char>((value >> 24) & 0xff);
-        };
-        write_u32(0, chunk_count);
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &block.multichunk_bound, sizeof(bits));
-        for (std::uint32_t c = 0; c < chunk_count; ++c) {
-          const auto base = compression::kNativeChunkCountBytes +
-              c * compression::kNativeChunkDirectoryEntryBytes;
-          write_u32(base, offsets[c]);
-          write_u32(base + 4, bits);
-        }
-        checked(hipMemcpyAsync(generic_payload.data, directory.data(), header,
-                               hipMemcpyHostToDevice, stream), "upload batched multichunk directory");
-        checked(hipStreamSynchronize(stream), "finish batched multichunk assembly");
+        upload_multichunk_directory(offsets, block.multichunk_bound, header, "upload batched multichunk directory", "finish batched multichunk assembly");
       }
       PlanarEncodeResult result;
       result.meta = outcome.meta;

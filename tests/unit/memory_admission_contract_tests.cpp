@@ -402,10 +402,10 @@ TEST_CASE("R2e free cache expires after the 1s window and resamples", "[memory][
   struct ClockRestoreGuard {
     mem::MemoryManager& manager;
     ~ClockRestoreGuard() {
-      manager.install_clock_for_test([] { return std::chrono::steady_clock::now(); });
+      compqsim::memory::MemoryManagerTestAccess::install_clock(manager, [] { return std::chrono::steady_clock::now(); });
     }
   } clock_guard{fx.mgr};
-  fx.mgr.install_clock_for_test([&fake_now] { return fake_now; });
+  compqsim::memory::MemoryManagerTestAccess::install_clock(fx.mgr, [&fake_now] { return fake_now; });
   (void)fx.mgr.device_budget_bytes(kDev, 0);
   const std::uint64_t samples = fx.fake->free_samples;
   REQUIRE(samples == 1);
@@ -1071,7 +1071,7 @@ TEST_CASE("A retired segment never releases a live sibling or revives after evic
   for (auto generation : {UINT64_MAX, UINT64_MAX - 1}) {
     auto retired = m.try_allocate_device(bytes, kDev, 512, 4);
     HandleGuard sibling(m, m.try_allocate_device(bytes, kDev, 512));
-    m.debug_force_generation(retired, generation);
+    compqsim::memory::MemoryManagerTestAccess::force_generation(m, retired, generation);
     retired.generation = generation;
     m.release_payload(retired);
     CHECK(m.reclaim_idle(true) == 0);

@@ -159,12 +159,189 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
 
 namespace detail {
 
+namespace {
+
+void estimate_transport_footprint(const Circuit& circuit, const Options& options, int ranks,
+                                  int selected_device, std::uint64_t& fixed_context,
+                                  std::uint64_t& min_workspace) {
+#if COMPQSIM_HAS_HIP
+  const PlanConfig resolved = resolve_plan_config(options, circuit.num_qubits);
+  ExecutionPlan minimal;
+  minimal.config.block_qubits = resolved.block_qubits;
+  minimal.config.group_qubits = resolved.block_qubits;
+  minimal.layout = StateLayout(circuit.num_qubits, resolved.block_qubits);
+  ContextMemorySnapshot snapshot;
+  snapshot.rank_count = static_cast<std::size_t>(ranks);
+  Options local_options = options;
+  local_options.device_id = selected_device;
+  const auto estimate = estimate_context_memory(local_options, minimal, snapshot, false);
+  const std::uint64_t workspace_min = std::uint64_t{1} << resolved.block_qubits;
+  min_workspace = workspace_min * sizeof(StateAmplitude);
+  fixed_context =
+      estimate.device_bytes > min_workspace ? estimate.device_bytes - min_workspace : 0;
+#else
+  (void)circuit;
+  (void)options;
+  (void)ranks;
+  (void)selected_device;
+  fixed_context = 0;
+  min_workspace = 0;
+#endif
+}
+
+std::uint64_t verify_startup_consensus(const Circuit& circuit, const Options& options,
+                                       const ExecutionSessionInfo& info, int selected_device,
+                                       const std::string& startup_error,
+                                       const std::string& device_error,
+                                       std::uint64_t env_digest) {
+  std::string local_error = startup_error.empty() ? device_error : startup_error;
+  if (!device_error.empty() && !startup_error.empty()) local_error += "; " + device_error;
+  communication::vote_error_or_throw(local_error);
+  const bool admission = admission_participates(options.window_host_budget_mb,
+                                                options.host_memory_budget_mb,
+                                                kContractChecks);
+  const std::uint64_t input_fp =
+      input_fingerprint(circuit, options, env_digest, admission);
+  const std::uint64_t lo = communication::allreduce_min_u64(input_fp);
+  const std::uint64_t hi = communication::allreduce_max_u64(input_fp);
+  if (lo != hi) {
+    throw UniformConfigError(
+        "startup configuration digest mismatch across ranks (circuit, environment, "
+        "planning options and admission participation must be identical)");
+  }
+  if (info.size > 1) {
+    runtime::verify_device_uniqueness(selected_device, info.local_rank);
+  }
+  return input_fp;
+}
+
+std::uint64_t validate_plan_and_budget(
+    const Circuit& effective_circuit, const ExecutionPlan& execution_plan,
+    const Options& options, const compression::RuntimeSwitches& runtime_switches,
+    int ranks, int selected_device, std::vector<pauli_orbit::Mask>& orbit_masks,
+    std::vector<StageProductPrior>& product_priors) {
+  const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
+      options, effective_circuit.num_qubits, execution_plan.config.block_qubits,
+      execution_plan.layout.num_blocks());
+  if (!matrix.ok) throw UniformConfigError(matrix.error);
+  if (options.codec != "raw") {
+    orbit_masks = pauli_orbit::stage_masks(effective_circuit, execution_plan);
+    product_priors = build_stage_product_priors(effective_circuit, execution_plan);
+  } else {
+    product_priors.clear();
+  }
+#if COMPQSIM_HAS_HIP
+  if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
+    auto& manager = memory::MemoryManager::instance();
+    ContextMemorySnapshot snapshot;
+    snapshot.rank_count = static_cast<std::size_t>(ranks);
+    const std::uint64_t device_budget = options.device_memory_budget_mb
+        ? (std::uint64_t(options.device_memory_budget_mb) << 20)
+        : std::numeric_limits<std::uint64_t>::max();
+    // transport 占用已由 external 账本计入 device_occupied_bytes。
+    const auto occupied = manager.device_occupied_bytes(selected_device) -
+                          manager.reclaimable_bytes(selected_device);
+    snapshot.device_room_bytes =
+        device_budget > occupied ? device_budget - occupied : 0;
+    const std::uint64_t host_budget = options.host_memory_budget_mb
+        ? (std::uint64_t(options.host_memory_budget_mb) << 20)
+        : std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t host_used = manager.host_usage().occupied_bytes();
+    snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
+    const bool norm_audit = runtime_switches.norm_audit && options.codec == "native";
+    ContextMemoryEstimate estimate =
+        estimate_context_memory(options, execution_plan, snapshot, norm_audit);
+    if (options.host_memory_budget_mb != 0 &&
+        estimate.device_bytes <= snapshot.device_room_bytes &&
+        estimate.host_bytes <= snapshot.host_room_bytes) {
+      // 首选上下文是否被闲置 staging 挤窄:与释放后余量对照估算,确实变大才释放。
+      const auto* transport = communication::detail::session_bulk_transport();
+      const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
+      if (staging > 0 && transport != nullptr && !transport->exclusive_held()) {
+        ContextMemorySnapshot relaxed = snapshot;
+        const std::uint64_t base = host_used > staging ? host_used - staging : 0;
+        relaxed.host_room_bytes = host_budget > base ? host_budget - base : 0;
+        const ContextMemoryEstimate relaxed_estimate =
+            estimate_context_memory(options, execution_plan, relaxed, norm_audit);
+        if ((relaxed_estimate.host_bytes > estimate.host_bytes ||
+             relaxed_estimate.device_bytes > estimate.device_bytes) &&
+            relaxed_estimate.device_bytes <= relaxed.device_room_bytes &&
+            relaxed_estimate.host_bytes <= relaxed.host_room_bytes &&
+            runtime::release_idle_staging()) {
+          snapshot = relaxed;
+          estimate = relaxed_estimate;
+        }
+      }
+    } else if (options.host_memory_budget_mb != 0 &&
+               estimate.host_bytes > snapshot.host_room_bytes) {
+      // 当前余量连最小上下文都放不下:以待分配需求为压力口径回收再重估。
+      if (runtime::reclaim_host_pressure(options, estimate.host_bytes) > 0) {
+        const std::uint64_t used_now = manager.host_usage().occupied_bytes();
+        snapshot.host_room_bytes = host_budget > used_now ? host_budget - used_now : 0;
+        estimate = estimate_context_memory(options, execution_plan, snapshot, norm_audit);
+      }
+    }
+    if (estimate.device_bytes > snapshot.device_room_bytes ||
+        estimate.host_bytes > snapshot.host_room_bytes)
+      throw UniformConfigError(
+          "execution context memory demand exceeds the configured budget");
+  }
+#else
+  (void)runtime_switches;
+  (void)ranks;
+  (void)selected_device;
+#endif
+  return plan_structure_fingerprint(execution_plan);
+}
+
+void reduce_run_stats(RunStats& merged, const Options& effective,
+                      const ExecutionPlan& execution_plan) {
+  merged.group_qubit_limit = execution_plan.config.group_qubits;
+  merged.performance_collected = kProfiling;
+  if (compression::is_lossy_representation(
+          compression::representation_for_options_codec(effective.codec))) {
+    constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);
+    constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
+    std::uint64_t counts[kDirect + kHits];
+    for (std::size_t i = 0; i < kDirect; ++i) counts[i] = merged.*(kLossySummedStats[i]);
+    for (std::size_t i = 0; i < kHits; ++i)
+      counts[kDirect + i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
+    communication::allreduce_sum_u64_span(counts, kDirect + kHits);
+    for (std::size_t i = 0; i < kDirect; ++i) merged.*(kLossySummedStats[i]) = counts[i];
+    for (std::size_t i = 0; i < kHits; ++i)
+      merged.gate_plan_hits.*(kGatePlanHitFields[i]) = counts[kDirect + i];
+    constexpr std::size_t kTimes = sizeof(kLossyMaxTimings) / sizeof(kLossyMaxTimings[0]);
+    double times[kTimes + 2];
+    for (std::size_t i = 0; i < kTimes; ++i) times[i] = merged.*(kLossyMaxTimings[i]);
+    times[kTimes] = double(merged.native_batch_capacity_blocks);
+    times[kTimes + 1] = double(merged.native_max_submitted_batch_blocks);
+    communication::allreduce_max_f64_span(times, kTimes + 2);
+    for (std::size_t i = 0; i < kTimes; ++i) merged.*(kLossyMaxTimings[i]) = times[i];
+    merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
+    merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
+  } else {
+    constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
+    std::uint64_t hits[kHits];
+    for (std::size_t i = 0; i < kHits; ++i)
+      hits[i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
+    communication::allreduce_sum_u64_span(hits, kHits);
+    for (std::size_t i = 0; i < kHits; ++i)
+      merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
+  }
+  if constexpr (kProfiling) {
+    merged.host_peak_transient_bytes =
+        memory::MemoryManager::instance().host_transient_peak();
+    reduce_global_stats(merged);
+  }
+}
+
+}  // namespace
+
 SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
                                ExecutorPolicy executor_policy,
                                StageCaptureFn stage_capture, void* stage_capture_user) {
   // C3 线性启动序(共同决策):本地校验 → 设备解析 → pre-comm 门 →
-  // 自适应共同化 → ensure transport → 规划(+容量协商/错误汇聚保留)→
-  // 最终摘要。决定是否进入某集合通信的条件全体一致。
+  // 自适应共同化 → ensure transport → 规划(+容量协商/错误汇聚)→ 最终摘要。
   if (!execution_session_active()) {
     throw_invalid(
         "simulate: execution session not initialized (call initialize_execution_session "
@@ -173,7 +350,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   const ExecutionSessionInfo info = execution_session_info();
   const int R = info.size;
 
-  // ---- 1 本地校验(只记录错误,不抛)----
+  // ---- 1 本地校验与设备解析(失败记入错误票,不提前抛)----
   compression::CompressionEnvironmentDescription env;
   compression::RuntimeSwitches runtime_switches;
   std::optional<Circuit> simplified_circuit;
@@ -189,7 +366,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     simplified_circuit = simplify_circuit(circuit);
     if (simplified_circuit) effective_circuit = &*simplified_circuit;
 #if COMPQSIM_HAS_HIP
-    // Bounded host windows use separate admission.
     adaptive_local =
         effective_circuit->num_qubits > kDefaultGroupQubits &&
         options.block_qubits < 29 && options.block_qubits <= effective_circuit->num_qubits &&
@@ -201,7 +377,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     startup_error = e.what();
   }
 
-  // ---- 2 设备解析(-1=auto;失败记入错误票)----
   int selected_device = -1;
   std::string device_error;
   try {
@@ -211,70 +386,26 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     device_error = e.what();
   }
 
-  // ---- 2b 最小计划估算(HIP+R>1;失败汇入 3a 错误票,绝不以 0 预留建 transport)----
   std::uint64_t transport_fixed_context = 0;
   std::uint64_t transport_min_workspace = 0;
-#if COMPQSIM_HAS_HIP
   if (R > 1 && startup_error.empty() && device_error.empty()) {
     try {
-      const PlanConfig resolved = resolve_plan_config(options, circuit.num_qubits);
-      ExecutionPlan minimal;
-      minimal.config.block_qubits = resolved.block_qubits;
-      minimal.config.group_qubits = resolved.block_qubits;
-      minimal.layout = StateLayout(circuit.num_qubits, resolved.block_qubits);
-      ContextMemorySnapshot snapshot;
-      snapshot.rank_count = static_cast<std::size_t>(R);
-      Options local_options = options;
-      local_options.device_id = selected_device;
-      const auto estimate = estimate_context_memory(local_options, minimal, snapshot, false);
-      const std::uint64_t workspace_min =
-          std::uint64_t{1} << resolved.block_qubits;
-      transport_min_workspace = workspace_min * sizeof(StateAmplitude);
-      transport_fixed_context =
-          estimate.device_bytes > transport_min_workspace
-              ? estimate.device_bytes - transport_min_workspace
-              : 0;
+      estimate_transport_footprint(circuit, options, R, selected_device,
+                                   transport_fixed_context, transport_min_workspace);
     } catch (const std::exception& e) {
       startup_error = e.what();
     }
   }
-#endif
 
-  // ---- 3 pre-comm 门(全部全体一致集合调用)----
-  std::uint64_t startup_input_fingerprint = 0;
-  {
-    // 3a 错误票 min(校验/设备错误);失败时由票面 rank 广播诊断。
-    std::string local_error = startup_error.empty() ? device_error : startup_error;
-    if (!device_error.empty() && !startup_error.empty()) local_error += "; " + device_error;
-    communication::vote_error_or_throw(local_error);
-    // 3b 输入指纹 MIN/MAX(设备/预算数值不入指纹;admission 位入)。
-    const bool admission = admission_participates(options.window_host_budget_mb,
-                                                  options.host_memory_budget_mb,
-                                                  kContractChecks);
-    const std::uint64_t input_fp =
-        input_fingerprint(circuit, options, env.digest, admission);
-    const std::uint64_t lo = communication::allreduce_min_u64(input_fp);
-    const std::uint64_t hi = communication::allreduce_max_u64(input_fp);
-    if (lo != hi) {
-      throw UniformConfigError(
-          "startup configuration digest mismatch across ranks (circuit, environment, "
-          "planning options and admission participation must be identical)");
-    }
-    // 3d 设备物理唯一性(全构建,R>1):独立集体操作(见 transport_setup)。
-    if (R > 1) {
-      runtime::verify_device_uniqueness(selected_device, info.local_rank);
-    }
-    // 保存输入指纹供步骤 8 组合(经下方变量传递)。
-    startup_input_fingerprint = input_fp;
-  }
+  // ---- 2 pre-comm 门 + 规划模式共同化 + transport 装配 ----
+  const std::uint64_t startup_input_fingerprint = verify_startup_consensus(
+      circuit, options, info, selected_device, startup_error, device_error, env.digest);
 
-  // ---- 4 规划模式共同化:全自适应或全固定 ----
   bool adaptive_native = false;
 #if COMPQSIM_HAS_HIP
   adaptive_native = communication::allreduce_and(adaptive_local);
 #endif
 
-  // ---- 5 R>1:ensure_session_transport(唯一创建入口;估算已在 2b 前移)----
   if (R > 1) {
     runtime::SessionTransportRequest request;
     request.device_id = selected_device;
@@ -284,84 +415,15 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     runtime::ensure_session_transport(request);
   }
 
-  // ---- 6 规划(固定/自适应分支均为纯本地)+ structure 指纹 ----
+  // ---- 3 规划、容量协商与最终启动摘要校验 ----
   ExecutionPlan execution_plan;
   std::vector<pauli_orbit::Mask> orbit_masks;
   std::vector<StageProductPrior> product_priors;
   std::uint64_t structure_digest = 0;
   const auto check_plan = [&] {
-    const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, effective_circuit->num_qubits, execution_plan.config.block_qubits,
-        execution_plan.layout.num_blocks());
-    if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != "raw") {
-      orbit_masks = pauli_orbit::stage_masks(*effective_circuit, execution_plan);
-      product_priors = build_stage_product_priors(*effective_circuit, execution_plan);
-    } else {
-      product_priors.clear();
-    }
-#if COMPQSIM_HAS_HIP
-    if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
-      auto& manager = memory::MemoryManager::instance();
-      ContextMemorySnapshot snapshot;
-      snapshot.rank_count = static_cast<std::size_t>(R);
-      const std::uint64_t device_budget = options.device_memory_budget_mb
-          ? (std::uint64_t(options.device_memory_budget_mb) << 20)
-          : std::numeric_limits<std::uint64_t>::max();
-      // transport 占用已由 external 账本计入 device_occupied_bytes。
-      const auto occupied = manager.device_occupied_bytes(selected_device) -
-                            manager.reclaimable_bytes(selected_device);
-      snapshot.device_room_bytes =
-          device_budget > occupied ? device_budget - occupied : 0;
-      const std::uint64_t host_budget = options.host_memory_budget_mb
-          ? (std::uint64_t(options.host_memory_budget_mb) << 20)
-          : std::numeric_limits<std::uint64_t>::max();
-      const std::uint64_t host_used = manager.host_usage().occupied_bytes();
-      snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
-      ContextMemoryEstimate estimate = estimate_context_memory(
-          options, execution_plan, snapshot,
-          runtime_switches.norm_audit && options.codec == "native");
-      if (options.host_memory_budget_mb != 0 &&
-          estimate.device_bytes <= snapshot.device_room_bytes &&
-          estimate.host_bytes <= snapshot.host_room_bytes) {
-        // 首选上下文是否被闲置 staging 挤窄:与"释放后"余量对照估算,
-        // 只有估算确实变大时才真实释放并采用新余量。
-        const auto* transport = communication::detail::session_bulk_transport();
-        const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
-        if (staging > 0 && transport != nullptr && !transport->exclusive_held()) {
-          ContextMemorySnapshot relaxed = snapshot;
-          const std::uint64_t base = host_used > staging ? host_used - staging : 0;
-          relaxed.host_room_bytes = host_budget > base ? host_budget - base : 0;
-          const ContextMemoryEstimate relaxed_estimate = estimate_context_memory(
-              options, execution_plan, relaxed,
-              runtime_switches.norm_audit && options.codec == "native");
-          if ((relaxed_estimate.host_bytes > estimate.host_bytes ||
-               relaxed_estimate.device_bytes > estimate.device_bytes) &&
-              relaxed_estimate.device_bytes <= relaxed.device_room_bytes &&
-              relaxed_estimate.host_bytes <= relaxed.host_room_bytes &&
-              runtime::release_idle_staging()) {
-            snapshot = relaxed;
-            estimate = relaxed_estimate;
-          }
-        }
-      } else if (options.host_memory_budget_mb != 0 &&
-                 estimate.host_bytes > snapshot.host_room_bytes) {
-        // 当前余量连最小上下文都放不下:以待分配需求为压力口径回收再重估。
-        if (runtime::reclaim_host_pressure(options, estimate.host_bytes) > 0) {
-          const std::uint64_t used_now = manager.host_usage().occupied_bytes();
-          snapshot.host_room_bytes = host_budget > used_now ? host_budget - used_now : 0;
-          estimate = estimate_context_memory(options, execution_plan, snapshot,
-                                             runtime_switches.norm_audit &&
-                                                 options.codec == "native");
-        }
-      }
-      if (estimate.device_bytes > snapshot.device_room_bytes ||
-          estimate.host_bytes > snapshot.host_room_bytes)
-        throw UniformConfigError(
-            "execution context memory demand exceeds the configured budget");
-    }
-#endif
-    structure_digest = plan_structure_fingerprint(execution_plan);
+    structure_digest = validate_plan_and_budget(
+        *effective_circuit, execution_plan, options, runtime_switches,
+        R, selected_device, orbit_masks, product_priors);
   };
 #if COMPQSIM_HAS_HIP
   std::optional<NativePlanLimits> limits;
@@ -376,7 +438,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         limits->inter_node_exchange_multiplier = 4.;
       }
     } catch (const std::exception& e) {
-      // 规划错误到达共同错误票(步骤 7),不提前抛出/中止。
       startup_error = e.what();
     }
   } else
@@ -391,7 +452,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
   }
 
-  // ---- 7 容量协商 + 错误汇聚(保留既有职责,不以摘要替代)----
   {
     constexpr auto none = std::numeric_limits<std::uint64_t>::max();
     const auto rank = static_cast<std::uint64_t>(info.rank);
@@ -433,7 +493,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
   }
 
-  // ---- 8 最终 startup_digest = combine(input, structure) MIN/MAX ----
   {
     const std::uint64_t startup_digest =
         startup_digest_of(startup_input_fingerprint, structure_digest);
@@ -445,8 +504,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           "hints file content, circuit, plan and admission participation must be identical)");
   }
 
+  // ---- 4 执行区与结果归约 ----
   try {
-    // ---- 执行区----
     Options effective = options;
     effective.device_id = selected_device;
 #if COMPQSIM_HAS_HIP
@@ -454,7 +513,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 #endif
 
     if constexpr (kContractChecks) {
-      // executor 策略跨 rank 一致性(MIN==MAX,协调后一致报错)。
       const std::uint64_t policy_code = static_cast<std::uint64_t>(executor_policy);
       const std::uint64_t policy_min = communication::allreduce_min_u64(policy_code);
       const std::uint64_t policy_max = communication::allreduce_max_u64(policy_code);
@@ -486,14 +544,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
     memory::MemoryManager::instance().reset_host_transient_peak();
     CompressedState state(execution_plan.layout, info.rank, R, run_id);
-    // 初始化按实际待分配需求在预算门触发回收(见 runtime.hpp 注入契约):
-    // 非 Raw 零块与 Device 落点不按全 Raw 容量预估,避免过度释放 staging。
     const HostPressureReclaim reclaim_fn = runtime::reclaim_host_pressure;
     initialize_state(state, effective, *context, &reclaim_fn);
     runtime::reclaim_host_pressure(effective);
     check_host_budget(effective, 0, 0);
 
-    // 唯一生产交换:RCCL 波次经会话 transport(size==1 无 transport)。
     communication::RcclExchangeConfig exchange_cfg;
     exchange_cfg.device_id = effective.device_id;
     exchange_cfg.device_memory_budget_mb = effective.device_memory_budget_mb;
@@ -511,43 +566,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         stage_capture_user, /*freshly_initialized=*/true);
 
     RunStats merged = context->stats();
-    merged.group_qubit_limit = execution_plan.config.group_qubits;
-    merged.performance_collected = kProfiling;
-    if (compression::is_lossy_representation(
-            compression::representation_for_options_codec(effective.codec))) {
-      constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);
-      constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
-      std::uint64_t counts[kDirect + kHits];
-      for (std::size_t i = 0; i < kDirect; ++i) counts[i] = merged.*(kLossySummedStats[i]);
-      for (std::size_t i = 0; i < kHits; ++i)
-        counts[kDirect + i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
-      communication::allreduce_sum_u64_span(counts, kDirect + kHits);
-      for (std::size_t i = 0; i < kDirect; ++i) merged.*(kLossySummedStats[i]) = counts[i];
-      for (std::size_t i = 0; i < kHits; ++i)
-        merged.gate_plan_hits.*(kGatePlanHitFields[i]) = counts[kDirect + i];
-      constexpr std::size_t kTimes = sizeof(kLossyMaxTimings) / sizeof(kLossyMaxTimings[0]);
-      double times[kTimes + 2];
-      for (std::size_t i = 0; i < kTimes; ++i) times[i] = merged.*(kLossyMaxTimings[i]);
-      times[kTimes] = double(merged.native_batch_capacity_blocks);
-      times[kTimes + 1] = double(merged.native_max_submitted_batch_blocks);
-      communication::allreduce_max_f64_span(times, kTimes + 2);
-      for (std::size_t i = 0; i < kTimes; ++i) merged.*(kLossyMaxTimings[i]) = times[i];
-      merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
-      merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
-    } else {
-      constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
-      std::uint64_t hits[kHits];
-      for (std::size_t i = 0; i < kHits; ++i)
-        hits[i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
-      communication::allreduce_sum_u64_span(hits, kHits);
-      for (std::size_t i = 0; i < kHits; ++i)
-        merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
-    }
-    if constexpr (kProfiling) {
-      merged.host_peak_transient_bytes =
-          memory::MemoryManager::instance().host_transient_peak();
-      reduce_global_stats(merged);
-    }
+    reduce_run_stats(merged, effective, execution_plan);
 
     const double output_phase = common_phase == std::complex<double>(1., 0.)
                                     ? circuit.global_phase

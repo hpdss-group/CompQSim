@@ -148,7 +148,7 @@ TEST_CASE("generation exhaustion at release retires the slot and reclaim frees i
   auto& mgr = mem::MemoryManager::instance();
   constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
   const BufferHandle a = mgr.allocate_payload(64);
-  mgr.debug_force_generation(a, kMax);
+  compqsim::memory::MemoryManagerTestAccess::force_generation(mgr, a, kMax);
   BufferHandle forged = a;
   forged.generation = kMax;
   mgr.release_payload(forged);  // 归还递增耗尽 → 槽退役进回收表(generation=0)
@@ -172,7 +172,7 @@ TEST_CASE("generation exhaustion at lease retires the slot and reclaim frees it"
   auto& mgr = mem::MemoryManager::instance();
   constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
   const BufferHandle a = mgr.allocate_payload(64);
-  mgr.debug_force_generation(a, kMax - 1);
+  compqsim::memory::MemoryManagerTestAccess::force_generation(mgr, a, kMax - 1);
   BufferHandle forged = a;
   forged.generation = kMax - 1;
   mgr.release_payload(forged);  // 递增至 MAX 成功入空闲表
@@ -469,10 +469,10 @@ TEST_CASE("external device ledger allocation failures leave summary and detail c
   CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
 
   // Fail the summary-map allocation on a fresh device.
-  mgr.debug_fail_external_device_ledger_allocation_for_test(0);
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, 0);
   CHECK_THROWS_AS(mgr.note_external_device_usage(kSummaryDev, "key:sum", 4096),
                   std::bad_alloc);
-  mgr.debug_fail_external_device_ledger_allocation_for_test(-1);
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, -1);
   CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
   mgr.note_external_device_usage(kSummaryDev, "key:sum", 4096);
   CHECK(mgr.device_occupied_bytes(kSummaryDev) == 4096);
@@ -480,10 +480,10 @@ TEST_CASE("external device ledger allocation failures leave summary and detail c
   CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
 
   // Fail the detail-map allocation after the summary entry was created.
-  mgr.debug_fail_external_device_ledger_allocation_for_test(1);
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, 1);
   CHECK_THROWS_AS(mgr.note_external_device_usage(kDetailDev, "key:detail", 4096),
                   std::bad_alloc);
-  mgr.debug_fail_external_device_ledger_allocation_for_test(-1);
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, -1);
   CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
   mgr.note_external_device_usage(kDetailDev, "key:detail", 8192);
   CHECK(mgr.device_occupied_bytes(kDetailDev) == 8192);

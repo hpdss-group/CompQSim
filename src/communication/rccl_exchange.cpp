@@ -675,48 +675,19 @@ std::uint64_t RcclBlockExchange::waves_submitted() const {
   return state_->transport != nullptr ? state_->transport->counters().waves : 0;
 }
 
-ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound) {
-  State& st = *state_;
-  if (st.op_open) throw_rccl("second begin while an operation is pending");
-  if (st.poisoned) throw_rccl("exchange poisoned by an abandoned operation");
-  std::unique_ptr<RcclOp> op;
+namespace {
+
+void build_outbound_edges(int rank, int size, std::uint64_t seq,
+                          std::vector<OutboundBlocks>& outbound,
+                          std::vector<OutEdge>& out_edges,
+                          PrepareError& prep_error) {
+  // 纯本地分组与目录编码:可恢复错误只记录票面,随后仍以空目录参与同一轮 NBX,
+  // 失败最终在 W 投票中全体一致拒绝。
   try {
-    op = std::make_unique<RcclOp>();
-  } catch (const std::bad_alloc&) {
-    // 尚未进入任何协议:单 rank 保留本地异常,多 rank 无法安全跳过后续
-    // 集体调用,直接作业级终止(与 NBX 资源失败同一边界)。
-    if (size_ > 1) {
-      std::fprintf(stderr,
-                   "compqsim: rccl exchange rank %d: operation allocation failed "
-                   "(job abort 42)\n",
-                   rank_);
-      std::fflush(stderr);
-      session_abort(42);
-    }
-    throw;
-  }
-  op->owner = &st;
-  // 独占租约先行(轮次登记之前):第二个操作在同一 transport 上 begin
-  // 直接失败,不登记轮次、不触碰在途数据。
-  if (st.transport != nullptr) {
-    op->lease_.emplace(*st.transport);
-  }
-  detail::note_exchange_round_open();
-  op->round_open = true;
-  op->seq = st.round_seq;
-  st.op_open = true;
-  const std::uint64_t seq = st.round_seq;
-  PrepareError prep_error;
-  const auto set_error = [&prep_error](const char* what) { prep_error.set(what); };
-  try {
-   // ---- 阶段 1:本地分组 + 目录编码(纯本地;失败清空发送目录) ----
-   // 本阶段不触碰集体通道:可恢复错误只记录票面,随后仍以空目录参与同一
-   // 轮 NBX,失败最终在 W 投票中全体一致拒绝(审阅 P0-2)。
-   try {
     std::map<int, std::vector<const compression::CompressedBlock*>> per_dst;
     for (auto& out : outbound) {
-      if (out.dst < 0 || out.dst >= size_) {
-        set_error("outbound dst out of range");
+      if (out.dst < 0 || out.dst >= size) {
+        prep_error.set("outbound dst out of range");
         continue;
       }
       auto& blocks = per_dst[out.dst];
@@ -726,7 +697,7 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
       bool has_null = false;
       for (const auto* block : blocks) has_null = has_null || block == nullptr;
       if (has_null) {
-        set_error("null block for dst");
+        prep_error.set("null block for dst");
         blocks.clear();
         continue;
       }
@@ -735,7 +706,7 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
                    const compression::CompressedBlock* b) { return a->id < b->id; });
       for (std::size_t i = 1; i < blocks.size(); ++i) {
         if (blocks[i - 1]->id == blocks[i]->id) {
-          set_error("duplicate block id for dst");
+          prep_error.set("duplicate block id for dst");
           blocks.clear();
           break;
         }
@@ -743,9 +714,9 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
       if (blocks.empty()) continue;
       OutEdge edge;
       edge.dst = dst;
-      edge.self = dst == rank_;
+      edge.self = dst == rank;
       try {
-        edge.directory = encode_directory(rank_, dst, seq, blocks);
+        edge.directory = encode_directory(rank, dst, seq, blocks);
       } catch (const std::exception& e) {
         prep_error.set(e);
         continue;
@@ -760,226 +731,272 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
         edge.entries.push_back(std::move(entry));
       }
       edge.total = off;
-      op->out_edges.push_back(std::move(edge));
+      out_edges.push_back(std::move(edge));
     }
-   } catch (const std::exception& e) {
-     prep_error.set(e);
-   }
-   if (prep_error.has) {
-     op->out_edges.clear();  // 不发送半套/无效目录;对端经投票统一清理
-   }
-   // ---- 阶段 2a:目录发送 → NBX(全体必须进入同一轮集体) ----
-   std::vector<std::pair<int, std::vector<std::byte>>> received;
-   if (size_ > 1) {
-      std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
+  } catch (const std::exception& e) {
+    prep_error.set(e);
+  }
+  if (prep_error.has) {
+    out_edges.clear();  // 不发送半套/无效目录;对端经投票统一清理
+  }
+}
+
+std::vector<std::pair<int, std::vector<std::byte>>> exchange_remote_directories(
+    RcclOp& op, int size, PrepareError& prep_error) {
+  std::vector<std::pair<int, std::vector<std::byte>>> received;
+  if (size <= 1) return received;
+  std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
+  try {
+    for (auto& edge : op.out_edges) {
+      if (!edge.self) outgoing.emplace_back(edge.dst, std::move(edge.directory));
+    }
+  } catch (const std::exception& e) {
+    // 发送列表构建失败时仍以空目录参与同一轮 NBX，随后统一报告错误。
+    prep_error.set(e);
+    outgoing.clear();
+  }
+  try {
+    received = exchange_bytes_sparse(outgoing);
+  } catch (const std::exception& e) {
+    // 无法安全完成 NBX 的资源错误:跳过该集体会让对端永久等待,只允许作业级终止。
+    op.fail_job(e.what() != nullptr ? e.what() : "directory exchange failed");
+  }
+  return received;
+}
+
+void allocate_inbound_landings(RcclOp& op, PrepareError& prep_error) {
+  const auto& st = *op.owner;
+  DeviceLandingBatch landings(*st.port, st.cfg.device_id, st.cfg.device_memory_budget_mb);
+  const bool device = st.cfg.device_id >= 0 && st.port->device_attached(st.cfg.device_id);
+  if (device && !st.cfg.device_memory_budget_mb) {
+    for (const auto& in : op.in_edges) {
+      if (in.self) continue;
+      for (const auto& entry : in.entries) landings.count(entry.meta.payload_len);
+    }
+  }
+  for (auto& in : op.in_edges) {
+    for (auto& entry : in.entries) {
       try {
-        for (auto& edge : op->out_edges) {
-          if (!edge.self) outgoing.emplace_back(edge.dst, std::move(edge.directory));
+        if (entry.meta.payload_len == 0) {
+          entry.landing = kNullBuffer;  // Zero/Alias:仅信封,无载荷租约
+        } else if (device) {
+          entry.landing = landings.allocate(entry.meta.payload_len, in.self);
+          if (entry.landing.null()) {
+            entry.landing = st.port->allocate_host_payload(entry.meta.payload_len);
+          }
+        } else {
+          entry.landing = st.port->allocate_host_payload(entry.meta.payload_len);
         }
       } catch (const std::exception& e) {
-        // 发送列表构建失败时仍以空目录参与同一轮 NBX，随后统一报告错误。
         prep_error.set(e);
-        outgoing.clear();
+        return;
       }
-      try {
-        received = exchange_bytes_sparse(outgoing);
-      } catch (const std::exception& e) {
-        // 无法安全完成 NBX 的资源错误:跳过该集体再执行另一项集体会让
-        // 对端永久等待,因此只允许作业级终止。诊断不做任何动态拼接。
-        op->fail_job(e.what() != nullptr ? e.what() : "directory exchange failed");
+    }
+  }
+}
+
+void prepare_round_staging(RcclOp& op, PrepareError& prep_error) {
+  const auto& st = *op.owner;
+  if (st.transport == nullptr) return;
+  // 按实际搬运方向计价:纯 Device 交换不需要 pinned staging;自边跨层同样需要。
+  // 容量只在此处(投票前)申请或扩容,传输阶段不再分配。
+  const std::uint64_t host_bytes = op.host_staging_bytes();
+  const std::uint64_t in_use = st.transport->staging_in_use();
+  const std::uint64_t needed = std::min(kStagingCapBytes, host_bytes);
+  std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
+  if (st.cfg.host_memory_budget_mb != 0) {
+    const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
+    const auto compute_limit = [&] {
+      const std::uint64_t occupied = st.port->host_occupied_bytes();
+      if (st.transport == detail::session_bulk_transport() && in_use > occupied) {
+        op.fail_job("pinned staging exceeds host ledger (invariant violated)");
       }
-   }
-   // ---- 阶段 2b/3:解码 + 自边 + 落点/租约/staging ----
-   // NBX 之后的任何本地异常仍须汇入 W 票,不得跳过集体投票。
-   try {
-      if (size_ > 1) {
-        std::sort(received.begin(), received.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (auto& [src, frame] : received) {
-          InEdge in;
-          in.src = src;
-          in.self = src == rank_;
-          try {
-            auto dir = decode_directory(frame.data(), frame.size(), src, rank_, seq);
-            in.total = dir.total_bytes;
-            for (auto& dir_entry : dir.entries) {
-              InEntry entry;
-              entry.id = dir_entry.id;
-              entry.meta = dir_entry.meta;
-              in.entries.push_back(entry);
-            }
-          } catch (const std::exception& e) {
-            prep_error.set(e);
-            continue;
-          }
-          op->in_edges.push_back(std::move(in));
-        }
-      }
-      // 自边入边(本地目录同源)。
-      for (const auto& edge : op->out_edges) {
-        if (!edge.self) continue;
+      return bulk::staging_limit(budget, occupied, in_use, 0);
+    };
+    max_total = compute_limit();
+    if (needed > 0 && max_total < needed && st.port->reclaim_host_idle() > 0) {
+      max_total = compute_limit();
+    }
+  }
+  if (needed > 0 || (st.cfg.host_memory_budget_mb != 0 && in_use > max_total)) {
+    std::uint64_t granted = 0;
+    try {
+      granted = st.transport->prepare_staging(needed, max_total);
+    } catch (const bulk::StagingUnavailable&) {
+      granted = 0;
+    } catch (const std::exception& e) {
+      // HIP/账本/状态不变量等致命准备错误不得降级为可恢复票。
+      op.fail_job(e.what() != nullptr ? e.what() : "pinned staging preparation failed");
+    }
+    if (granted == 0 && needed > 0) prep_error.set("pinned staging unavailable");
+  }
+}
+
+void prepare_inbound_and_resources(
+    RcclOp& op, int rank, int size, std::uint64_t seq,
+    std::vector<std::pair<int, std::vector<std::byte>>>& received,
+    PrepareError& prep_error) {
+  const auto& st = *op.owner;
+  // NBX 之后的任何本地异常仍须汇入 W 票,不得跳过集体投票。
+  try {
+    if (size > 1) {
+      std::sort(received.begin(), received.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (auto& [src, frame] : received) {
         InEdge in;
-        in.src = rank_;
-        in.self = true;
-        in.total = edge.total;
-        for (const auto& oe : edge.entries) {
-          InEntry entry;
-          entry.id = oe.id;
-          entry.meta = oe.meta;
-          in.entries.push_back(entry);
-        }
-        op->in_edges.push_back(std::move(in));
-      }
-      std::sort(op->in_edges.begin(), op->in_edges.end(),
-                [](const InEdge& a, const InEdge& b) { return a.src < b.src; });
-      if (!prep_error.has) {
-        DeviceLandingBatch landings(*st.port, st.cfg.device_id, st.cfg.device_memory_budget_mb);
-        const bool device = st.cfg.device_id >= 0 && st.port->device_attached(st.cfg.device_id);
-        if (device && !st.cfg.device_memory_budget_mb) {
-          for (const auto& in : op->in_edges) {
-            if (in.self) continue;
-            for (const auto& entry : in.entries) landings.count(entry.meta.payload_len);
-          }
-        }
-        for (auto& in : op->in_edges) {
-          for (auto& entry : in.entries) {
-            try {
-              if (entry.meta.payload_len == 0) {
-                entry.landing = kNullBuffer;  // Zero/Alias:仅信封,无载荷租约
-              } else if (device) {
-                entry.landing = landings.allocate(entry.meta.payload_len, in.self);
-                if (entry.landing.null()) {
-                  entry.landing = st.port->allocate_host_payload(entry.meta.payload_len);
-                }
-              } else {
-                entry.landing = st.port->allocate_host_payload(entry.meta.payload_len);
-              }
-            } catch (const std::exception& e) {
-              prep_error.set(e);
-              break;
-            }
-          }
-          if (prep_error.has) break;
-        }
-      }
-      if (!prep_error.has) {
-        std::vector<BufferHandle> handles;
-        for (const auto& edge : op->out_edges) {
-          for (const auto& entry : edge.entries) {
-            if (entry.meta.payload_len > 0) handles.push_back(entry.payload);
-          }
-        }
+        in.src = src;
+        in.self = src == rank;
         try {
-          op->leases = ReadLeaseSet(st.port, std::move(handles));
+          auto dir = decode_directory(frame.data(), frame.size(), src, rank, seq);
+          in.total = dir.total_bytes;
+          for (auto& dir_entry : dir.entries) {
+            InEntry entry;
+            entry.id = dir_entry.id;
+            entry.meta = dir_entry.meta;
+            in.entries.push_back(entry);
+          }
         } catch (const std::exception& e) {
           prep_error.set(e);
+          continue;
+        }
+        op.in_edges.push_back(std::move(in));
+      }
+    }
+    for (const auto& edge : op.out_edges) {
+      if (!edge.self) continue;
+      InEdge in;
+      in.src = rank;
+      in.self = true;
+      in.total = edge.total;
+      for (const auto& oe : edge.entries) {
+        InEntry entry;
+        entry.id = oe.id;
+        entry.meta = oe.meta;
+        in.entries.push_back(entry);
+      }
+      op.in_edges.push_back(std::move(in));
+    }
+    std::sort(op.in_edges.begin(), op.in_edges.end(),
+              [](const InEdge& a, const InEdge& b) { return a.src < b.src; });
+    if (!prep_error.has) allocate_inbound_landings(op, prep_error);
+    if (!prep_error.has) {
+      std::vector<BufferHandle> handles;
+      for (const auto& edge : op.out_edges) {
+        for (const auto& entry : edge.entries) {
+          if (entry.meta.payload_len > 0) handles.push_back(entry.payload);
         }
       }
-      if (!prep_error.has && st.transport != nullptr) {
-        // 按实际搬运方向计价:纯 Device 交换不需要 pinned staging;自边的
-        // 跨层(Host↔Device)同样需要。容量只在此处(投票前)申请或扩容,
-        // 传输阶段不再分配(审阅 P1-3/P1-4)。
-        const std::uint64_t host_bytes = op->host_staging_bytes();
-        const std::uint64_t in_use = st.transport->staging_in_use();
-        const std::uint64_t needed = std::min(kStagingCapBytes, host_bytes);
-        std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
-        if (st.cfg.host_memory_budget_mb != 0) {
-          const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
-          std::uint64_t occupied = st.port->host_occupied_bytes();
-          // 会话 transport 的 staging 必已登记入账:现存容量超过总占用是
-          // 账本不变量破坏,致命错误而非容量不足(直接测试 transport 无登记
-          // 回调,不在此列)。
-          if (st.transport == detail::session_bulk_transport() && in_use > occupied) {
-            op->fail_job("pinned staging exceeds host ledger (invariant violated)");
-          }
-          max_total = bulk::staging_limit(budget, occupied, in_use, 0);
-          if (needed > 0 && max_total < needed && st.port->reclaim_host_idle() > 0) {
-            occupied = st.port->host_occupied_bytes();
-            if (st.transport == detail::session_bulk_transport() && in_use > occupied) {
-              op->fail_job("pinned staging exceeds host ledger (invariant violated)");
-            }
-            max_total = bulk::staging_limit(budget, occupied, in_use, 0);
-          }
-        }
-        // 本轮无 Host 搬运但存在预算且超额时也要收缩闲置 staging(跨 run 恢复);
-        // 容量足够则原样复用,不释放、不重申请。
-        if (needed > 0 || (st.cfg.host_memory_budget_mb != 0 && in_use > max_total)) {
-          std::uint64_t granted = 0;
-          try {
-            granted = st.transport->prepare_staging(needed, max_total);
-          } catch (const bulk::StagingUnavailable&) {
-            granted = 0;
-          } catch (const std::exception& e) {
-            // HIP/账本/状态不变量等致命准备错误不得降级为可恢复票。
-            op->fail_job(e.what() != nullptr ? e.what() : "pinned staging preparation failed");
-          }
-          if (granted == 0 && needed > 0) set_error("pinned staging unavailable");
-        }
-      }
-      if (!prep_error.has) {
-        // WavePlan 与结果容器在 W 前按已知上界预留:提交后不再分配。
-        std::uint64_t remote_out = 0, remote_in = 0, in_entries = 0;
-        for (const auto& edge : op->out_edges) {
-          if (!edge.self) ++remote_out;
-        }
-        for (const auto& edge : op->in_edges) {
-          if (!edge.self) ++remote_in;
-          in_entries += edge.entries.size();
-        }
-        op->plan.sends.reserve(static_cast<std::size_t>(remote_out));
-        op->plan.recvs.reserve(static_cast<std::size_t>(remote_in));
-        op->plan.recv_chunks.reserve(static_cast<std::size_t>(remote_in));
-        op->result_.reserve(static_cast<std::size_t>(in_entries));
-      }
-   } catch (const std::exception& e) {
-     // 准备阶段可恢复失败(分配/解码/校验/暂存)统一汇入 W 错误票。
-     prep_error.set(e);
-   }
-   // ---- W 协商票 ----
-    std::uint64_t waves = 0;
-    if (size_ > 1) {
-      std::uint64_t vote = kVoteErrorBit;
       try {
-        if (!prep_error.has) {
-          std::vector<std::uint64_t> out_lens, in_lens;
-          for (const auto& edge : op->out_edges) {
-            if (!edge.self) out_lens.push_back(edge.total);
-          }
-          for (const auto& in : op->in_edges) {
-            if (!in.self) in_lens.push_back(in.total);
-          }
-          const auto local_waves =
-              minimum_waves(out_lens.data(), out_lens.size(), in_lens.data(),
-                            in_lens.size(), st.transport->arena_capacity());
-          if (local_waves) {
-            vote = *local_waves;
-          } else {
-            set_error("wave count exceeds kMaxWaves for arena capacity");
-          }
-        }
+        op.leases = ReadLeaseSet(st.port, std::move(handles));
       } catch (const std::exception& e) {
-        // 本地票面准备失败也必须进入同一轮归约。
         prep_error.set(e);
       }
-      const std::uint64_t agreed = allreduce_max_u64(vote);
-      if (agreed & kVoteErrorBit) {
-        op->cleanup_prepare();
-        op->finished = true;
-        op->close_round();
-        throw_rccl(prep_error.has ? std::string("prepare failed: ") + prep_error.str()
-                                  : std::string("prepare failed: peer failure"));
+    }
+    if (!prep_error.has) prepare_round_staging(op, prep_error);
+    if (!prep_error.has) {
+      // WavePlan 与结果容器在 W 前按已知上界预留:提交后不再分配。
+      std::uint64_t remote_out = 0, remote_in = 0, in_entries = 0;
+      for (const auto& edge : op.out_edges) {
+        if (!edge.self) ++remote_out;
       }
-      waves = agreed;
-      // W 成功即不可本地恢复:此后切片、gather、提交、scatter、event 的
-      // 任何真实故障都直接作业级终止。
-      op->committed = true;
-    } else if (prep_error.has) {
-      op->cleanup_prepare();
-      op->finished = true;
-      op->close_round();
+      for (const auto& edge : op.in_edges) {
+        if (!edge.self) ++remote_in;
+        in_entries += edge.entries.size();
+      }
+      op.plan.sends.reserve(static_cast<std::size_t>(remote_out));
+      op.plan.recvs.reserve(static_cast<std::size_t>(remote_in));
+      op.plan.recv_chunks.reserve(static_cast<std::size_t>(remote_in));
+      op.result_.reserve(static_cast<std::size_t>(in_entries));
+    }
+  } catch (const std::exception& e) {
+    // 准备阶段可恢复失败(分配/解码/校验/暂存)统一汇入 W 错误票。
+    prep_error.set(e);
+  }
+}
+
+std::uint64_t negotiate_wave_count(RcclOp& op, int size, PrepareError& prep_error) {
+  const auto& st = *op.owner;
+  if (size <= 1) {
+    if (prep_error.has) {
+      op.cleanup_prepare();
+      op.finished = true;
+      op.close_round();
       throw_rccl(std::string("prepare failed: ") + prep_error.str());
     }
-    // ---- 切片器与首波提交 ----
+    return 0;
+  }
+  std::uint64_t vote = kVoteErrorBit;
+  try {
+    if (!prep_error.has) {
+      std::vector<std::uint64_t> out_lens, in_lens;
+      for (const auto& edge : op.out_edges) {
+        if (!edge.self) out_lens.push_back(edge.total);
+      }
+      for (const auto& in : op.in_edges) {
+        if (!in.self) in_lens.push_back(in.total);
+      }
+      const auto local_waves =
+          minimum_waves(out_lens.data(), out_lens.size(), in_lens.data(),
+                        in_lens.size(), st.transport->arena_capacity());
+      if (local_waves) {
+        vote = *local_waves;
+      } else {
+        prep_error.set("wave count exceeds kMaxWaves for arena capacity");
+      }
+    }
+  } catch (const std::exception& e) {
+    // 本地票面准备失败也必须进入同一轮归约。
+    prep_error.set(e);
+  }
+  const std::uint64_t agreed = allreduce_max_u64(vote);
+  if (agreed & kVoteErrorBit) {
+    op.cleanup_prepare();
+    op.finished = true;
+    op.close_round();
+    throw_rccl(prep_error.has ? std::string("prepare failed: ") + prep_error.str()
+                              : std::string("prepare failed: peer failure"));
+  }
+  // W 成功即不可本地恢复:此后切片、gather、提交、scatter、event 的任何真实故障都直接作业级终止。
+  op.committed = true;
+  return agreed;
+}
+
+}  // namespace
+
+ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound) {
+  State& st = *state_;
+  if (st.op_open) throw_rccl("second begin while an operation is pending");
+  if (st.poisoned) throw_rccl("exchange poisoned by an abandoned operation");
+  std::unique_ptr<RcclOp> op;
+  try {
+    op = std::make_unique<RcclOp>();
+  } catch (const std::bad_alloc&) {
+    if (size_ > 1) {
+      std::fprintf(stderr,
+                   "compqsim: rccl exchange rank %d: operation allocation failed "
+                   "(job abort 42)\n",
+                   rank_);
+      std::fflush(stderr);
+      session_abort(42);
+    }
+    throw;
+  }
+  op->owner = &st;
+  // 独占租约先行(轮次登记之前):第二个操作在同一 transport 上 begin 直接失败。
+  if (st.transport != nullptr) {
+    op->lease_.emplace(*st.transport);
+  }
+  detail::note_exchange_round_open();
+  op->round_open = true;
+  op->seq = st.round_seq;
+  st.op_open = true;
+  const std::uint64_t seq = st.round_seq;
+  PrepareError prep_error;
+  try {
+    build_outbound_edges(rank_, size_, seq, outbound, op->out_edges, prep_error);
+    auto received = exchange_remote_directories(*op, size_, prep_error);
+    prepare_inbound_and_resources(*op, rank_, size_, seq, received, prep_error);
+    const std::uint64_t waves = negotiate_wave_count(*op, size_, prep_error);
     op->waves_total = waves;
     for (auto& edge : op->out_edges) {
       edge.slicer = make_wave_slicer(edge.total, waves == 0 ? 1 : waves);

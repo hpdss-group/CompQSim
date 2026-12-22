@@ -1247,12 +1247,6 @@ std::uint64_t MemoryManager::external_host_bytes() const {
   return external_host_total_;
 }
 
-std::uint64_t MemoryManager::external_device_value(int device_id,
-                                                   const std::string& key) const {
-  const auto it = external_device_.find(ExternalDeviceKeyLess::KeyView{device_id, key});
-  return it == external_device_.end() ? 0 : it->second;
-}
-
 bool MemoryManager::device_scratch_admits(int device_id, std::uint64_t device_growth,
                                           std::uint64_t host_growth,
                                           const ScratchBudget& budget) const {

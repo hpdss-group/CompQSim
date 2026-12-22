@@ -159,15 +159,7 @@ class MemoryManager {
   void release_read_lease(const BufferHandle& handle);
   std::uint64_t active_read_leases() const noexcept { return active_read_leases_; }
 
-  // 测试缝:直接改写槽位代次(代次耗尽分支覆盖);生产代码不得调用。
-  void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
-  // 测试缝:在下一次外部设备账本 map 分配点抛出 std::bad_alloc
-  //(0 = 汇总表,1 = 明细表;-1 关闭);生产代码不得调用。
-  void debug_fail_external_device_ledger_allocation_for_test(int step);
-  // 测试缝:注入 free 缓存时钟(免除单测真实 sleep 等待 TTL);
-  // 生产代码不得调用,安装后由调用方恢复默认时钟。
-  void install_clock_for_test(
-      std::function<std::chrono::steady_clock::time_point()> clock);
+  friend struct MemoryManagerTestAccess;
 
   // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
   // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记 +
@@ -389,7 +381,10 @@ class MemoryManager {
   BufferHandle borrow_device_slot(std::uint64_t capacity, int device_id,
                                   const DeviceUsage& usage);
   std::uint64_t allocator_pinned_host_bytes() const;
-  std::uint64_t external_device_value(int device_id, const std::string& key) const;
+  void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
+  void debug_fail_external_device_ledger_allocation_for_test(int step);
+  void install_clock_for_test(
+      std::function<std::chrono::steady_clock::time_point()> clock);
   BufferHandle activate(Slot& slot);
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id, std::size_t count = 1);
   std::uint64_t device_external_bytes(int device_id) const;
@@ -443,6 +438,22 @@ class MemoryManager {
   std::map<int, TierCounters> device_counters_;
   mutable std::map<int, std::uint64_t> device_total_cache_;
   mutable std::map<int, DeviceFreeSample> device_free_cache_;
+};
+
+// 测试专用访问器:仅限单测调用,避免将测试注入接口暴露在 MemoryManager 公开 API 中。
+struct MemoryManagerTestAccess {
+  static void force_generation(MemoryManager& mgr, const BufferHandle& handle,
+                               std::uint64_t generation) {
+    mgr.debug_force_generation(handle, generation);
+  }
+  static void fail_external_device_ledger_allocation(MemoryManager& mgr, int step) {
+    mgr.debug_fail_external_device_ledger_allocation_for_test(step);
+  }
+  static void install_clock(
+      MemoryManager& mgr,
+      std::function<std::chrono::steady_clock::time_point()> clock) {
+    mgr.install_clock_for_test(std::move(clock));
+  }
 };
 
 // ---- 测试夹具构造与块级只读访问 ----

@@ -63,6 +63,17 @@ void require_session(const char* where) {
   communication::session_abort(42);
 }
 
+template <typename Fn>
+auto run_collective_query(const char* where, Fn&& fn) -> decltype(fn()) {
+  try {
+    return fn();
+  } catch (const UniformConfigError&) {
+    throw;
+  } catch (const std::exception& e) {
+    abort_execution(where, e);
+  }
+}
+
 // 查询参数摘要(契约检查,正式构建不执行):
 // digest = FNV-1a(查询类型标签, run_id, 参数)。区分 amplitude(0) 与
 // probability(0),发现各 rank 查询不同次模拟的结果;Allreduce MIN==MAX
@@ -631,16 +642,12 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
   if (index >= dim) {
     throw_invalid("amplitude: index " + std::to_string(index) + " out of range");
   }
-  try {
+  return run_collective_query("amplitude", [&] {
     const auto* amps = impl_->block_amplitudes(block_of(index, layout));
     const Amplitude amp = promote(amps[local_of(index, layout)]);
     // global_phase 恰乘一次(概率与 Z 期望不受影响,不走此路径)。
     return amp * std::polar(1.0, impl_->global_phase);
-  } catch (const UniformConfigError&) {
-    throw;
-  } catch (const std::exception& e) {
-    abort_execution("amplitude", e);
-  }
+  });
 }
 
 std::vector<std::complex<double>> SimulationResult::amplitudes(
@@ -667,7 +674,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       throw_invalid("amplitudes: index " + std::to_string(index) + " out of range");
     }
   }
-  try {
+  return run_collective_query("amplitudes", [&] {
     // The indices are already range-checked, so the block id is a plain shift.
     // Requests that already arrive in ascending block order need neither a
     // position array nor a sort; unordered requests use a counting pass when
@@ -813,11 +820,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       }
     }
     return out;
-  } catch (const UniformConfigError&) {
-    throw;
-  } catch (const std::exception& e) {
-    abort_execution("amplitudes", e);
-  }
+  });
 }
 
 double SimulationResult::probability(std::uint64_t index) {
@@ -835,15 +838,11 @@ double SimulationResult::probability(std::uint64_t index) {
   if (index >= dim) {
     throw_invalid("probability: index " + std::to_string(index) + " out of range");
   }
-  try {
+  return run_collective_query("probability", [&] {
     // 概率不受 global_phase 影响:直接取块(不经相位乘法路径)。
     const auto* amps = impl_->block_amplitudes(block_of(index, layout));
     return std::norm(promote(amps[local_of(index, layout)]));
-  } catch (const UniformConfigError&) {
-    throw;
-  } catch (const std::exception& e) {
-    abort_execution("probability", e);
-  }
+  });
 }
 
 double SimulationResult::norm() {
@@ -855,7 +854,7 @@ double SimulationResult::norm() {
     Fnv1a args;  // 无参数:digest 仍覆盖类型与结果身份
     verify_query_consistent("norm", impl_->run_id, args.state);
   }
-  try {
+  return run_collective_query("norm", [&] {
     // 流式:每块全局恰被一个持有者归约(发布/撤销不变量保证;不经单块
     // 缓存)。共享访问骨架负责跳过远端 alias 与 Zero,并按需预约。
     double partial = 0.0;
@@ -870,11 +869,7 @@ double SimulationResult::norm() {
         });
     // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
     return std::sqrt(communication::allreduce_sum_f64(partial));
-  } catch (const UniformConfigError&) {
-    throw;
-  } catch (const std::exception& e) {
-    abort_execution("norm", e);
-  }
+  });
 }
 
 double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits) {
@@ -907,7 +902,7 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   }
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 
-  try {
+  return run_collective_query("z_expectation", [&] {
     double partial = 0.0;
     // 块内低位变化、高位恒定:块基址贡献固定符号因子(mask & base 天然
     // 只剩高位)。共享访问骨架保持 for_each_held 顺序,局部累加次序不变。
@@ -937,11 +932,7 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
           }
         });
     return communication::allreduce_sum_f64(partial);
-  } catch (const UniformConfigError&) {
-    throw;
-  } catch (const std::exception& e) {
-    abort_execution("z_expectation", e);
-  }
+  });
 }
 
 const RunStats& SimulationResult::stats() const {
@@ -969,7 +960,7 @@ StorageSummary SimulationResult::storage_summary() const {
       layout.num_blocks() > max / (layout.block_bytes() + max_header)) {
     throw_invalid("storage_summary: state byte count exceeds uint64 range");
   }
-  try {
+  return run_collective_query("storage_summary", [&]() -> StorageSummary {
     std::uint64_t counts[10]{};
     const auto add = [max](std::uint64_t& dst, std::uint64_t value) {
       if (value > max - dst) throw std::overflow_error("storage summary overflow");
@@ -1006,11 +997,7 @@ StorageSummary SimulationResult::storage_summary() const {
     return {counts[0], counts[1], counts[2], counts[3], counts[4],
             counts[5], counts[6], counts[7], counts[8], counts[9],
             metadata_bytes, impl_->state.reconstruction_gain()};
-  } catch (const UniformConfigError&) {
-    throw;
-  } catch (const std::exception& e) {
-    abort_execution("storage_summary", e);
-  }
+  });
 }
 
 }  // namespace compqsim

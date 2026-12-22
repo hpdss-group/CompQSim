@@ -211,6 +211,35 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     device_error = e.what();
   }
 
+  // ---- 2b 最小计划估算(HIP+R>1;失败汇入 3a 错误票,绝不以 0 预留建 transport)----
+  std::uint64_t transport_fixed_context = 0;
+  std::uint64_t transport_min_workspace = 0;
+#if COMPQSIM_HAS_HIP
+  if (R > 1 && startup_error.empty() && device_error.empty()) {
+    try {
+      const PlanConfig resolved = resolve_plan_config(options, circuit.num_qubits);
+      ExecutionPlan minimal;
+      minimal.config.block_qubits = resolved.block_qubits;
+      minimal.config.group_qubits = resolved.block_qubits;
+      minimal.layout = StateLayout(circuit.num_qubits, resolved.block_qubits);
+      ContextMemorySnapshot snapshot;
+      snapshot.rank_count = static_cast<std::size_t>(R);
+      Options local_options = options;
+      local_options.device_id = selected_device;
+      const auto estimate = estimate_context_memory(local_options, minimal, snapshot, false);
+      const std::uint64_t workspace_min =
+          std::uint64_t{1} << resolved.block_qubits;
+      transport_min_workspace = workspace_min * sizeof(float) * 2;
+      transport_fixed_context =
+          estimate.device_bytes > transport_min_workspace
+              ? estimate.device_bytes - transport_min_workspace
+              : 0;
+    } catch (const std::exception& e) {
+      startup_error = e.what();
+    }
+  }
+#endif
+
   // ---- 3 pre-comm 门(全部全体一致集合调用)----
   std::uint64_t startup_input_fingerprint = 0;
   {
@@ -259,38 +288,12 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   adaptive_native = communication::allreduce_and(adaptive_local);
 #endif
 
-  // ---- 5 R>1:ensure_session_transport(唯一创建入口)----
-  std::uint64_t transport_fixed_context = 0;
-  std::uint64_t transport_min_workspace = 0;
+  // ---- 5 R>1:ensure_session_transport(唯一创建入口;估算已在 2b 前移)----
   if (R > 1) {
     runtime::SessionTransportRequest request;
     request.device_id = selected_device;
     request.device_memory_budget_mb = options.device_memory_budget_mb;
     request.host_memory_budget_mb = options.host_memory_budget_mb;
-#if COMPQSIM_HAS_HIP
-    // 最小估算仅 HIP 路径有意义(HIP-less 无真实 transport,estimate 符号
-    // 不得被本 TU 引用以免与测试替身重复定义);估算失败汇入启动错误票
-    // (步骤 7 全体一致拒绝),不以零预留静默放行。
-    try {
-      const PlanConfig resolved = resolve_plan_config(options, circuit.num_qubits);
-      ExecutionPlan minimal;
-      minimal.config.block_qubits = resolved.block_qubits;
-      minimal.config.group_qubits = resolved.block_qubits;
-      minimal.layout = StateLayout(circuit.num_qubits, resolved.block_qubits);
-      ContextMemorySnapshot snapshot;
-      snapshot.rank_count = static_cast<std::size_t>(R);
-      const auto estimate = estimate_context_memory(options, minimal, snapshot, false);
-      const std::uint64_t workspace_min =
-          std::uint64_t{1} << resolved.block_qubits;
-      transport_min_workspace = workspace_min * sizeof(float) * 2;
-      transport_fixed_context =
-          estimate.device_bytes > transport_min_workspace
-              ? estimate.device_bytes - transport_min_workspace
-              : 0;
-    } catch (const std::exception& e) {
-      startup_error = e.what();
-    }
-#endif
     request.fixed_context_bytes = transport_fixed_context;
     request.min_workspace_bytes = transport_min_workspace;
     runtime::ensure_session_transport(request);

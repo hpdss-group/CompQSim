@@ -42,8 +42,6 @@ class MemoryPayloadPort final : public communication::PayloadTransferPort {
   void scatter_d2d(int device_id, const void* src_slab,
                    const ScatterItem* items, std::size_t count,
                    bool remote_slab, const ScratchBudget& budget) override;
-
-  void note_external_host_usage(const std::string& key, std::uint64_t bytes) override;
 };
 
 }  // namespace runtime

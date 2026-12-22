@@ -1,6 +1,6 @@
 // PayloadTransferPort: communication 层与 memory 层之间的窄接口
 // (步骤 4d 所有权注入)。communication 不再直调 MemoryManager 单例:
-// 块载荷的租约访问、设备批量搬运与外部账本全部经本接口,由 runtime 在
+// 块载荷的租约访问与设备批量搬运经本接口,由 runtime 在
 // 构造 RcclBlockExchange / LoopbackNetwork 时注入实现
 // (src/runtime/memory_payload_port,唯一 MemoryManager 适配器)。
 // 本头不包含任何 memory 头文件:搬运项共享 core/buffer_handle.hpp
@@ -63,8 +63,6 @@ class PayloadTransferPort {
                            const ScatterItem* items, std::size_t count,
                            bool remote_slab, const ScratchBudget& budget) = 0;
 
-  // ---- 外部账本 ----
-  virtual void note_external_host_usage(const std::string& key, std::uint64_t bytes) = 0;
 };
 
 // RAII 只读租约集(计划 C2):构造时按 (slot, generation) 去重并取得,

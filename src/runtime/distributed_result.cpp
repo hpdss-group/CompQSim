@@ -179,25 +179,46 @@ struct SimulationResult::Impl {
     return communication::detail::session_bulk_transport();
   }
 
-  // 查询 staging 预分配(计划 I12):上限 = 现存 + 当前 Host 余量;分配在
-  // 广播前完成,失败经 AND 票全体一致拒绝(不单 rank 挂起)。
+  // 跨结果查询防污染:本次预约(HostLease)已安装后,若闲置 staging
+  // (如前序无预算 run/query 留下)使 occupied 超出本结果预算,先本地释放
+  // (零集体;无预算或未超限时零开销、不扰动既有账本基线),再行预算校验。
+  // 必须在 lease 之后调用:仅在查询入口检查会漏掉"入口未超限、加 lease 后超限"的紧预算场景。
+  void release_idle_staging_if_budgeted() {
+    if (options.host_memory_budget_mb == 0 || state.shard_size() <= 1) return;
+    auto* transport = communication::detail::session_bulk_transport();
+    if (transport == nullptr || transport->exclusive_held()) return;
+    if (transport->staging_in_use() == 0) return;
+    const std::uint64_t occupied =
+        memory::MemoryManager::instance().host_usage().occupied_bytes();
+    if (occupied <= (options.host_memory_budget_mb << 20)) return;
+    transport->release_staging();
+  }
+
+  // 统一查询预算门:lease 安装后先释放超限闲置 staging,再校验预算。
+  void check_query_host_budget() {
+    release_idle_staging_if_budgeted();
+    check_host_budget(options, 0, 0);
+  }
+
+  // 查询 staging 预分配:与交换同一防下溢净余量口径
+  // (max_total = 预算 - (occupied - in_use));分配在广播前完成,
+  // 失败经 AND 票全体一致拒绝(不单 rank 挂起)。
   void prepare_query_staging(bulk::DeviceBulkTransport* transport, std::uint64_t bytes) {
     const std::uint64_t in_use = transport->staging_in_use();
-    std::uint64_t limit_total = std::uint64_t{8} << 20;
+    std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
     if (options.host_memory_budget_mb != 0) {
       const std::uint64_t budget = options.host_memory_budget_mb << 20;
       const std::uint64_t occupied =
           memory::MemoryManager::instance().host_usage().occupied_bytes();
-      const std::uint64_t room = budget > occupied ? budget - occupied : 0;
-      limit_total = in_use + room;
+      const std::uint64_t base = occupied > in_use ? occupied - in_use : 0;
+      max_total = budget > base ? budget - base : 0;
     }
-    transport->set_staging_limit(limit_total);
     // 非空传输必须获得非零可用容量;仅检查异常会漏掉 granted==0 的预算拒绝,
     // 使两端都投成功后在 D2H 阶段才失败(审阅 P1-5)。
     std::uint64_t granted = 0;
     bool ok = true;
     try {
-      granted = transport->ensure_staging(std::min(bytes, transport->tile_bytes()));
+      granted = transport->prepare_staging(std::min(bytes, transport->tile_bytes()), max_total);
     } catch (...) {
       ok = false;
     }
@@ -212,7 +233,7 @@ struct SimulationResult::Impl {
                                   std::uint64_t count) {
     if (count == 0 || state.shard_size() <= 1) return;
     auto* transport = ensure_query_transport();
-    communication::BulkTransportLease lease;
+    bulk::ExclusiveTransportLease lease(*transport);
     prepare_query_staging(transport, count * sizeof(StateAmplitude));
     transport->query_broadcast(root, amps.data(), count * sizeof(StateAmplitude));
   }
@@ -221,7 +242,7 @@ struct SimulationResult::Impl {
   void allreduce_max_u64_tiled(std::uint64_t* values, std::size_t count) {
     if (count == 0 || state.shard_size() <= 1) return;
     auto* transport = ensure_query_transport();
-    communication::BulkTransportLease lease;
+    bulk::ExclusiveTransportLease lease(*transport);
     prepare_query_staging(transport, count * sizeof(std::uint64_t));
     transport->query_allreduce_max_u64(values, count);
   }
@@ -350,7 +371,7 @@ struct SimulationResult::Impl {
       }
       if (!scratch) {
         scratch.emplace(reservation_key(tag), block_host_bytes());
-        check_host_budget(options, 0, 0);
+        check_query_host_budget();
       }
       visit(id, decode_state_block(block, state, options, query_context));
     });
@@ -391,7 +412,7 @@ struct SimulationResult::Impl {
       const std::uint64_t cached_bytes = cache.capacity() * sizeof(StateAmplitude);
       const std::uint64_t cache_growth = cached_bytes < needed ? needed - cached_bytes : 0;
       reservation.emplace(reservation_key("cache"), needed + cache_growth);
-      check_host_budget(options, 0, 0);
+      check_query_host_budget();
       const auto owner_holder = holder_of(remote.owner);
       std::vector<StateAmplitude> owner_amps;
       if (owner_holder == state.shard_rank()) {
@@ -426,7 +447,7 @@ struct SimulationResult::Impl {
       // assignment releases the old storage; the old capacity is already
       // charged, so only the new vector is admitted.
       reservation.emplace(reservation_key("cache"), needed);
-      check_host_budget(options, 0, 0);
+      check_query_host_budget();
       cache = decode_state_block(state.read_held(id), state, options, query_context, first, count);
     } else {
       // A broadcast reuses retained capacity. Admit only a real growth and
@@ -434,7 +455,7 @@ struct SimulationResult::Impl {
       cache.clear();
       if (cache.capacity() * sizeof(StateAmplitude) < needed) {
         reservation.emplace(reservation_key("cache"), needed);
-        check_host_budget(options, 0, 0);
+        check_query_host_budget();
         cache.reserve(needed / sizeof(StateAmplitude));
       }
     }
@@ -472,7 +493,7 @@ struct SimulationResult::Impl {
       memory::HostLease reservation(
           reservation_key("cache"),
           (is_owner ? block_host_bytes() : std::uint64_t{0}) + picked_bytes);
-      check_host_budget(options, 0, 0);
+      check_query_host_budget();
       std::vector<StateAmplitude> picked;
       if (is_owner) {
         const auto owner_amps = decode_block(state.read_held(remote.owner), layout,
@@ -501,7 +522,7 @@ struct SimulationResult::Impl {
     memory::HostLease reservation(
         reservation_key("cache"),
         (is_holder ? span * sizeof(StateAmplitude) : std::uint64_t{0}) + picked_bytes);
-    check_host_budget(options, 0, 0);
+    check_query_host_budget();
     std::vector<StateAmplitude> picked;
     if (is_holder) {
       const auto decoded = decode_state_block(state.read_held(id), state, options,
@@ -575,7 +596,7 @@ SimulationResult make_simulation_result(SimulationResultParts&& parts) {
             impl->remote_aliases.size());
     if (reservation != 0) {
       impl->index_reservation_.emplace(impl->reservation_key("index"), reservation);
-      check_host_budget(impl->options, 0, 0);
+      impl->check_query_host_budget();
     }
   }
   if (impl->has_remote_aliases) {
@@ -673,7 +694,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
                  : indices.size() * sizeof(std::size_t) +
                        (counting ? block_count * sizeof(std::size_t) : 0));
     memory::HostLease out_lease(impl_->reservation_key("amplitudes"), query_bytes);
-    check_host_budget(impl_->options, 0, 0);
+    impl_->check_query_host_budget();
     std::vector<std::complex<double>> out(indices.size());
     const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
     std::vector<std::size_t> order(ordered ? 0 : indices.size());
@@ -711,7 +732,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     std::optional<memory::HostLease> packed_lease;
     if (parallel) {
       packed_lease.emplace(impl_->reservation_key("packed"), indices.size() * sizeof(std::uint64_t));
-      check_host_budget(impl_->options, 0, 0);
+      impl_->check_query_host_budget();
     }
     std::vector<std::uint64_t> packed(parallel ? indices.size() : 0, 0);
     static_assert(sizeof(StateAmplitude) == sizeof(std::uint64_t));
@@ -742,7 +763,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
           } else {
             memory::HostLease scratch(impl_->reservation_key("cache"),
                                       span * sizeof(StateAmplitude));
-            check_host_budget(impl_->options, 0, 0);
+            impl_->check_query_host_budget();
             const auto values = decode_state_block(impl_->state.read_held(block), impl_->state,
                                                     impl_->options, impl_->query_context, lo, span);
             pack(values.data());

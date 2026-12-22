@@ -9,7 +9,10 @@
 // (comm+arena+ledger 不留半套)。
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace compqsim {
@@ -24,8 +27,6 @@ struct SessionTransportRequest {
   std::uint64_t staging_cap_bytes = std::uint64_t{8} << 20;  // ≤8MiB(计划 C6)
   // 内部工厂注入(测试小容量):覆盖公式结果,仍强制 C ≥ 16*(R-1) 地板。
   std::optional<std::uint64_t> arena_capacity_override;
-  // 测试缝:令 root 的 unique-id 生成失败(广播协调回归用;生产恒 false)。
-  bool fail_unique_id_for_test = false;
 };
 
 struct SessionTransportStatus {
@@ -43,6 +44,14 @@ void verify_device_uniqueness(int device_id, int local_rank);
 // 确保会话 transport 就绪。R==1:本地 no-op 返回 ready(不创建任何资源)。
 // R>1 一致拒绝路径抛 UniformConfigError(全体同结论)。
 SessionTransportStatus ensure_session_transport(const SessionTransportRequest& request);
+
+namespace detail {
+// 测试注入变体:仅 uid 生成可替换(以具体错误文本驱动根因广播回归);
+// 其余流程与 ensure_session_transport 完全一致(同一集体调用序)。
+SessionTransportStatus ensure_session_transport_with_uid_gen(
+    const SessionTransportRequest& request,
+    std::function<std::array<std::byte, 128>()> uid_fn);
+}  // namespace detail
 
 // 显式释放会话 transport(账本注销 + 析构);无安装时 no-op。
 void release_session_transport();

@@ -5,7 +5,8 @@
 // begin():目录 NBX → 目录校验 → 落点/只读租约/staging 预留 → W 协商票;
 // 失败在首个 RCCL 提交前协调(available 竞态外端口径:合同构建经票
 // 协同清理失败,正式构建同票后本地抛出,由执行区走作业级失败)。
-// poll():有界状态步(提交接受 → 排队 scatter → 事件 → 下一波);
+// poll():有界状态步(提交接受 → 排队 scatter → 事件排干 → 下一波);
+// 同步接受的波次在 queue_wave 内当场排齐 scatter,不空转;
 // poll()==true ⇒ complete() 纯本地组装(无任何通信等待)。
 #pragma once
 

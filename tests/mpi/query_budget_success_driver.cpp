@@ -18,6 +18,7 @@
 //
 // Success modes return 0 only when every query returns the expected value.
 #include <cmath>
+#include <deque>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -33,6 +34,8 @@
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
 #include "runtime/result_parts.hpp"
+#include "communication/rccl_exchange.hpp"
+#include "runtime/memory_payload_port.hpp"
 using compqsim::detail::SimulationResultParts;
 using compqsim::detail::make_simulation_result;
 #include "state/orbit_alias_table.hpp"
@@ -229,6 +232,63 @@ int run_empty_rank(const ExecutionSessionInfo& info) {
   return 0;
 }
 
+int run_staging_pollution(const ExecutionSessionInfo& info) {
+  if (info.size != 2) return 2;
+  const StateLayout layout(18, 17);  // two 1MiB blocks (2MiB amplitudes)
+  const int dev = resolved_device(info);
+  if (dev < 0) return 2;
+  auto& manager = memory::MemoryManager::instance();
+  // 无预算大 Host 块交换在会话 transport 留下闲置 pinned staging。
+  {
+    compqsim::runtime::SessionTransportRequest req;
+    req.device_id = dev;
+    compqsim::runtime::ensure_session_transport(req);
+    auto* transport = communication::detail::session_bulk_transport();
+    if (transport == nullptr) return 3;
+    static compqsim::runtime::MemoryPayloadPort port;
+    compqsim::communication::RcclExchangeConfig ecfg;
+    ecfg.device_id = dev;
+    compqsim::communication::RcclBlockExchange exchange(transport, &port, ecfg);
+    std::deque<compression::CompressedBlock> storage;
+    const std::uint32_t len = std::uint32_t{4} << 20;
+    storage.push_back(memory::make_block(900 + info.rank, raw_meta(len / 8, len), std::byte{0xAB}, len));
+    compqsim::communication::OutboundBlocks out;
+    out.dst = (info.rank + 1) % info.size;
+    out.blocks = {&storage.back()};
+    auto received = exchange.begin({out}).complete();
+    if (received.size() != 1 || received[0].meta.payload_len != len) return 4;
+    // 源/落点句柄随作用域结束脱离使用者但仍由池租约计入 occupied(+8MiB),
+    // 下方预算按 staging+状态+该占用+scratch 的真实峰值推导。
+  }
+  manager.reclaim_idle(false);
+  const auto* transport = communication::detail::session_bulk_transport();
+  const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
+  if (staging < (std::uint64_t{4} << 20)) {
+    std::fprintf(stderr, "[rank %d] staging-pollution setup: idle staging=%llu\n", info.rank,
+                 (unsigned long long)staging);
+    return 5;
+  }
+  // 紧预算结果 A:入口 occupied ≈ 状态1MiB+staging 未超限,但 norm 的 2MiB
+  // 解码 scratch 预约后超限——须在预约安装后释放闲置 staging,而非入口检查。
+  Options options;
+  options.codec = "raw";
+  options.host_memory_budget_mb = (staging >> 20) + 2;
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  publish_raw(state, info.rank, layout, info.rank == 0 ? 0 : layout.block_amplitudes());
+  auto result_a = make_simulation_result(SimulationResultParts{
+      std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
+      options, run_id, dev});
+  const double norm = result_a.norm();
+  if (std::abs(norm - 1.0) > 1e-5) {
+    std::fprintf(stderr, "[rank %d] staging-pollution norm=%g\n", info.rank, norm);
+    return 6;
+  }
+  if (result_a.amplitude(0) != Amplitude(1.0, 0.0)) return 7;
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=staging-pollution\n", info.rank);
+  return 0;
+}
+
 SimulationResult make_alias_result(const ExecutionSessionInfo& info) {
   const StateLayout layout(5, 2);  // 8 blocks, 4 amplitudes each
   Options options;
@@ -369,6 +429,8 @@ int main(int argc, char** argv) {
     rc = run_cache_reuse(info);
   } else if (mode == "empty-rank") {
     rc = run_empty_rank(info);
+  } else if (mode == "staging-pollution") {
+    rc = run_staging_pollution(info);
   } else if (mode == "alias-index") {
     rc = run_alias_index(info);
   } else if (mode == "alias-index-over-budget") {
@@ -376,7 +438,7 @@ int main(int argc, char** argv) {
   } else {
     std::fprintf(stderr,
                  "usage: %s <batch|batch-over-budget|cache-reuse|empty-rank|alias-index|"
-                 "alias-index-over-budget>\n",
+                 "alias-index-over-budget|staging-pollution>\n",
                  argv[0]);
   }
   finalize_execution_session();

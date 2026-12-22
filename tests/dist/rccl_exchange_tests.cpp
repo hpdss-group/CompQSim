@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <map>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "backend/execution_context.hpp"
@@ -25,6 +27,7 @@
 #include "runtime/memory_payload_port.hpp"
 #include "runtime/transport_setup.hpp"
 #include "support/block_fixture.hpp"
+#include "support/fault_transport.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
@@ -598,9 +601,10 @@ TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][asyn
   cfg.staging_capacity = std::uint64_t{8} << 20;
   cfg.tile_bytes = cfg.arena_capacity;
   cfg.unique_id = uid;
-  cfg.submit_poll_delay_for_test = 3;
   auto transport2 = compqsim::bulk::create_device_bulk_transport(cfg);
-  comm::RcclBlockExchange exchange(transport2.get(), &g_port, exchange_cfg(dev));
+  compqsim::test::FaultTransport faulted(transport2.get());
+  faulted.submit_poll_delay = 3;
+  comm::RcclBlockExchange exchange(&faulted, &g_port, exchange_cfg(dev));
   std::deque<Block> storage;
   std::vector<comm::OutboundBlocks> outbound;
   for (int dst = 0; dst < w.size; ++dst) {
@@ -622,6 +626,51 @@ TEST_CASE("rccl submit delay injection still completes byte-exact", "[rccl][asyn
   transport2.reset();
 }
 
+TEST_CASE("rccl exchange rejects null outbound blocks collectively and stays reusable",
+          "[rccl][exchange]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  auto* transport = ensure_test_transport(w, dev);
+  comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
+  {
+    comm::OutboundBlocks out;
+    out.dst = (w.rank + 1) % w.size;
+    out.blocks = {nullptr};
+    // 全体一致协同失败(W 票),不得解引用空指针或单边挂起。
+    CHECK_THROWS_AS(exchange.begin({out}), std::runtime_error);
+  }
+  // 可复用:一波 Device→Device 环+自边逐字节正确,波次计数恰好一波。
+  REQUIRE(transport->arena_capacity() >= std::uint64_t{4096} * std::uint64_t(w.size - 1));
+  std::deque<Block> storage;
+  std::vector<comm::OutboundBlocks> outbound;
+  for (int dst = 0; dst < w.size; ++dst) {
+    comm::OutboundBlocks out;
+    out.dst = dst;
+    storage.push_back(make_pattern_block(
+        static_cast<std::uint64_t>(w.rank) * 100000 + static_cast<std::uint64_t>(dst) * 100,
+        4096, dev, true));
+    out.blocks.push_back(&storage.back());
+    outbound.push_back(std::move(out));
+  }
+  const auto before = transport->counters();
+  auto op = exchange.begin(std::move(outbound));
+  int polls = 0;
+  while (!op.poll()) {
+    REQUIRE(++polls < 1000000);
+    std::this_thread::yield();
+  }
+  const auto received = op.complete();
+  const auto after = transport->counters();
+  CHECK(after.waves == before.waves + 1);
+  REQUIRE(received.size() == static_cast<std::size_t>(w.size));
+  for (const auto& b : received) {
+    CHECK(read_payload(b) == pattern_bytes(b.id, 4096));
+  }
+}
+
 TEST_CASE("rccl query primitives are bitwise exact over tiles", "[rccl][query]") {
   const World w = world();
   if (w.size < 2) return;
@@ -630,10 +679,10 @@ TEST_CASE("rccl query primitives are bitwise exact over tiles", "[rccl][query]")
   if (!capable) return;
   auto* transport = ensure_test_transport(w, dev);
   REQUIRE(transport != nullptr);
-  comm::BulkTransportLease lease;
+  compqsim::bulk::ExclusiveTransportLease lease(*transport);
   // 查询 staging 只由 prepare 分配;传输阶段不再惰性扩容。
-  transport->set_staging_limit(std::uint64_t{8} << 20);
-  REQUIRE(transport->ensure_staging(transport->tile_bytes()) > 0);
+  REQUIRE(transport->prepare_staging(transport->tile_bytes(),
+                                     std::numeric_limits<std::uint64_t>::max()) > 0);
   // 广播:root(0) 填非零,其余填零;长度跨 tile(64KiB)。
   {
     const std::uint64_t bytes = 70000;
@@ -665,4 +714,85 @@ TEST_CASE("rccl query primitives are bitwise exact over tiles", "[rccl][query]")
     }
     CHECK(values[n / 2] == static_cast<std::uint64_t>(w.size));
   }
+}
+
+TEST_CASE("rccl transport queues D2H across small staging tiles byte-exact",
+          "[rccl][staging]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  // 直建独立 transport:staging 上限 16KiB(小于单块备份),强制多 tile 打包/切片。
+  std::array<std::byte, 128> uid{};
+  if (w.rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
+  {
+    std::vector<std::byte> bytes(uid.begin(), uid.end());
+    comm::broadcast_bytes(bytes, 0);
+    std::copy(bytes.begin(), bytes.end(), uid.begin());
+  }
+  compqsim::bulk::BulkTransportConfig cfg;
+  cfg.rank = w.rank;
+  cfg.size = w.size;
+  cfg.device_id = dev;
+  cfg.arena_capacity = std::uint64_t{64} << 10;
+  cfg.staging_capacity = std::uint64_t{16} << 10;
+  cfg.tile_bytes = cfg.arena_capacity;
+  cfg.unique_id = uid;
+  auto transport2 = compqsim::bulk::create_device_bulk_transport(cfg);
+  constexpr std::uint64_t kBig = 65536;
+  constexpr std::uint64_t kSmall = 256;
+  constexpr int kSmalls = 100;
+  constexpr std::uint64_t kTotal = kBig + kSmall * kSmalls;
+  auto& mgr = mem::MemoryManager::instance();
+  auto* alloc = mgr.device_allocator(dev);
+  REQUIRE(alloc != nullptr);
+  auto dev_handle = mgr.try_allocate_device(kTotal, dev, 0, 1);
+  REQUIRE(!dev_handle.null());
+  const auto want = pattern_bytes(777, kTotal);
+  alloc->copy_h2d(want.data(), mgr.device_write(dev_handle, kTotal), kTotal);
+  const void* dev_src = mgr.device_read(dev_handle);
+  {
+    compqsim::bulk::ExclusiveTransportLease lease(*transport2);
+    // 原子准备:扩容→收缩→再扩容→收缩至零,max_total 口径逐项核对。
+    REQUIRE(transport2->prepare_staging(std::uint64_t{16} << 10,
+                                        std::numeric_limits<std::uint64_t>::max()) ==
+            (std::uint64_t{16} << 10));
+    REQUIRE(transport2->prepare_staging(std::uint64_t{16} << 10,
+                                        std::uint64_t{8} << 10) ==
+            (std::uint64_t{8} << 10));
+    REQUIRE(transport2->staging_in_use() == (std::uint64_t{8} << 10));
+    REQUIRE(transport2->prepare_staging(std::uint64_t{16} << 10,
+                                        std::numeric_limits<std::uint64_t>::max()) ==
+            (std::uint64_t{16} << 10));
+    // 一次入队一个超 tile 大块 + 100 个小段;tile 打包/切片由 transport 内部完成。
+    std::vector<std::byte> big(kBig + 64, std::byte{0xEE});
+    std::vector<std::byte> smalls(kSmall * kSmalls + 64, std::byte{0xEE});
+    transport2->copy_d2h(big.data(), dev_src, kBig);
+    for (int i = 0; i < kSmalls; ++i) {
+      transport2->copy_d2h(smalls.data() + i * kSmall,
+                           static_cast<const std::byte*>(dev_src) + kBig + i * kSmall, kSmall);
+    }
+    transport2->record_event();
+    int spins = 0;
+    while (!transport2->event_ready()) {
+      REQUIRE(++spins < 1000000);
+    }
+    transport2->stream_synchronize();
+    CHECK(std::equal(big.begin(), big.begin() + kBig, want.begin()));
+    CHECK(std::equal(smalls.begin(), smalls.begin() + kSmall * kSmalls, want.begin() + kBig));
+    // 保护区不得被覆写。
+    CHECK(std::all_of(big.begin() + kBig, big.end(), [](std::byte b) { return b == std::byte{0xEE}; }));
+    CHECK(std::all_of(smalls.begin() + kSmall * kSmalls, smalls.end(),
+                      [](std::byte b) { return b == std::byte{0xEE}; }));
+  }
+  // 租约外释放 staging;再以 max_total=0 收缩回零。
+  transport2->release_staging();
+  CHECK(transport2->staging_in_use() == 0);
+  REQUIRE(transport2->prepare_staging(std::uint64_t{16} << 10,
+                                      std::numeric_limits<std::uint64_t>::max()) ==
+          (std::uint64_t{16} << 10));
+  CHECK(transport2->prepare_staging(std::uint64_t{16} << 10, 0) == 0);
+  CHECK(transport2->staging_in_use() == 0);
+  mgr.release_payload(dev_handle);
 }

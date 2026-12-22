@@ -316,6 +316,92 @@ TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]"
   CHECK(mem::block_payload_read(got[0])[0] == std::byte{0x5A});
 }
 
+TEST_CASE("loopback pure self edges bypass waves and arena capacity", "[loopback]") {
+  // 自边大于 arena:若计入波次需多波经 arena;与生产一致应直达且波次为 0。
+  comm::ExchangeConfig cfg;
+  cfg.arena_capacity = 256;
+  LoopbackNetwork net(3, cfg, &loopback_port);
+  std::deque<cf::CompressedBlock> storage(3);
+  std::vector<comm::ExchangeOperation> ops;
+  for (int r = 0; r < 3; ++r) {
+    storage[static_cast<std::size_t>(r)] =
+        raw_block(static_cast<std::uint64_t>(100 + r), std::byte{0x10 + r}, 4096);
+    OutboundBlocks ob;
+    ob.dst = r;
+    ob.blocks.push_back(&storage[static_cast<std::size_t>(r)]);
+    ops.push_back(net.endpoint(r).begin({ob}));
+  }
+  for (int r = 0; r < 3; ++r) {
+    auto got = ops[static_cast<std::size_t>(r)].complete();
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].id == static_cast<std::uint64_t>(100 + r));
+    CHECK(got[0].meta.payload_len == 4096);
+    CHECK(mem::block_payload_read(got[0])[0] == std::byte{0x10 + r});
+    CHECK(mem::block_payload_read(got[0])[4095] == std::byte{0x10 + r});
+  }
+  CHECK(net.endpoint(0).waves_submitted() == 0);
+}
+
+TEST_CASE("loopback mixed self and remote edges deliver byte-exact", "[loopback]") {
+  comm::ExchangeConfig cfg;
+  cfg.arena_capacity = 256;
+  LoopbackNetwork net(2, cfg, &loopback_port);
+  cf::CompressedBlock self0 = raw_block(1, std::byte{0x11}, 4096);
+  cf::CompressedBlock remote01 = raw_block(2, std::byte{0x22}, 128);
+  cf::CompressedBlock remote10 = raw_block(3, std::byte{0x33}, 128);
+  OutboundBlocks out0;
+  out0.dst = 0;
+  out0.blocks = {&self0};
+  OutboundBlocks out0r;
+  out0r.dst = 1;
+  out0r.blocks = {&remote01};
+  OutboundBlocks out1;
+  out1.dst = 0;
+  out1.blocks = {&remote10};
+  auto op0 = net.endpoint(0).begin({out0, out0r});
+  auto op1 = net.endpoint(1).begin({out1});
+  auto got0 = op0.complete();
+  auto got1 = op1.complete();
+  REQUIRE(got0.size() == 2);
+  REQUIRE(got1.size() == 1);
+  // 自边(id 1,4KiB 0x11)与远端(id 3,128B 0x33)同达端点 0(源升序:1 先于 2?目录序按源)。
+  bool saw_self = false, saw_remote = false;
+  for (const auto& b : got0) {
+    if (b.id == 1) {
+      saw_self = true;
+      CHECK(b.meta.payload_len == 4096);
+      CHECK(mem::block_payload_read(b)[4095] == std::byte{0x11});
+    }
+    if (b.id == 3) {
+      saw_remote = true;
+      CHECK(b.meta.payload_len == 128);
+      CHECK(mem::block_payload_read(b)[0] == std::byte{0x33});
+    }
+  }
+  CHECK(saw_self);
+  CHECK(saw_remote);
+  CHECK(got1[0].id == 2);
+  CHECK(mem::block_payload_read(got1[0])[127] == std::byte{0x22});
+  CHECK(net.endpoint(0).waves_submitted() == 1);
+}
+
+TEST_CASE("loopback null outbound block is rejected without crashing", "[loopback]") {
+  LoopbackNetwork net(2, {}, &loopback_port);
+  OutboundBlocks ob;
+  ob.dst = 1;
+  ob.blocks = {nullptr};
+  // 协同失败:begin(或 complete,取决于构建契约档)抛错而非解引用空指针。
+  bool threw = false;
+  try {
+    auto op0 = net.endpoint(0).begin({ob});
+    auto op1 = net.endpoint(1).begin({});
+    (void)op0.complete();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 TEST_CASE("loopback begin snapshots payloads; caller storage is free after begin",
           "[loopback]") {
   // 与 MPI 实现同一快照契约(exchange_tests 的无 MPI 对应):begin()

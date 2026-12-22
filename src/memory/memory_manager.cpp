@@ -538,6 +538,10 @@ void MemoryManager::release_payload(const BufferHandle& handle) {
 
 void MemoryManager::acquire_read_lease(const BufferHandle& handle) {
   Slot& slot = leased_slot(handle);
+  if (!slot.leased) {
+    throw_invalid("acquire_read_lease: payload lease already released (slot " +
+                  std::to_string(handle.slot) + ")");
+  }
   ++slot.read_leases;
   ++active_read_leases_;
 }

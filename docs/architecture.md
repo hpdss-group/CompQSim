@@ -70,7 +70,7 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/communication/` | 通信层（MPI 头唯一所在） | RCL1 目录（rccl_directory）、全局波数切片（bulk_wave_plan）、BlockExchange 契约、RcclBlockExchange（MPI 目录 NBX + W 票 → RCCL 双 arena 波次状态机；R=1 本地路径）、LoopbackNetwork（测试回环，新目录/波次语义）、mpi_session（会话唯一持有 DeviceBulkTransport） |
 | `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、GroupOperation（推进式组执行，submit_gates/begin_group/end_group 配对提交）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
-| `src/backend/hip/` | HIP 实现 | `gate/` FP32 apply_gates（28 个 kernel 定义，含融合 tile 路径）；`codec/` 编解码（独立 HIP 量化与打包、内部 Raw/Zero；`engine/` 原生压缩器）；`session/` ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约；`comm/` RcclTransport（RCCL 唯一数据面：双 arena、单流、非阻塞 comm、波次状态） |
+| `src/backend/hip/` | HIP 实现 | `gate/` FP32 apply_gates（28 个 kernel 定义，含融合 tile 路径）；`codec/` 编解码（独立 HIP 量化与打包、内部 Raw/Zero；`engine/` 原生压缩器）；`session/` ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约；`comm/` RcclTransport（RCCL 唯一数据面：双 arena、单流、非阻塞 comm、波次状态；单块 pinned staging 按当次预算原子准备、D2H 内部队列打包/切片） |
 
 ## 依赖方向
 

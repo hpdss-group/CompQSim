@@ -168,7 +168,8 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const OwnerRegistry* registry = nullptr,
     const StageLocalIndex* local_index = nullptr,
-    const StageAliasPlan* alias_plan = nullptr);
+    const StageAliasPlan* alias_plan = nullptr,
+    std::uint64_t current_staging_bytes = 0);
 
 // Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
 // 准入预检/权威复核/取包计价同口径共用。
@@ -204,6 +205,8 @@ struct AdmissionInputs {
   const OwnerRegistry* registry = nullptr;
   const StageLocalIndex* local_index = nullptr;
   const StageAliasPlan* alias_plan = nullptr;
+  // 会话 transport 当前 pinned staging 占用(准入时由 pipeline 填入;默认 0)。
+  std::uint64_t current_staging_bytes = 0;
 };
 
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,

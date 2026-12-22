@@ -10,8 +10,8 @@
 // 期望表口径 = 正式路径(契约检查/统计均关闭),RCCL 数据面:
 //   启动序(C3):错误票 MIN + 输入指纹 MIN/MAX + 物理唯一性
 //     (LAND + 节点 Allgather + LAND)+ 自适应共同化 LAND +
-//     ensure 票(首次创建:dev LAND/keep LAND/容量 LAND/tile MIN/
-//     unique-id Bcast×2/成功 LAND;已安装:dev/keep/预算 3×LAND)+
+//     ensure 票(首次创建:dev LAND/keep LAND/在用 LAND/容量 MIN/tile MIN/
+//     unique-id Bcast×2/成功 MIN;已安装:dev/keep/预算 3×LAND)+
 //     容量协商 MIN + 错误 AND + 最终摘要 MIN/MAX。
 //   每窗口交换:目录 NBX(Ibarrier 收尾)+ W 投票 MAX;块载荷经 RCCL
 //     (探针另测 MPI 点对点仅目录帧:最大单消息 ≤64KiB)。
@@ -267,11 +267,12 @@ std::vector<SeqEntry> expected_sequence(const char* scenario,
   const auto ensure_create = [&] {
     exp.push_back(E(0, 4, 4, 1));  // 设备票 LAND
     exp.push_back(E(0, 4, 4, 1));  // 保持票 LAND
-    exp.push_back(E(0, 4, 4, 1));  // 容量票 LAND
+    exp.push_back(E(0, 4, 4, 1));  // 在用票 LAND(重建前集体检查)
+    exp.push_back(E(0, 1, 8, 1));  // 容量票 MIN(错误票)
     exp.push_back(E(0, 1, 8, 1));  // tile MIN
     exp.push_back(E(4, 0, 8, 1, 0));   // unique-id 长度 Bcast
     exp.push_back(E(4, 0, 1, 129, 0)); // unique-id 成功位+载荷 Bcast
-    exp.push_back(E(0, 4, 4, 1));  // 成功票 LAND
+    exp.push_back(E(0, 1, 8, 1));  // 成功票 MIN(错误票)
   };
   const auto ensure_keep = [&] {
     exp.push_back(E(0, 4, 4, 1));  // 设备票 LAND
@@ -456,7 +457,7 @@ int main(int argc, char** argv) {
   const std::uint64_t W = derived.windows;
   const auto descriptor_rounds = derived.ibarriers;
   // 每非驻留窗口:1 次 Ibarrier(NBX 收尾)+ 1 次 W 投票 MAX。
-  // 启动 Allreduce 推导见 expected_sequence 注释(首次创建 15,保持路径 13)。
+  // 启动 Allreduce 推导见 expected_sequence 注释(首次创建 16,保持路径 13)。
   const unsigned long long phys_allgather = info.size == 1 ? 0ULL : 1ULL;
   if (g_rank == 0) {
     std::printf("probe scenario: n=8 b=2 g=4 raw, ranks=%d, windows(W)=%llu, mode=%s\n",
@@ -478,7 +479,7 @@ int main(int argc, char** argv) {
   {
     // ③:每窗口仅输入交换(owner→executor 旧持有者→executor)1 轮 NBX
     // 描述协商(恰 1 次 Ibarrier);budget==0 且正式构建无准入 MIN。
-    const unsigned long long want[6] = {15 + descriptor_rounds + 1, 0, 0, phys_allgather, 2,
+    const unsigned long long want[6] = {16 + descriptor_rounds + 1, 0, 0, phys_allgather, 2,
                                         descriptor_rounds};
     const Counts got0 = snapshot();
     ok = report("simulate-budget0", got0, want, assert_mode) && ok;

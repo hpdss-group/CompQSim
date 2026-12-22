@@ -88,7 +88,14 @@ std::uint64_t MemoryPayloadPort::host_occupied_bytes() const {
 
 void MemoryPayloadPort::acquire_read_leases(const BufferHandle* handles, std::size_t count) {
   auto& manager = memory::MemoryManager::instance();
-  for (std::size_t i = 0; i < count; ++i) manager.acquire_read_lease(handles[i]);
+  std::size_t acquired = 0;
+  try {
+    for (; acquired < count; ++acquired) manager.acquire_read_lease(handles[acquired]);
+  } catch (...) {
+    // 强异常安全:回滚已取得的 [0, acquired) 租约后重抛。
+    for (std::size_t i = 0; i < acquired; ++i) manager.release_read_lease(handles[i]);
+    throw;
+  }
 }
 void MemoryPayloadPort::release_read_leases(const BufferHandle* handles, std::size_t count) {
   auto& manager = memory::MemoryManager::instance();
@@ -96,10 +103,6 @@ void MemoryPayloadPort::release_read_leases(const BufferHandle* handles, std::si
 }
 std::uint64_t MemoryPayloadPort::active_read_leases() const {
   return memory::MemoryManager::instance().active_read_leases();
-}
-
-void MemoryPayloadPort::note_external_host_usage(const std::string& key, std::uint64_t bytes) {
-  memory::MemoryManager::instance().note_external_host_usage(key, bytes);
 }
 
 }  // namespace runtime

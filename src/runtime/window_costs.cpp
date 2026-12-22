@@ -492,25 +492,29 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const OwnerRegistry* registry, const StageLocalIndex* local_index,
-    const StageAliasPlan* alias_plan) {
+    const StageAliasPlan* alias_plan, std::uint64_t current_staging_bytes) {
   const std::uint64_t rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
   const std::uint64_t pending_blocks =
       pending_payload == 0 ? 0 : (pending_payload - 1) / rounded_capacity + 1;
-  const std::uint64_t inbound_host_charge = capacity_bound + kMaxEnvelopeBytes +
-      rounded_capacity + sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
+  // 落点槽(round_capacity)+信封+块头;不再叠加 capacity_bound 上界
+  // (同一落点在容量估算中已由 rounded_capacity 覆盖,旧 MPI 口径重复计价)。
+  const std::uint64_t inbound_host_charge = kMaxEnvelopeBytes + rounded_capacity +
+      sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
   WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, local_index,
                                 alias_plan);
   planner.run();
   const auto w = static_cast<std::size_t>(window.group_count());
-  std::vector<std::uint64_t> delta_peak(w, 0), delta_host(w, 0);
+  std::vector<std::uint64_t> delta_peak(w, 0), delta_host(w, 0), delta_staging(w, 0);
   for (const auto& local : planner.local_blocks()) {
     const auto idx = static_cast<std::size_t>(local.position);
     const bool replaces_block = !transactional && state.is_held(local.id);
     ++delta_peak[idx];
     if (!replaces_block)
       delta_host[idx] += memory::kBlockMetaOverheadBytes;
-    if (!local.held_here && !local.registry_hit && !local.local_synthesis)
+    if (!local.held_here && !local.registry_hit && !local.local_synthesis) {
       delta_host[idx] += inbound_host_charge;
+      delta_staging[idx] += capacity_bound;  // 入边落 Host 时的最坏 staging 需求
+    }
   }
   for (const auto& [key, entry] : planner.entries()) {
     if (entry.local_synthesis) continue;
@@ -520,19 +524,31 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
           entry.ordinary_outbound ? entry.outbound_position : entry.owner_position);
       // RCCL 发送无 Host 降级拷贝:仅信封临时计入持久 Host 增量。
       delta_host[idx] += envelope_of(block.meta);
+      if (block.payload.tier == MemoryTier::kHost && block.meta.payload_len > 0) {
+        delta_staging[idx] += block.meta.payload_len;  // Host 出边经 pinned staging H2D
+      }
     }
     if (entry.inbound && entry.owner_inbound && !entry.ordinary_inbound) {
       delta_host[static_cast<std::size_t>(entry.owner_position)] += inbound_host_charge;
+      delta_staging[static_cast<std::size_t>(entry.owner_position)] += capacity_bound;
     }
   }
   std::vector<PersistentPrefixCost> prefixes;
   prefixes.reserve(w);
   std::uint64_t peak_blocks = pending_blocks;
   std::uint64_t host_only = pending_meta;
+  std::uint64_t prefix_staging = 0;
   for (std::size_t i = 0; i < w; ++i) {
     peak_blocks += delta_peak[i];
     host_only += delta_host[i];
-    prefixes.push_back({peak_blocks, rounded_capacity, host_only});
+    prefix_staging += delta_staging[i];
+    std::uint64_t prefix_host = host_only;
+    if (state.shard_size() > 1 && prefix_staging > 0) {
+      // pinned staging 增量:min(8MiB, 前缀 staging 需求) 超出已持有的部分才计入。
+      const std::uint64_t need = std::min(std::uint64_t{8} << 20, prefix_staging);
+      if (need > current_staging_bytes) prefix_host += need - current_staging_bytes;
+    }
+    prefixes.push_back({peak_blocks, rounded_capacity, prefix_host});
   }
   return prefixes;
 }
@@ -607,7 +623,8 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
     const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
                                                bpg, capacity_bound, me,
                                                transactional, pending_payload, pending_meta,
-                                               registry, local_index, alias_plan);
+                                               registry, local_index, alias_plan,
+                                               in.current_staging_bytes);
     while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
   }
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not

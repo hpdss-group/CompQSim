@@ -92,7 +92,6 @@ class DeviceAllocator {
   virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
   virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
 
-  virtual std::uint32_t physical_id_hash() const { return 0; }
   virtual void gather_d2d(void* /*dst_slab*/, const GatherItem* /*items*/,
                           std::size_t /*count*/, const ScratchBudget& = {}) {
     throw std::runtime_error("compqsim: gather_d2d unsupported");

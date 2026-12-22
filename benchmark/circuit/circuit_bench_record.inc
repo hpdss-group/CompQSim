@@ -365,9 +365,12 @@ std::string build_stats_section(const RecordCtx& ctx) {
           f.u64("device_reuse_hits", st->device_reuse_hits);
           f.u64("device_pool_peak_bytes", st->device_pool_peak_bytes);
           f.u64("async_overlap_polls", st->async_overlap_polls);
+          // RCCL round/wave counts (profiling-only; max-reduced field).
+          f.u64("comm_rounds", st->comm_rounds);
+          f.u64("comm_waves", st->comm_waves);
           f.str("reduction",
                 "sum(payload/reserved/idle/device/spill/oom/reuse/polls)"
-                "+max(times/transient/pool_peak)");
+                "+max(times/transient/pool_peak/comm_rounds/comm_waves)");
         } else {
           f.null("stages");
           f.null("groups");
@@ -390,6 +393,8 @@ std::string build_stats_section(const RecordCtx& ctx) {
           f.null("device_reuse_hits");
           f.null("device_pool_peak_bytes");
           f.null("async_overlap_polls");
+          f.null("comm_rounds");
+          f.null("comm_waves");
           f.str("reduction", "unavailable: build without COMPQSIM_ENABLE_PROFILING");
         }
       } else {

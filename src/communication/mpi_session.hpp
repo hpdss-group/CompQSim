@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -79,59 +80,25 @@ struct BulkTransportKey {
   bool installed = false;
   int world_size = 0;
   int device_id = -1;
-  std::uint32_t physical_hash = 0;
+  std::uint64_t physical_hash = 0;
 };
 
 BulkTransportKey session_bulk_transport_key();
 bulk::DeviceBulkTransport* session_bulk_transport();  // 未安装返回 nullptr
 std::uint64_t session_bulk_tile_bytes();
 // 安装(占用计数须为 0;旧实例由先行 reset 负责——setup 串行保证)。
+// on_reset:transport 析构**后**执行的外部账本清零回调(绑定 device_id)。
 void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
-                                    BulkTransportKey key, std::uint64_t tile_bytes);
-// 销毁并清空(触发 runtime 账本注销钩子 on_bulk_transport_reset)。
+                                    BulkTransportKey key, std::uint64_t tile_bytes,
+                                    std::function<void()> on_reset);
+// 销毁并清空:先代次递增 → 先释放 transport(GPU/pinned)→ 再执行 on_reset 清账本。
 void reset_session_bulk_transport();
 // 集体代次:每次集体安装/销毁递增(全体一致);结果对象记录绑定代次,
 // 查询入口据此判定是否需要集体重建(本地判定不分叉,审阅 P0-1)。
 std::uint64_t session_bulk_generation();
-// 独占租约(交换/查询互斥;经 transport 对象独占标记实现):
-// 无 transport 时 acquire 抛错;已被占用时 acquire 抛 invalid_argument。
-void bulk_transport_acquire();
-void bulk_transport_release();
 bool bulk_transport_in_use();  // 当前 transport 是否被独占租约持有
-// runtime 适配器(transport_setup.cpp):注销 comm/arena/staging 外部账本。
-void on_bulk_transport_reset();
 
 }  // namespace detail
-
-// 会话级独占租约 RAII:构造取得(无 transport/已被占用抛错),析构成对释放。
-class BulkTransportLease {
- public:
-  BulkTransportLease() { detail::bulk_transport_acquire(); }
-  ~BulkTransportLease() { release(); }
-  BulkTransportLease(const BulkTransportLease&) = delete;
-  BulkTransportLease& operator=(const BulkTransportLease&) = delete;
-  BulkTransportLease(BulkTransportLease&& other) noexcept : active_(other.active_) {
-    other.active_ = false;
-  }
-  BulkTransportLease& operator=(BulkTransportLease&& other) noexcept {
-    if (this != &other) {
-      release();
-      active_ = other.active_;
-      other.active_ = false;
-    }
-    return *this;
-  }
-  bulk::DeviceBulkTransport* get() const { return detail::session_bulk_transport(); }
-  void release() noexcept {
-    if (active_) {
-      active_ = false;
-      detail::bulk_transport_release();
-    }
-  }
-
- private:
-  bool active_ = true;
-};
 
 }  // namespace communication
 }  // namespace compqsim

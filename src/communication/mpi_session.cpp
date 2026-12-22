@@ -43,9 +43,10 @@ struct ExecutionSession {
   std::uint64_t sparse_exchange_seq = 0;
   // 会话唯一持有的设备块传输(计划 C9):setup 注入,finalize reset。
   std::unique_ptr<bulk::DeviceBulkTransport> transport;
+  std::function<void()> transport_on_reset;
   int transport_world_size = 0;
   int transport_device_id = -1;
-  std::uint32_t transport_physical_hash = 0;
+  std::uint64_t transport_physical_hash = 0;
   std::uint64_t transport_tile_bytes = 0;
   // 会话 transport 的全局一致代次:每次成功(重)建递增。结果对象记录其
   // 绑定代次,查询入口据此判断是否需要全体一致地重建,避免按本地设备
@@ -598,12 +599,14 @@ std::uint64_t session_bulk_generation() {
 }
 
 void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
-                                    BulkTransportKey key, std::uint64_t tile_bytes) {
+                                    BulkTransportKey key, std::uint64_t tile_bytes,
+                                    std::function<void()> on_reset) {
   ExecutionSession& st = session();
   if (st.transport && st.transport->exclusive_held()) {
     throw_invalid("install_session_bulk_transport: transport in use");
   }
   st.transport = std::move(transport);
+  st.transport_on_reset = std::move(on_reset);
   st.transport_world_size = key.world_size;
   st.transport_device_id = key.device_id;
   st.transport_physical_hash = key.physical_hash;
@@ -620,9 +623,11 @@ void reset_session_bulk_transport() {
     throw_invalid("reset_session_bulk_transport: transport in use");
   }
   ++st.transport_generation;  // 集体销毁:代次递增使旧结果感知失效
-  // 先注销账本(runtime 适配器),再析构 transport(其 staging 回调不再触发)。
-  on_bulk_transport_reset();
+  // 先释放真实 GPU/pinned 内存(析构内的 staging 回调先清零宿主账本),
+  // 再执行外部清账回调,最后清空键字段。
   st.transport.reset();
+  if (st.transport_on_reset) st.transport_on_reset();
+  st.transport_on_reset = nullptr;
   st.transport_world_size = 0;
   st.transport_device_id = -1;
   st.transport_physical_hash = 0;
@@ -632,20 +637,6 @@ void reset_session_bulk_transport() {
 bool bulk_transport_in_use() {
   const ExecutionSession& st = session();
   return st.transport && st.transport->exclusive_held();
-}
-
-void bulk_transport_acquire() {
-  ExecutionSession& st = session();
-  if (!st.transport) {
-    throw_invalid("bulk_transport_acquire: no session transport installed");
-  }
-  // 独占租约在 transport 对象上:第二个取得者抛 invalid_argument。
-  st.transport->acquire_exclusive();
-}
-
-void bulk_transport_release() {
-  ExecutionSession& st = session();
-  if (st.transport) st.transport->release_exclusive();
 }
 
 }  // namespace detail

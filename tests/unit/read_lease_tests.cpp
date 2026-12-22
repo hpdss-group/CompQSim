@@ -7,7 +7,9 @@
 
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
+#include "communication/payload_transfer_port.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
 #include "support/block_fixture.hpp"
 
 namespace mem = compqsim::memory;
@@ -128,5 +130,38 @@ TEST_CASE("ReadLeaseSet dedups fan-out handles and releases on scope exit", "[me
 
   m.remove_block(set, 11);
   m.remove_block(set, 12);
+  m.destroy_set(set);
+}
+
+TEST_CASE("acquire_read_lease rejects retiring slots", "[memory][lease]") {
+  auto& m = mgr();
+  const auto set = m.create_auto_set();
+  auto block = raw_block(31, std::byte{0x66}, 64);
+  const auto handle = block.payload;
+  m.install_block(set, std::move(block));
+  m.acquire_read_lease(handle);
+  m.remove_block(set, 31);  // 转 retiring
+  CHECK_THROWS(m.acquire_read_lease(handle));
+  CHECK(m.active_read_leases() == 1);
+  m.release_read_lease(handle);
+  CHECK(m.active_read_leases() == 0);
+  m.destroy_set(set);
+}
+
+TEST_CASE("ReadLeaseSet batch failure rolls back earlier leases", "[memory][lease]") {
+  auto& m = mgr();
+  const auto set = m.create_auto_set();
+  auto block = raw_block(32, std::byte{0x77}, 64);
+  const auto handle = block.payload;
+  m.install_block(set, std::move(block));
+  compqsim::BufferHandle stale = handle;
+  stale.generation += 99;  // 陈旧代次:第二项获取必失败
+  compqsim::runtime::MemoryPayloadPort port;
+  REQUIRE(m.active_read_leases() == 0);
+  CHECK_THROWS(compqsim::communication::ReadLeaseSet(
+      &port, std::vector<compqsim::BufferHandle>{handle, stale}));
+  CHECK(m.active_read_leases() == 0);          // 首项已回滚
+  CHECK_NOTHROW(m.host_write(handle, 8));      // 无残留租约阻止写入
+  m.remove_block(set, 32);
   m.destroy_set(set);
 }

@@ -34,7 +34,7 @@ struct LoopbackNetwork::Impl {
   PayloadTransferPort* port = nullptr;  // 非拥有;测试注入并存活至析构
   struct Edge {
     int dst = -1;
-    std::vector<std::byte> stream;     // 信封+载荷拼接的边缘字节流(快照)
+    std::vector<std::byte> stream;     // 仅载荷的边缘字节流(快照;信封在 directory)
     std::vector<std::byte> directory;  // RCL1 目录帧
   };
   struct EndpointState {
@@ -53,7 +53,7 @@ struct LoopbackNetwork::Impl {
   ExchangeConfig cfg;
   std::uint64_t arena_capacity = kLoopbackArenaBytes;
   std::uint64_t round_seq = 0;
-  std::uint64_t submitted_waves = 0;  // 累计已搬运波次(与 RCCL counters 同语义)
+  std::uint64_t submitted_waves = 0;  // 累计已搬运波次(与 RCCL counters 同语义:不含自边)
   std::vector<EndpointState> endpoints;
   std::vector<std::unique_ptr<BlockExchange>> exchanges;
   std::function<void()> abort_hook;  // 测试注入的作业级失败入口
@@ -95,6 +95,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
     // 1) 目录解码(严格校验;发送侧内存自洽,失败属内部错误)。
     struct InEdge {
       int src = -1;
+      bool self = false;
       const LoopbackNetwork::Impl::Edge* edge = nullptr;
       BlockDirectory directory;
       std::vector<std::byte> landed;  // 接收端落点字节流
@@ -104,19 +105,26 @@ struct LoopbackOp : ExchangeOperation::Impl {
       for (const auto& edge : net->endpoints[s].outbound) {
         InEdge in;
         in.src = static_cast<int>(s);
+        in.self = edge.dst == static_cast<int>(s);
         in.edge = &edge;
         in.directory = decode_directory(edge.directory.data(), edge.directory.size(),
                                         static_cast<int>(s), edge.dst, net->round_seq);
-        in.landed.assign(edge.stream.size(), std::byte{0});
+        // 自边直达(与生产一致:不经 arena/波次),其余先清零待波次填充。
+        in.landed = in.self ? edge.stream
+                            : std::vector<std::byte>(edge.stream.size(), std::byte{0});
         inbound[static_cast<std::size_t>(edge.dst)].push_back(std::move(in));
       }
     }
-    // 2) 全局 W(每端点最小波数 + max;与生产同一纯函数契约)。
+    // 2) 全局 W(每端点最小波数 + max;与生产同一纯函数契约;自边不计入)。
     std::uint64_t waves = 0;
     for (std::size_t r = 0; r < count; ++r) {
       std::vector<std::uint64_t> out_lens, in_lens;
-      for (const auto& edge : net->endpoints[r].outbound) out_lens.push_back(edge.stream.size());
-      for (const auto& in : inbound[r]) in_lens.push_back(in.edge->stream.size());
+      for (const auto& edge : net->endpoints[r].outbound) {
+        if (edge.dst != static_cast<int>(r)) out_lens.push_back(edge.stream.size());
+      }
+      for (const auto& in : inbound[r]) {
+        if (!in.self) in_lens.push_back(in.edge->stream.size());
+      }
       const auto local = minimum_waves(out_lens.data(), out_lens.size(), in_lens.data(),
                                        in_lens.size(), net->arena_capacity);
       if (!local) throw_loopback("no feasible wave count within capacity");
@@ -152,6 +160,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
           std::uint64_t slot = 0;
           const auto& edges = net->endpoints[s].outbound;
           for (std::size_t e = 0; e < edges.size(); ++e) {
+            if (edges[e].dst == static_cast<int>(s)) continue;  // 自边不经 arena
             auto& cur = out_cursors[s][e];
             const std::uint64_t before = cur.slicer.cursor;
             const std::uint64_t chunk = cur.slicer.take();
@@ -186,6 +195,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
           std::size_t edge_idx = 0;
           for (const auto& in : inbound[d]) {
             auto& cur = in_cursors[d][edge_idx++];
+            if (in.self) continue;  // landed 已直达
             const std::uint64_t before = cur.slicer.cursor;
             const std::uint64_t chunk = cur.slicer.take();
             if (chunk == 0) continue;
@@ -333,6 +343,19 @@ class LoopbackExchange final : public BlockExchange {
     const ScratchBudget budget{net_.cfg.device_memory_budget_mb,
                                 net_.cfg.host_memory_budget_mb};
     for (auto& [dst, blocks] : per_dst_blocks) {
+      bool has_null = false;
+      for (const auto* block : blocks) has_null = has_null || block == nullptr;
+      if (has_null) {
+        const std::string what = "null block for dst " + std::to_string(dst);
+        if constexpr (kContractChecks) {
+          errored = true;
+          error = what;
+          blocks.clear();
+        } else {
+          throw_loopback(what);
+        }
+      }
+      if (blocks.empty()) continue;
       // 目录合同:每 dst 一条严格递增目录(按 id 排序;重复即拒)。
       std::sort(blocks.begin(), blocks.end(),
                 [](const compression::CompressedBlock* a,

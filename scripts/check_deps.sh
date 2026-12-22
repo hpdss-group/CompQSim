@@ -98,7 +98,7 @@ then
 fi
 # 旧符号禁止守卫(RCCL 迁移唯一路径,计划 C11/Step3):已删除的 IPC/打包/
 # 旧交换符号在源码零命中(文档与 exp/ 历史材料不在扫描范围)。
-old_hits=$(grep -rnE '\bIPC1\b|ipc_[a-z_]+\(|enable_device_ipc|kTag(Wire|Desc|IpcAck)Base|aggregate_blocks|aggregate_bytes|complete_may_block|MpiBlockExchange|IpcSlabManager|PackingConfig|message_upper_bound|kPacketBlockOverheadBytes' \
+old_hits=$(grep -rnE '\bIPC1\b|ipc_[a-z_]+\(|enable_device_ipc|kTag(Wire|Desc|IpcAck)Base|aggregate_blocks|aggregate_bytes|complete_may_block|MpiBlockExchange|IpcSlabManager|PackingConfig|message_upper_bound|kPacketBlockOverheadBytes|\bensure_staging\(|set_staging_limit|copy_h2d_batch|stage_d2h_batch|staging_event_ready|commit_d2h_batch|fail_staging_alloc_for_test|submit_poll_delay_for_test|async_error_after_submits_for_test|async_error_on_check_for_test|fail_unique_id_for_test|BulkTransportLease|physical_id_hash\(|ScatterCursor|staged_host' \
   "$root/src" "$root/include" "$root/apps" "$root/benchmark" "$root/utils" "$root/tests" 2>/dev/null \
   --include='*.cpp' --include='*.hpp' --include='*.hip' --include='*.inc' || true)
 if [[ -n "$old_hits" ]]; then

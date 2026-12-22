@@ -488,6 +488,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/pitch_nomination_tests.cpp
     tests/unit/bulk_wave_plan_tests.cpp
     tests/unit/rccl_directory_tests.cpp
+    tests/unit/rccl_async_wait_tests.cpp
     tests/unit/read_lease_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests
@@ -626,7 +627,7 @@ if(COMPQSIM_WITH_TESTS)
       ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=300;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
     compqsim_add_dist_driver(compqsim_rccl_fault_driver
       tests/mpi/rccl_fault_driver.cpp)
-    foreach(_fault_ok bad-directory staging-budget uid-failure staging-alloc-fail overlap partial-rebuild-query)
+    foreach(_fault_ok bad-directory staging-budget uid-failure staging-alloc-fail overlap partial-rebuild-query self-only staging-recovery rebuild-asym)
       add_test(NAME mpi_rccl_${_fault_ok}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_ok})
@@ -697,10 +698,13 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_query_alias_index_over_budget
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_query_budget_success_driver> alias-index-over-budget)
+    add_test(NAME mpi_query_staging_pollution
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_query_budget_success_driver> staging-pollution)
     set_tests_properties(mpi_query_batch_budget mpi_query_batch_over_budget
                          mpi_query_budget_reuse mpi_query_empty_shard_norm
                          mpi_query_alias_index mpi_query_alias_index_np1
-                         mpi_query_alias_index_over_budget PROPERTIES
+                         mpi_query_alias_index_over_budget mpi_query_staging_pollution PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "${_compqsim_mpi_test_env20}")
     # Window persistent-admission boundary: the retired publish-order vector

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -37,7 +38,6 @@ struct OutEntry {
   BlockId id = 0;
   compression::BlockMeta meta;
   BufferHandle payload;
-  std::uint64_t payload_off = 0;  // 在边载荷流中的字节偏移
 };
 
 struct OutEdge {
@@ -67,31 +67,11 @@ struct InEdge {
   std::uint64_t cursor_off = 0;
 };
 
-// transport 独占租约 RAII(与 transport 对象绑定,非会话计数):
-// 析构/显式 release 按对释放;获取失败抛 invalid_argument。
-struct ExclusiveGuard {
-  bulk::DeviceBulkTransport* held = nullptr;
-  ExclusiveGuard() = default;
-  ExclusiveGuard(const ExclusiveGuard&) = delete;
-  ExclusiveGuard& operator=(const ExclusiveGuard&) = delete;
-  ~ExclusiveGuard() { release(); }
-  void acquire(bulk::DeviceBulkTransport* t) {
-    t->acquire_exclusive();
-    held = t;
-  }
-  void release() noexcept {
-    if (held != nullptr) {
-      held->release_exclusive();
-      held = nullptr;
-    }
-  }
-};
-
 struct WavePlan {
   std::vector<bulk::WaveIo> sends;
   std::vector<bulk::WaveIo> recvs;
-  // 每条入边本波 [before, before+chunk)(与 recvs 同序,仅远端边)。
-  std::vector<std::pair<std::uint64_t, std::uint64_t>> in_ranges;
+  // 每条非自入边本波 chunk 长度(与非自入边迭代同序,含零块)。
+  std::vector<std::uint64_t> recv_chunks;
 };
 
 }  // namespace
@@ -110,7 +90,7 @@ namespace {
 
 struct RcclOp final : ExchangeOperation::Impl {
   RcclBlockExchange::State* owner = nullptr;
-  ExclusiveGuard lease_;  // transport 独占租约(begin 取得,complete/abandon 释放)
+  std::optional<bulk::ExclusiveTransportLease> lease_;  // begin 取得,complete/abandon 释放
   ReadLeaseSet leases;
   std::vector<OutEdge> out_edges;  // dst 升序
   std::vector<InEdge> in_edges;    // src 升序
@@ -120,7 +100,8 @@ struct RcclOp final : ExchangeOperation::Impl {
   bool round_open = false;
   bool submitted_any = false;
   std::uint64_t seq = 0;
-  enum class Phase { kSubmitting, kScatter, kCommit, kDone };
+  enum class Phase { kSubmitting, kInFlight, kDone };
+  bool self_async_ = false;  // 自边已排队异步拷贝(H2D/D2D/D2H)
   Phase phase = Phase::kDone;
 
   [[noreturn]] void fail_job(const char* what) {
@@ -143,7 +124,7 @@ struct RcclOp final : ExchangeOperation::Impl {
         }
       }
     }
-    lease_.release();
+    lease_.reset();
   }
 
   void close_round() {
@@ -155,18 +136,17 @@ struct RcclOp final : ExchangeOperation::Impl {
   }
 
   // ---- 拷贝分发 ----
-  // 源载荷段(设备指针或主机指针)+ 长度 → arena 发送/接收偏移。
-  // Host 段聚合到本波 H2D 批(共享 pinned tile),Device 段直接 D2D 入队。
+  // 源载荷段 → arena 发送偏移。Host 段经 copy_h2d bump 填充 staging tile
+  // (多小块共享同一 tile 不等待),Device 段直接 D2D 入队;全部在 submit 前入队。
   void queue_gather_piece(void* arena_base, std::uint64_t arena_off, const void* src,
-                          std::uint64_t bytes, bool src_is_device,
-                          std::vector<bulk::HostToDeviceCopy>& h2d) {
+                          std::uint64_t bytes, bool src_is_device) {
     if (bytes == 0) return;
     auto* transport = owner->transport;
-    std::byte* dst = static_cast<std::byte*>(arena_base) + arena_off;
+    auto* dst = static_cast<std::byte*>(arena_base) + arena_off;
     if (src_is_device) {
       transport->copy_d2d(dst, src, bytes);
     } else {
-      h2d.push_back(bulk::HostToDeviceCopy{dst, src, bytes});
+      transport->copy_h2d(dst, src, bytes);
     }
   }
 
@@ -174,14 +154,12 @@ struct RcclOp final : ExchangeOperation::Impl {
     submitted_any = true;  // 自此失败不可本地清理(在途拷贝可能引用源/落点)
     auto* transport = owner->transport;
     plan = WavePlan{};
-    std::vector<bulk::HostToDeviceCopy> h2d;
-    // 接收切片独立推导(src 升序槽累计)。
+    // 接收切片独立推导(src 升序槽累计);recv_chunks 与非自入边迭代同序(含零块)。
     std::uint64_t recv_slot = 0;
     for (auto& in : in_edges) {
       if (in.self) continue;
-      const std::uint64_t before = in.slicer.cursor;
       const std::uint64_t chunk = in.slicer.take();
-      plan.in_ranges.emplace_back(before, chunk);
+      plan.recv_chunks.push_back(chunk);
       if (chunk > 0) {
         plan.recvs.push_back(bulk::WaveIo{in.src, recv_slot, chunk});
         recv_slot += chunk;
@@ -211,8 +189,7 @@ struct RcclOp final : ExchangeOperation::Impl {
                               : owner->port->host_read(entry.payload,
                                                        entry.meta.payload_len);
         queue_gather_piece(transport->send_arena(), send_slot + copied,
-                           static_cast<const std::byte*>(src) + out.cursor_off, n, is_dev,
-                           h2d);
+                           static_cast<const std::byte*>(src) + out.cursor_off, n, is_dev);
         copied += n;
         remaining -= n;
         out.cursor_off += n;
@@ -224,16 +201,24 @@ struct RcclOp final : ExchangeOperation::Impl {
       plan.sends.push_back(bulk::WaveIo{out.dst, send_slot, chunk});
       send_slot += chunk;
     }
-    // 自发自收:本地直达拷贝每轮仅首波执行一次(同流,事件覆盖)。
-    if (w == 0) queue_self_copies(&h2d);
-    // 本波全部 Host→Device 段一次聚合入队(此前所有 D2D 已入队)。
-    if (!h2d.empty()) transport->copy_h2d_batch(h2d.data(), h2d.size());
+    // 自发自收:本地直达拷贝每轮仅首波执行一次(同流,波次事件覆盖)。
+    if (w == 0) queue_self_gather();
     transport->submit_wave(plan.sends.data(), plan.sends.size(), plan.recvs.data(),
                            plan.recvs.size());
-    phase = Phase::kSubmitting;
+    // 同步接受(热路径)当场排齐 scatter 并记录事件;仅真 InProgress 才轮询。
+    if (!transport->submit_in_progress()) {
+      queue_scatter();
+      transport->record_event();
+      phase = Phase::kInFlight;
+    } else {
+      phase = Phase::kSubmitting;
+    }
   }
 
-  void queue_self_copies(std::vector<bulk::HostToDeviceCopy>* h2d = nullptr);
+  void queue_self_gather();
+  void queue_self_d2h();
+  void queue_self_copies_sync();
+  void queue_scatter();
 
   const InEdge* self_in_edge() const {
     for (const auto& cand : in_edges) {
@@ -292,20 +277,12 @@ struct RcclOp final : ExchangeOperation::Impl {
     try {
       if (phase == Phase::kSubmitting) {
         if (!transport->poll_submit()) return false;
-        begin_scatter();
-        phase = Phase::kScatter;
-        return false;
-      }
-      if (phase == Phase::kScatter) {
-        // 事件推进期间持续检查 communicator 异步错误(提交接受后故障);
-        // scatter 本身不阻塞:仅暂存/查询/回填,无流同步。
-        transport->check_async_error();
-        if (!scatter_step()) return false;
+        queue_scatter();
         transport->record_event();
-        phase = Phase::kCommit;
-        return false;
+        phase = Phase::kInFlight;  // 直通下方事件检查,不空转一轮
       }
-      // kCommit:事件等待期间持续检查 communicator 异步错误(提交接受后故障)。
+      // kInFlight:事件推进期间持续检查 communicator 异步错误。
+      // event_ready 内部排干 D2H tile 队列后才查波次事件。
       transport->check_async_error();
       if (!transport->event_ready()) return false;
       ++wave;
@@ -318,131 +295,6 @@ struct RcclOp final : ExchangeOperation::Impl {
     } catch (const std::exception& e) {
       fail_job(e.what());
     }
-  }
-
-  // Scatter 状态机:recv arena → 落点。Device 落点立即 D2D 入队;Host 落点
-  // 按 staging 容量聚合成 D2H 批,发起后记录 tile 事件,下一次 poll 完成
-  // 事件查询后再 CPU 回填。游标按 (边, 波内区间, 条目) 顺序推进。
-  struct ScatterCursor {
-    std::size_t edge = 0;
-    std::size_t range = 0;
-    std::uint64_t slot = 0;       // 当前边在本波的 recv arena 基址
-    std::uint64_t remaining = 0;  // 当前边本波剩余字节
-    std::uint64_t copied = 0;     // 当前边本波已处理字节
-  };
-  ScatterCursor scatter;
-  std::vector<bulk::DeviceToHostCopy> staged_host;
-  std::uint64_t staged_bytes = 0;
-
-  void begin_scatter() {
-    scatter = ScatterCursor{};
-    staged_host.clear();
-    staged_bytes = 0;
-    next_scatter_edge();
-  }
-
-  // 定位下一条非 self 边的非空波内区间;scatter.slot 为累计 recv arena 基址。
-  void next_scatter_edge() {
-    while (scatter.edge < in_edges.size()) {
-      if (in_edges[scatter.edge].self) {
-        ++scatter.edge;
-        continue;
-      }
-      const auto [before, chunk] = plan.in_ranges[scatter.range++];
-      (void)before;
-      if (chunk == 0) {
-        ++scatter.edge;
-        continue;
-      }
-      scatter.remaining = chunk;
-      scatter.copied = 0;
-      return;
-    }
-    scatter.remaining = 0;
-  }
-
-  void flush_staged_host() {
-    auto* transport = owner->transport;
-    transport->stage_d2h_batch(staged_host.data(), staged_host.size());
-    // 保留 staged_host/staged_bytes 作为待回填的 tile 内容;commit 后清零。
-  }
-
-  bool scatter_step() {
-    auto* transport = owner->transport;
-    // 1) 已暂存 Host 批:事件完成才允许 CPU 回填。
-    if (!staged_host.empty()) {
-      if (!transport->staging_event_ready()) return false;
-      transport->commit_d2h_batch(staged_host.data(), staged_host.size());
-      staged_host.clear();
-      staged_bytes = 0;
-    }
-    // 2) 逐段推进;Host 段填满 staging 后必须等待下一次 poll 回填。
-    while (true) {
-      if (scatter.remaining == 0) {
-        scatter.slot += scatter.copied;
-        ++scatter.edge;
-        next_scatter_edge();
-        if (scatter.remaining == 0) break;
-      }
-      auto& in = in_edges[scatter.edge];
-      auto& entry = in.entries[in.cursor_entry];
-      const std::uint64_t avail = entry.meta.payload_len - in.cursor_off;
-      if (avail == 0) {
-        ++in.cursor_entry;
-        in.cursor_off = 0;
-        continue;
-      }
-      const std::uint64_t n = std::min(avail, scatter.remaining);
-      const std::uint64_t arena_off = scatter.slot + scatter.copied;
-      const std::byte* arena_src =
-          static_cast<const std::byte*>(transport->recv_arena()) + arena_off;
-      if (entry.landing.tier == MemoryTier::kDevice) {
-        void* dst = static_cast<std::byte*>(
-                        owner->port->device_write(entry.landing, entry.meta.payload_len)) +
-                    in.cursor_off;
-        transport->copy_d2d(dst, arena_src, n);
-      } else {
-        const std::uint64_t cap = transport->staging_in_use();
-        if (cap == 0) {
-          throw_rccl("host landing without prepared pinned staging");
-        }
-        const std::uint64_t room = cap - staged_bytes;
-        const std::uint64_t stage_n = std::min(n, room);
-        if (stage_n == 0) {
-          flush_staged_host();
-          return false;
-        }
-        std::byte* dst = owner->port->host_write(entry.landing, entry.meta.payload_len) +
-                         in.cursor_off;
-        staged_host.push_back(bulk::DeviceToHostCopy{arena_src, dst, stage_n});
-        staged_bytes += stage_n;
-        // tile 填满时先发起,下一 poll 回填后再继续本段。
-        if (staged_bytes == cap) {
-          flush_staged_host();
-          scatter.copied += stage_n;
-          scatter.remaining -= stage_n;
-          in.cursor_off += stage_n;
-          if (in.cursor_off == entry.meta.payload_len) {
-            ++in.cursor_entry;
-            in.cursor_off = 0;
-          }
-          return false;
-        }
-      }
-      scatter.copied += n;
-      scatter.remaining -= n;
-      in.cursor_off += n;
-      if (in.cursor_off == entry.meta.payload_len) {
-        ++in.cursor_entry;
-        in.cursor_off = 0;
-      }
-    }
-    // 3) 全部段已处理;最后一个 Host 批仍须等待并回填。
-    if (!staged_host.empty()) {
-      flush_staged_host();
-      return false;
-    }
-    return true;
   }
 
   std::vector<compression::CompressedBlock> complete() override {
@@ -464,7 +316,7 @@ struct RcclOp final : ExchangeOperation::Impl {
       }
     }
     leases.release();
-    lease_.release();
+    lease_.reset();
     finished = true;
     close_round();
     return result;
@@ -482,81 +334,154 @@ struct RcclOp final : ExchangeOperation::Impl {
   }
 };
 
-void RcclOp::queue_self_copies(std::vector<bulk::HostToDeviceCopy>* h2d) {
-  // 自边:out.entries 与对应 in.entries 同目录同序。
-  std::vector<bulk::HostToDeviceCopy> local;
-  auto& batch = h2d != nullptr ? *h2d : local;
-  for (auto& out : out_edges) {
+void RcclOp::queue_self_gather() {
+  // 自边 gather:out.entries 与对应 in.entries 同目录同序。
+  // Host→Device/Device→Device 入队;Host→Host 立即 memcpy;Device→Host 推迟到首波 scatter。
+  bool has_self_out = false;
+  for (const auto& out : out_edges) has_self_out = has_self_out || out.self;
+  if (!has_self_out) return;
+  const InEdge* in = self_in_edge();
+  if (in == nullptr) throw_rccl("self edge without landing edge");
+  auto* transport = owner->transport;
+  for (const auto& out : out_edges) {
     if (!out.self) continue;
-    // 找同源 in_edge(self 的 src == 本 rank)。
-    InEdge* in = nullptr;
-    for (auto& cand : in_edges) {
-      if (cand.self) { in = &cand; break; }
-    }
-    if (in == nullptr) throw_rccl("self edge without landing edge");
-    auto* transport = owner->transport;
     for (std::size_t i = 0; i < out.entries.size(); ++i) {
       const auto& oe = out.entries[i];
-      auto& ie = in->entries[i];
+      const auto& ie = in->entries[i];
       if (oe.meta.payload_len == 0) continue;
       const bool src_dev = oe.payload.tier == MemoryTier::kDevice && !oe.payload.null();
       const bool dst_dev = ie.landing.tier == MemoryTier::kDevice;
-      if (transport != nullptr) {
-        const void* src = src_dev ? owner->port->device_read(oe.payload)
-                                  : owner->port->host_read(oe.payload, oe.meta.payload_len);
-        if (dst_dev) {
-          void* dst = owner->port->device_write(ie.landing, ie.meta.payload_len);
-          if (src_dev) {
-            transport->copy_d2d(dst, src, oe.meta.payload_len);
-          } else {
-            batch.push_back(bulk::HostToDeviceCopy{dst, src, oe.meta.payload_len});
-          }
-        } else {
-          std::byte* dst = owner->port->host_write(ie.landing, ie.meta.payload_len);
-          if (src_dev) {
-            transport->copy_d2h(dst, src, oe.meta.payload_len);
-          } else {
-            std::memcpy(dst, src, oe.meta.payload_len);
-          }
-        }
-      } else {
-        // R==1 同步路径(port 批量原语;末尾统一同步流)。
-        const ScratchBudget budget{owner->cfg.device_memory_budget_mb,
-                                    owner->cfg.host_memory_budget_mb};
-        if (src_dev && dst_dev) {
-          const ScatterItem item{owner->port->device_write(ie.landing, ie.meta.payload_len),
-                                 0, oe.meta.payload_len};
-          owner->port->scatter_d2d(owner->cfg.device_id,
-                                   owner->port->device_read(oe.payload), &item, 1, false,
-                                   budget);
-        } else if (!src_dev && dst_dev) {
-          const ScatterItem item{owner->port->device_write(ie.landing, ie.meta.payload_len),
-                                 0, oe.meta.payload_len};
-          owner->port->scatter_h2d_batch(owner->cfg.device_id,
-                                         owner->port->host_read(oe.payload,
-                                                              oe.meta.payload_len),
-                                         &item, 1, budget);
-        } else if (src_dev && !dst_dev) {
-          const GatherItem item{owner->port->device_read(oe.payload), 0,
-                                oe.meta.payload_len};
-          owner->port->gather_d2h_batch(owner->cfg.device_id,
-                                        owner->port->host_write(ie.landing,
-                                                              ie.meta.payload_len),
-                                        &item, 1, budget);
-        } else {
-          std::memcpy(owner->port->host_write(ie.landing, ie.meta.payload_len),
-                      owner->port->host_read(oe.payload, oe.meta.payload_len),
-                      oe.meta.payload_len);
-        }
+      if (src_dev && dst_dev) {
+        transport->copy_d2d(owner->port->device_write(ie.landing, ie.meta.payload_len),
+                            owner->port->device_read(oe.payload), oe.meta.payload_len);
+        self_async_ = true;
+      } else if (!src_dev && dst_dev) {
+        transport->copy_h2d(owner->port->device_write(ie.landing, ie.meta.payload_len),
+                            owner->port->host_read(oe.payload, oe.meta.payload_len),
+                            oe.meta.payload_len);
+        self_async_ = true;
+      } else if (!src_dev && !dst_dev) {
+        std::memcpy(owner->port->host_write(ie.landing, ie.meta.payload_len),
+                    owner->port->host_read(oe.payload, oe.meta.payload_len),
+                    oe.meta.payload_len);
+      }  // src_dev && !dst_dev:queue_self_d2h 处理
+    }
+  }
+}
+
+void RcclOp::queue_self_d2h() {
+  bool has_self_out = false;
+  for (const auto& out : out_edges) has_self_out = has_self_out || out.self;
+  if (!has_self_out) return;
+  const InEdge* in = self_in_edge();
+  if (in == nullptr) throw_rccl("self edge without landing edge");
+  auto* transport = owner->transport;
+  for (const auto& out : out_edges) {
+    if (!out.self) continue;
+    for (std::size_t i = 0; i < out.entries.size(); ++i) {
+      const auto& oe = out.entries[i];
+      const auto& ie = in->entries[i];
+      if (oe.meta.payload_len == 0) continue;
+      const bool src_dev = oe.payload.tier == MemoryTier::kDevice && !oe.payload.null();
+      const bool dst_dev = ie.landing.tier == MemoryTier::kDevice;
+      if (src_dev && !dst_dev) {
+        transport->copy_d2h(owner->port->host_write(ie.landing, ie.meta.payload_len),
+                            owner->port->device_read(oe.payload), oe.meta.payload_len);
+        self_async_ = true;
       }
     }
-    if (owner->transport == nullptr && owner->cfg.device_id >= 0) {
-      owner->port->sync_copy_stream(owner->cfg.device_id);
+  }
+}
+
+void RcclOp::queue_scatter() {
+  // recv arena → 落点:Device 落点立即 D2D 入队;Host 落点仅入队内部 D2H 队列
+  // (transport 按 tile 打包/切片,record_event/event_ready 时排干)。
+  auto* transport = owner->transport;
+  std::uint64_t slot = 0;
+  std::size_t range = 0;
+  for (auto& in : in_edges) {
+    if (in.self) continue;
+    const std::uint64_t chunk = plan.recv_chunks[range++];
+    std::uint64_t remaining = chunk;
+    std::uint64_t chunk_done = 0;
+    while (remaining > 0) {
+      auto& entry = in.entries[in.cursor_entry];
+      const std::uint64_t avail = entry.meta.payload_len - in.cursor_off;
+      if (avail == 0) {
+        ++in.cursor_entry;
+        in.cursor_off = 0;
+        continue;
+      }
+      const std::uint64_t n = std::min(avail, remaining);
+      const std::byte* arena_src =
+          static_cast<const std::byte*>(transport->recv_arena()) + slot + chunk_done;
+      if (entry.landing.tier == MemoryTier::kDevice) {
+        void* dst = static_cast<std::byte*>(
+                        owner->port->device_write(entry.landing, entry.meta.payload_len)) +
+                    in.cursor_off;
+        transport->copy_d2d(dst, arena_src, n);
+      } else {
+        if (transport->staging_in_use() == 0) {
+          throw_rccl("host landing without prepared pinned staging");
+        }
+        std::byte* dst = owner->port->host_write(entry.landing, entry.meta.payload_len) +
+                         in.cursor_off;
+        transport->copy_d2h(dst, arena_src, n);
+      }
+      chunk_done += n;
+      remaining -= n;
+      in.cursor_off += n;
+      if (in.cursor_off == entry.meta.payload_len) {
+        ++in.cursor_entry;
+        in.cursor_off = 0;
+      }
+    }
+    slot += chunk;
+  }
+  if (wave == 0) queue_self_d2h();
+}
+
+void RcclOp::queue_self_copies_sync() {
+  // R==1 同步路径(port 批量原语;末尾统一同步流)。
+  bool has_self_out = false;
+  for (const auto& out : out_edges) has_self_out = has_self_out || out.self;
+  if (!has_self_out) return;
+  const InEdge* in = self_in_edge();
+  if (in == nullptr) throw_rccl("self edge without landing edge");
+  const ScratchBudget budget{owner->cfg.device_memory_budget_mb,
+                              owner->cfg.host_memory_budget_mb};
+  for (const auto& out : out_edges) {
+    if (!out.self) continue;
+    for (std::size_t i = 0; i < out.entries.size(); ++i) {
+      const auto& oe = out.entries[i];
+      const auto& ie = in->entries[i];
+      if (oe.meta.payload_len == 0) continue;
+      const bool src_dev = oe.payload.tier == MemoryTier::kDevice && !oe.payload.null();
+      const bool dst_dev = ie.landing.tier == MemoryTier::kDevice;
+      if (src_dev && dst_dev) {
+        const ScatterItem item{owner->port->device_write(ie.landing, ie.meta.payload_len), 0,
+                               oe.meta.payload_len};
+        owner->port->scatter_d2d(owner->cfg.device_id, owner->port->device_read(oe.payload),
+                                 &item, 1, false, budget);
+      } else if (!src_dev && dst_dev) {
+        const ScatterItem item{owner->port->device_write(ie.landing, ie.meta.payload_len), 0,
+                               oe.meta.payload_len};
+        owner->port->scatter_h2d_batch(owner->cfg.device_id,
+                                       owner->port->host_read(oe.payload, oe.meta.payload_len),
+                                       &item, 1, budget);
+      } else if (src_dev && !dst_dev) {
+        const GatherItem item{owner->port->device_read(oe.payload), 0, oe.meta.payload_len};
+        owner->port->gather_d2h_batch(owner->cfg.device_id,
+                                      owner->port->host_write(ie.landing, ie.meta.payload_len),
+                                      &item, 1, budget);
+      } else {
+        std::memcpy(owner->port->host_write(ie.landing, ie.meta.payload_len),
+                    owner->port->host_read(oe.payload, oe.meta.payload_len),
+                    oe.meta.payload_len);
+      }
     }
   }
-  if (h2d == nullptr && owner->transport != nullptr && !local.empty()) {
-    owner->transport->copy_h2d_batch(local.data(), local.size());
-  }
+  if (owner->cfg.device_id >= 0) owner->port->sync_copy_stream(owner->cfg.device_id);
 }
 
 }  // namespace
@@ -593,7 +518,7 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
   // 独占租约先行(轮次登记之前):第二个操作在同一 transport 上 begin
   // 直接失败,不登记轮次、不触碰在途数据。
   if (st.transport != nullptr) {
-    op->lease_.acquire(st.transport);
+    op->lease_.emplace(*st.transport);
   }
   detail::note_exchange_round_open();
   op->round_open = true;
@@ -619,6 +544,13 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
       blocks.insert(blocks.end(), out.blocks.begin(), out.blocks.end());
     }
     for (auto& [dst, blocks] : per_dst) {
+      bool has_null = false;
+      for (const auto* block : blocks) has_null = has_null || block == nullptr;
+      if (has_null) {
+        set_error("null block for dst " + std::to_string(dst));
+        blocks.clear();
+        continue;
+      }
       std::sort(blocks.begin(), blocks.end(),
                 [](const compression::CompressedBlock* a,
                    const compression::CompressedBlock* b) { return a->id < b->id; });
@@ -645,7 +577,6 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
         entry.id = block->id;
         entry.meta = block->meta;
         entry.payload = block->payload;
-        entry.payload_off = off;
         off += entry.meta.payload_len;  // 数据面仅载荷;信封只存在于目录
         edge.entries.push_back(std::move(entry));
       }
@@ -764,23 +695,20 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
         // 跨层(Host↔Device)同样需要。容量只在此处(投票前)申请或扩容,
         // 传输阶段不再分配(审阅 P1-3/P1-4)。
         const std::uint64_t host_bytes = op->host_staging_bytes();
-        if (host_bytes > 0) {
-          const std::uint64_t in_use = st.transport->staging_in_use();
-          const std::uint64_t needed = std::min(kStagingCapBytes, host_bytes);
-          std::uint64_t limit_total = std::max(in_use, needed);
-          if (st.cfg.host_memory_budget_mb != 0) {
-            // occupied 已含现存 staging 登记;新增量上限 = 当前余量。
-            const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
-            const std::uint64_t occupied = st.port->host_occupied_bytes();
-            const std::uint64_t room = budget > occupied ? budget - occupied : 0;
-            const std::uint64_t growth_want = needed > in_use ? needed - in_use : 0;
-            if (growth_want > room && room == 0 && in_use == 0) {
-              set_error("host budget exhausted for pinned staging");
-            }
-            limit_total = in_use + std::min(growth_want, room);
-          }
-          st.transport->set_staging_limit(limit_total);
-          if (st.transport->ensure_staging(needed) == 0) {
+        const std::uint64_t in_use = st.transport->staging_in_use();
+        const std::uint64_t needed = std::min(kStagingCapBytes, host_bytes);
+        // 防下溢净余量口径(与查询路径共用):occupied 已含现存 staging 登记,
+        // 以 occupied-in_use 为非 staging 占用基数,上限 = 预算 - 基数。
+        std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
+        if (st.cfg.host_memory_budget_mb != 0) {
+          const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
+          const std::uint64_t occupied = st.port->host_occupied_bytes();
+          const std::uint64_t base = occupied > in_use ? occupied - in_use : 0;
+          max_total = budget > base ? budget - base : 0;
+        }
+        // 本轮无 Host 搬运但存在预算时也要收缩超额闲置 staging(跨 run 恢复)。
+        if (needed > 0 || (st.cfg.host_memory_budget_mb != 0 && in_use > max_total)) {
+          if (st.transport->prepare_staging(needed, max_total) == 0 && needed > 0) {
             set_error("pinned staging unavailable");
           }
         }
@@ -841,18 +769,19 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
     ++st.round_seq;
     if (size_ == 1 || st.transport == nullptr) {
       op->submitted_any = true;
-      op->queue_self_copies();  // 同步 port 路径
+      op->queue_self_copies_sync();  // 同步 port 路径
       if (st.transport != nullptr) st.transport->stream_synchronize();
       op->phase = RcclOp::Phase::kDone;
     } else if (waves == 0) {
+      // 无远端流量:自边 gather → 自边 D2H 入队 → 事件等待(无异步工作直接完成)。
       op->submitted_any = true;
-      op->queue_self_copies();
-      op->phase = RcclOp::Phase::kCommit;
-      op->wave = 0;
-      if (op->out_edges.size() == 0 && op->in_edges.size() == 0) {
-        op->phase = RcclOp::Phase::kDone;
-      } else {
+      op->queue_self_gather();
+      op->queue_self_d2h();
+      if (op->self_async_) {
         st.transport->record_event();
+        op->phase = RcclOp::Phase::kInFlight;
+      } else {
+        op->phase = RcclOp::Phase::kDone;
       }
     } else {
       op->queue_wave(0);

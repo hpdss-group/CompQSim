@@ -98,10 +98,15 @@ if [[ "$multi" == 1 ]]; then
   if [[ -n "${ASAN_OPTIONS:-}" ]]; then
     args+=(-x ASAN_OPTIONS)
   fi
-  # env.sh 引入的运行时变量(影响 HIP/OpenMP 行为):不会自动传播到远端
-  # rank,而各 rank 环境必须一致 —— 有值则经 -x 对齐(仅 CompQSim 可读的
-  # 两项;NCCL/RCCL 变量 MPI/UCX 不消费,不传)。
-  for _v in HSA_FORCE_FINE_GRAIN_PCIE OMP_NUM_THREADS; do
+  # env.sh 引入的运行时变量:不会自动传播到远端 rank,而各 rank 环境
+  # 必须一致 —— 有值则经 -x 按名对齐(HSA/OMP 影响 HIP/OpenMP;RCCL
+  # 数据面已启用,§② 的 NCCL_/RCCL_ 调优变量由 librccl 在远端 rank
+  # 的 communicator 初始化时消费,值唯一来自 scripts/env.sh,本脚本
+  # 不硬编码调优值,NCCL_NCHANNELS_PER_NET_PEER 仅在 env.sh 导出时传)。
+  for _v in HSA_FORCE_FINE_GRAIN_PCIE OMP_NUM_THREADS \
+            NCCL_PXN_DISABLE NCCL_P2P_PXN_LEVEL RCCL_PXN_GPU_BALANCE \
+            NCCL_NCHANNELS_PER_PEER NCCL_MIN_P2P_NCHANNELS \
+            NCCL_MAX_P2P_NCHANNELS NCCL_NCHANNELS_PER_NET_PEER; do
     [[ -n "${!_v:-}" ]] && args+=(-x "$_v")
   done
 fi

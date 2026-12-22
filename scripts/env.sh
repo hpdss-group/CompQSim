@@ -3,8 +3,7 @@
 
 # 本文件分三段:
 #   ① CompQSim 当前实际消费的变量(活跃);
-#   ② RCCL/训练栈变量(为后移的 RCCL 接入预留,当前无消费者,
-#      整块注释 —— 取消注释即恢复);
+#   ② RCCL 变量(RCCL 数据面已启用,PXN 核心行已生效,见 §②);
 #   ③ 站点专属注释块(文末,选用时取消注释)。
 # 注意:本文件会被 source 进交互 shell 与 set -euo pipefail 的脚本,只
 # 导出有消费者的变量;尤其**不导出 COMPQSIM_MPI_HOSTFILE** —— 它是
@@ -25,31 +24,28 @@ export COMPQSIM_MPI_SSH_AGENT="ssh -p ${COMPQSIM_SSH_PORT} ${COMPQSIM_SSH_OPTS}"
 # 节点 IB 设备,无 IB 直接报错退出,不回退默认设备枚举;ob1 跨节点在
 # MPI_Init 挂起)。
 
-# ===== ② RCCL / 训练栈变量(接入 RCCL 时取消注释;当前无消费者)=====
-# 说明:CompQSim 现走 MPI+UCX,HIP 之外的这些导出对当前路径无效;
-# RCCL/GPU-aware 传输接入(后移项)时按需恢复。
-# export PYTHONWARNINGS=ignore
-# export TOKENIZERS_PARALLELISM=false
-# export TORCH_CPP_LOG_LEVEL=fatal
-# export GLOG_minloglevel=3
-# export CUDA_DEVICE_MAX_CONNECTIONS=1
+# ===== ② RCCL 变量(RCCL 数据面已启用;PXN 核心行生效)=====
+# 说明:RCCL 已在代码中启用(src/backend/hip/comm/rccl_transport.hip 的
+# ncclCommInitRankConfig),PXN 核心行仅在 RCCL communicator 初始化时
+# 被消费(MPI/UCX 路径不读这些变量)。无消费者或未经实测的变量已删除,
+# 需要时查 git 历史与 exp/GATE0_RCCL.md,勿盲目恢复。
+# 全仓唯一设置点:其他脚本不得硬编码 NCCL_/RCCL_ 调优值,只经 source
+# 本文件 + mpirun -x 按名透传(例外:exp GATE0 sweep 变体、rccl_wrap
+# 逐节点 HCA 发现,均须在各自脚本注明)。
 # 2026-12-21 RCCL 2.22.3 实测(2N/3N/4N×8,ncclSend/Recv,NET/IB):
-#   默认 NET_GDR_LEVEL=4 只覆盖 HCA 同 NUMA 的 1/8 DCU(2N×8 仅 16GB/s/节点);
-#   推荐:NET_GDR_LEVEL=7(或 P2P_PXN_LEVEL=2)+ 每 peer 3 个 P2P 通道;
-#   32 rank 以上再加 NCHANNELS_PER_NET_PEER=6。
-#   实测:2N 28.3、3N 29.6~30.0、4N 28.0~28.6 GB/s/节点,全通道 GDRDMA。
-# export NCCL_DEBUG=INFO
-# export NCCL_DEBUG_SUBSYS=INIT,NET
-# export NCCL_ALGO=Ring
-# export NCCL_MAX_NCHANNELS=32
-# export NCCL_MIN_NCHANNELS=32
-# export NCCL_NET_GDR_LEVEL=7
-# export NCCL_NCHANNELS_PER_PEER=3
-# export NCCL_MIN_P2P_NCHANNELS=3
-# export NCCL_MAX_P2P_NCHANNELS=3
+#   默认 NET_GDR_LEVEL=4 只覆盖 HCA 同 NUMA 的 1/8 DCU(2N×8 仅 16GB/s/节点)。
+#   BW 机器管理员口径:禁止把 NET_GDR_LEVEL 设为 7,会掉卡 —— 本文件
+#   显式 unset 该变量防继承污染,改用等价 PXN 路径(距离 7 重映射为 4,
+#   全通道 GDRDMA;2N 28.29、3N 29.74~29.90 GB/s/节点,与设为 7 同量级;
+#   4N×8 的 PXN 组合未同表验证,上 BW 前需复测)。
+export NCCL_PXN_DISABLE=0
+export RCCL_PXN_GPU_BALANCE=1
+export NCCL_P2P_PXN_LEVEL=2
+export NCCL_NCHANNELS_PER_PEER=3
+export NCCL_MIN_P2P_NCHANNELS=3
+export NCCL_MAX_P2P_NCHANNELS=3
+# 32 rank 以上取消下行注释(GATE0 4N 实测必需):
 # export NCCL_NCHANNELS_PER_NET_PEER=6
-# export RCCL_SDMA_COPY_ENABLE=0
-# export TRITON_HOME=/tmp
 
 # ===== GJ集群(管理口 10.18.133.80~83;业务口 192.168.50.80~83;ssh 实测均 2282)=====
 # env.sh 经 NFS 共享、各节点 source 同一份文件, 因此按节点自动探测, 不能写死:

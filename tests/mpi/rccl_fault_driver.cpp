@@ -5,6 +5,7 @@
 //   abandon         提交后放弃操作 → 作业级 Abort(期望非零退出)
 //   rebuild         占用中重建被拒 → 完成后重建成功并继续交换
 // 正常返回(0)= 期望行为成立;async-error/abandon 场景正常返回 = 故障未触发(返回 1)。
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -28,6 +29,7 @@
 #include "runtime/memory_payload_port.hpp"
 #include "runtime/transport_setup.hpp"
 #include "support/block_fixture.hpp"
+#include "support/fault_transport.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
@@ -136,7 +138,6 @@ int run_async_error() {
   cfg.arena_capacity = std::uint64_t{64} << 10;
   cfg.staging_capacity = std::uint64_t{8} << 20;
   cfg.tile_bytes = cfg.arena_capacity;
-  cfg.async_error_after_submits_for_test = 0;  // 首波 poll 即注入异步错误
   std::array<std::byte, 128> uid{};
   if (g_rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
   {
@@ -146,9 +147,11 @@ int run_async_error() {
   }
   cfg.unique_id = uid;
   auto transport = compqsim::bulk::create_device_bulk_transport(cfg);
+  compqsim::test::FaultTransport faulted(transport.get());
+  faulted.async_error_after_submits = 0;  // 首波 poll 即注入异步错误
   comm::RcclExchangeConfig ecfg;
   ecfg.device_id = g_device;
-  comm::RcclBlockExchange exchange(transport.get(), &g_port, ecfg);
+  comm::RcclBlockExchange exchange(&faulted, &g_port, ecfg);
   std::deque<cf::CompressedBlock> storage;
   storage.push_back(make_host_block(400 + g_rank, 4096));
   auto op = exchange.begin(ring_outbound(storage, &storage.back()));
@@ -175,12 +178,15 @@ int run_uid_failure() {
   // rank0 unique-id 生成失败注入:全体一致拒绝(不挂广播),随后正常 ensure 成功。
   compqsim::runtime::SessionTransportRequest bad;
   bad.device_id = g_device;
-  bad.fail_unique_id_for_test = true;
   bool threw = false;
   try {
-    compqsim::runtime::ensure_session_transport(bad);
-  } catch (const compqsim::UniformConfigError&) {
-    threw = true;
+    compqsim::runtime::detail::ensure_session_transport_with_uid_gen(
+        bad, []() -> std::array<std::byte, 128> {
+          throw std::runtime_error("injected unique id failure (test seam)");
+        });
+  } catch (const compqsim::UniformConfigError& e) {
+    threw = std::string(e.what()).find("injected unique id failure") != std::string::npos;
+    std::fprintf(stderr, "[rank %d] uid-failure root cause preserved: %s\n", g_rank, e.what());
   }
   if (!threw) die("unique-id failure was not collectively rejected");
   auto* transport = ensure_dev(g_device);
@@ -189,8 +195,15 @@ int run_uid_failure() {
   return 0;
 }
 
-compqsim::bulk::DeviceBulkTransport* make_test_transport(bool fail_staging,
-                                                         std::uint64_t error_on_check) {
+struct FaultyTransport {
+  std::unique_ptr<compqsim::bulk::DeviceBulkTransport> inner;
+  compqsim::test::FaultTransport wrap;
+  explicit FaultyTransport(std::unique_ptr<compqsim::bulk::DeviceBulkTransport> t)
+      : inner(std::move(t)), wrap(inner.get()) {}
+  compqsim::bulk::DeviceBulkTransport* get() { return &wrap; }
+};
+
+FaultyTransport make_test_transport(bool fail_staging, std::uint64_t error_on_check) {
   compqsim::bulk::BulkTransportConfig cfg;
   cfg.rank = g_rank;
   cfg.size = g_size;
@@ -198,8 +211,6 @@ compqsim::bulk::DeviceBulkTransport* make_test_transport(bool fail_staging,
   cfg.arena_capacity = std::uint64_t{64} << 10;
   cfg.staging_capacity = std::uint64_t{8} << 20;
   cfg.tile_bytes = cfg.arena_capacity;
-  cfg.fail_staging_alloc_for_test = fail_staging;
-  cfg.async_error_on_check_for_test = error_on_check;
   std::array<std::byte, 128> uid{};
   if (g_rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
   {
@@ -208,14 +219,15 @@ compqsim::bulk::DeviceBulkTransport* make_test_transport(bool fail_staging,
     std::copy(bytes.begin(), bytes.end(), uid.begin());
   }
   cfg.unique_id = uid;
-  auto* t = compqsim::bulk::create_device_bulk_transport(cfg).release();
-  return t;
+  FaultyTransport transport(compqsim::bulk::create_device_bulk_transport(cfg));
+  transport.wrap.fail_staging_alloc = fail_staging;
+  transport.wrap.async_error_on_check = error_on_check;
+  return transport;
 }
 
 int run_staging_alloc_fail() {
   // pinned staging 首次分配失败汇入准备错误票:全体一致清理失败且可复用。
-  auto* raw = make_test_transport(true, std::numeric_limits<std::uint64_t>::max());
-  std::unique_ptr<compqsim::bulk::DeviceBulkTransport> transport(raw);
+  auto transport = make_test_transport(true, std::numeric_limits<std::uint64_t>::max());
   comm::RcclExchangeConfig cfg;
   cfg.device_id = g_device;
   comm::RcclBlockExchange exchange(transport.get(), &g_port, cfg);
@@ -230,7 +242,7 @@ int run_staging_alloc_fail() {
     std::fprintf(stderr, "[rank %d] staging-alloc-fail rejected: %s\n", g_rank, e.what());
   }
   if (!threw) die("pinned staging allocation failure was not rejected at prepare");
-  transport.reset();
+  transport.inner.reset();
   auto* good = ensure_dev(g_device);
   comm::RcclBlockExchange exchange2(good, &g_port, cfg);
   storage.clear();
@@ -266,8 +278,7 @@ int run_overlap() {
 }
 
 int run_async_error_late() {
-  auto* raw = make_test_transport(false, 0);
-  std::unique_ptr<compqsim::bulk::DeviceBulkTransport> transport(raw);
+  auto transport = make_test_transport(false, 0);
   comm::RcclExchangeConfig cfg;
   cfg.device_id = g_device;
   comm::RcclBlockExchange exchange(transport.get(), &g_port, cfg);
@@ -277,6 +288,190 @@ int run_async_error_late() {
   (void)op.complete();  // 期望提交接受后在事件等待时命中异步错误并作业中止
   std::fprintf(stderr, "[rank %d] did not abort: late async error missed\n", g_rank);
   return 1;
+}
+
+cf::CompressedBlock make_device_block(std::uint64_t id, std::uint32_t len, int device_id,
+                                      std::byte fill) {
+  auto& mgr = mem::MemoryManager::instance();
+  auto handle = mgr.try_allocate_device(len, device_id, 0, 1);
+  if (handle.null() || handle.tier != compqsim::MemoryTier::kDevice) {
+    die("device block allocation failed");
+  }
+  const std::vector<std::byte> bytes(len, fill);
+  mgr.device_allocator(device_id)->copy_h2d(bytes.data(), mgr.device_write(handle, len), len);
+  cf::CompressedBlock block;
+  block.id = id;
+  block.meta = compqsim::test::raw_meta(len / 8, len);
+  block.payload = handle;
+  return block;
+}
+
+std::vector<std::byte> read_block_bytes(const cf::CompressedBlock& block) {
+  auto& mgr = mem::MemoryManager::instance();
+  std::vector<std::byte> out(block.meta.payload_len);
+  if (block.payload.tier == compqsim::MemoryTier::kDevice) {
+    mgr.device_allocator(mgr.device_id_of(block.payload))
+        ->copy_d2h(mgr.device_read(block.payload), out.data(), out.size());
+  } else if (block.meta.payload_len > 0) {
+    const std::byte* src = mgr.host_read(block.payload, block.meta.payload_len);
+    std::copy(src, src + out.size(), out.begin());
+  }
+  return out;
+}
+
+void expect_block(const cf::CompressedBlock& block, std::uint64_t id, std::uint32_t len,
+                  std::byte fill) {
+  const auto bytes = read_block_bytes(block);
+  if (block.id != id || block.meta.payload_len != len ||
+      !std::all_of(bytes.begin(), bytes.end(), [&](std::byte b) { return b == fill; })) {
+    die("received block mismatch");
+  }
+}
+
+int run_self_only() {
+  auto* transport = ensure_dev(g_device);
+  comm::RcclExchangeConfig cfg;
+  cfg.device_id = g_device;
+  comm::RcclBlockExchange exchange(transport, &g_port, cfg);
+  std::deque<cf::CompressedBlock> storage;
+  storage.push_back(make_device_block(7000 + g_rank, 4096, g_device, std::byte{0xD1}));
+  storage.push_back(make_host_block(7100 + g_rank, 8192));
+  // Device->Host(落点由设备余量决定,两向均覆盖)与 Host->Host 自边,waves==0 直达。
+  {
+    comm::OutboundBlocks out;
+    out.dst = g_rank;
+    out.blocks = {&storage[0], &storage[1]};
+    auto received = exchange.begin({out}).complete();
+    if (received.size() != 2) die("self-only round returned wrong count");
+    expect_block(received[0], 7000 + g_rank, 4096, std::byte{0xD1});
+    expect_block(received[1], 7100 + g_rank, 8192, std::byte{0xAB});
+  }
+  // 多波次含自边:小 arena 直建 transport,自边与远端环同时在途,自边只拷一次。
+  compqsim::bulk::BulkTransportConfig tcfg;
+  tcfg.rank = g_rank;
+  tcfg.size = g_size;
+  tcfg.device_id = g_device;
+  tcfg.arena_capacity = std::uint64_t{64} << 10;
+  tcfg.staging_capacity = std::uint64_t{8} << 20;
+  tcfg.tile_bytes = tcfg.arena_capacity;
+  std::array<std::byte, 128> uid{};
+  if (g_rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
+  {
+    std::vector<std::byte> bytes(uid.begin(), uid.end());
+    comm::broadcast_bytes(bytes, 0);
+    std::copy(bytes.begin(), bytes.end(), uid.begin());
+  }
+  tcfg.unique_id = uid;
+  auto transport2 = compqsim::bulk::create_device_bulk_transport(tcfg);
+  comm::RcclBlockExchange exchange2(transport2.get(), &g_port, cfg);
+  storage.clear();
+  storage.push_back(make_device_block(7200 + g_rank, 4096, g_device, std::byte{0xD2}));
+  storage.push_back(make_host_block(7300 + g_rank, 4096));
+  storage.push_back(make_host_block(7400 + g_rank, 200000));
+  comm::OutboundBlocks self_out;
+  self_out.dst = g_rank;
+  self_out.blocks = {&storage[0], &storage[1]};
+  comm::OutboundBlocks ring_out;
+  ring_out.dst = (g_rank + 1) % g_size;
+  ring_out.blocks = {&storage[2]};
+  const auto waves_before = transport2->counters().waves;
+  auto received = exchange2.begin({self_out, ring_out}).complete();
+  const auto waves_after = transport2->counters().waves;
+  if (waves_after - waves_before < 2) die("multi-wave self+remote round did not multi-wave");
+  if (received.size() != 3) die("multi-wave self+remote round returned wrong count");
+  const int pred = (g_rank + g_size - 1) % g_size;
+  bool saw_dev = false, saw_host = false, saw_remote = false;
+  for (const auto& block : received) {
+    if (block.id == 7200 + g_rank) { expect_block(block, block.id, 4096, std::byte{0xD2}); saw_dev = true; }
+    if (block.id == 7300 + g_rank) { expect_block(block, block.id, 4096, std::byte{0xAB}); saw_host = true; }
+    if (block.id == 7400 + pred) { expect_block(block, block.id, 200000, std::byte{0xAB}); saw_remote = true; }
+  }
+  if (!saw_dev || !saw_host || !saw_remote) die("multi-wave self+remote round missing blocks");
+  std::printf("[rank %d] self-only OK (waves==0 self edges + multi-wave self dedup)\n", g_rank);
+  return 0;
+}
+
+int run_staging_recovery() {
+  auto* transport = ensure_dev(g_device);
+  comm::RcclExchangeConfig tight;
+  tight.device_id = g_device;
+  tight.host_memory_budget_mb = 1;
+  comm::RcclBlockExchange exchange_tight(transport, &g_port, tight);
+  std::deque<cf::CompressedBlock> storage;
+  storage.push_back(make_host_block(8000 + g_rank, std::uint32_t{2} << 20));
+  bool threw = false;
+  try {
+    auto op = exchange_tight.begin(ring_outbound(storage, &storage.back()));
+    (void)op.complete();
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  if (!threw) die("tight-budget prepare was not rejected");
+  // 恢复方向一:无预算再用同一 transport 完成大 Host 块并留足 staging。
+  comm::RcclExchangeConfig free_cfg;
+  free_cfg.device_id = g_device;
+  comm::RcclBlockExchange exchange_free(transport, &g_port, free_cfg);
+  storage.clear();
+  mem::MemoryManager::instance().reclaim_idle(false);
+  storage.push_back(make_host_block(8100 + g_rank, std::uint32_t{2} << 20));
+  auto received = exchange_free.begin(ring_outbound(storage, &storage.back())).complete();
+  if (received.size() != 1) die("unbounded round after tight rejection failed");
+  expect_block(received[0], 8100 + (g_rank + g_size - 1) % g_size, std::uint32_t{2} << 20,
+               std::byte{0xAB});
+  if (transport->staging_in_use() < (std::uint64_t{2} << 20)) {
+    die("unbounded round did not leave prepared staging");
+  }
+  // 恢复方向二:紧预算再次 ensure(keep 路径)收缩闲置 staging 至零。
+  compqsim::runtime::SessionTransportRequest tight_req;
+  tight_req.device_id = g_device;
+  tight_req.host_memory_budget_mb = 1;
+  compqsim::runtime::ensure_session_transport(tight_req);
+  if (transport->staging_in_use() != 0) die("tight ensure did not release idle staging");
+  // 收缩后小块紧预算交换仍可成功。
+  storage.clear();
+  mem::MemoryManager::instance().reclaim_idle(false);
+  storage.push_back(make_host_block(8200 + g_rank, 128));
+  auto small = exchange_tight.begin(ring_outbound(storage, &storage.back())).complete();
+  if (small.size() != 1) die("tight round after shrink-back failed");
+  std::printf("[rank %d] staging-recovery OK (tight->free->tight bidirectional)\n", g_rank);
+  return 0;
+}
+
+int run_rebuild_asym() {
+  const int visible = compqsim::available_device_count();
+  if (visible < 2 || g_size < 2) {
+    std::printf("[rank %d] SKIP rebuild-asym: need >=2 visible devices\n", g_rank);
+    return 77;
+  }
+  auto* transport = ensure_dev(g_device);
+  const int other = g_device == 0 ? 1 : 0;
+  {
+    // 仅 rank 0 持独占租约:换设备重建须全体一致拒绝(不死锁、不半途释放)。
+    std::optional<compqsim::bulk::ExclusiveTransportLease> lease;
+    if (g_rank == 0) lease.emplace(*transport);
+    bool refused = false;
+    try {
+      compqsim::runtime::SessionTransportRequest request;
+      request.device_id = other;
+      compqsim::runtime::ensure_session_transport(request);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    if (!refused) die("asymmetric rebuild was not refused");
+    if (comm::detail::session_bulk_transport() != transport ||
+        transport->device_id() != g_device) {
+      die("asymmetric refusal disturbed the installed transport");
+    }
+  }
+  // 租约释放后换设备全体一致成功。
+  compqsim::runtime::SessionTransportRequest request;
+  request.device_id = other;
+  compqsim::runtime::ensure_session_transport(request);
+  auto* moved = comm::detail::session_bulk_transport();
+  if (moved == nullptr || moved->device_id() != other) die("post-release rebuild failed");
+  std::printf("[rank %d] rebuild-asym OK (peer-held lease blocks rebuild collectively)\n",
+              g_rank);
+  return 0;
 }
 
 int run_partial_rebuild_query() {
@@ -404,6 +599,12 @@ int main(int argc, char** argv) {
       rc = run_overlap();
     } else if (std::strcmp(scenario, "async-error-late") == 0) {
       rc = run_async_error_late();
+    } else if (std::strcmp(scenario, "self-only") == 0) {
+      rc = run_self_only();
+    } else if (std::strcmp(scenario, "staging-recovery") == 0) {
+      rc = run_staging_recovery();
+    } else if (std::strcmp(scenario, "rebuild-asym") == 0) {
+      rc = run_rebuild_asym();
     } else if (std::strcmp(scenario, "partial-rebuild-query") == 0) {
       rc = run_partial_rebuild_query();
     } else {

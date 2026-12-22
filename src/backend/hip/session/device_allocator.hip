@@ -37,21 +37,6 @@ inline void hip_check_oom(hipError_t err, const char* what) {
   hip_check(err, what);
 }
 
-// FNV-1a 32-bit over the PCI identity triple; 0 is reserved as "no hash".
-inline std::uint32_t pci_hash32(const hipDeviceProp_t& props) {
-  std::uint32_t h = 2166136261u;
-  const auto mix = [&h](std::uint32_t v) {
-    for (int i = 0; i < 4; ++i) {
-      h ^= (v >> (8 * i)) & 0xFFu;
-      h *= 16777619u;
-    }
-  };
-  mix(static_cast<std::uint32_t>(props.pciDomainID));
-  mix(static_cast<std::uint32_t>(props.pciBusID));
-  mix(static_cast<std::uint32_t>(props.pciDeviceID));
-  return h == 0 ? 1u : h;
-}
-
 __global__ void gather_blocks_kernel(unsigned char* __restrict__ dst_slab,
                                      const GatherItem* __restrict__ items,
                                      std::size_t count) {
@@ -114,16 +99,6 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(allocator)");
     hip_check(hipStreamCreateWithFlags(&copy_stream_, hipStreamNonBlocking),
               "hipStreamCreateWithFlags(copy)");
-    try {
-      hipDeviceProp_t props{};
-      hip_check(hipGetDeviceProperties(&props, device_id_), "hipGetDeviceProperties(ipc)");
-      pci_hash32_ = pci_hash32(props);
-    } catch (...) {
-      // Stream created above must not leak when the property query fails.
-      static_cast<void>(hipStreamDestroy(copy_stream_));
-      copy_stream_ = nullptr;
-      throw;
-    }
   }
 
   ~HipDeviceAllocator() override {
@@ -198,8 +173,6 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(h2d)");
     hip_check(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice), "hipMemcpy(H2D)");
   }
-
-  std::uint32_t physical_id_hash() const override { return pci_hash32_; }
 
   void gather_d2d(void* dst_slab, const GatherItem* items, std::size_t count,
                   const ScratchBudget& budget) override {
@@ -510,7 +483,6 @@ class HipDeviceAllocator final : public DeviceAllocator {
 
   int device_id_;
   hipStream_t copy_stream_ = nullptr;
-  std::uint32_t pci_hash32_ = 0;
   void* h_meta_pinned_ = nullptr;
   void* d_meta_buf_ = nullptr;
   std::size_t meta_cap_bytes_ = 0;

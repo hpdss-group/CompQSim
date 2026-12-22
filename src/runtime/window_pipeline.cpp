@@ -355,6 +355,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
                                          registry, local_ptr, alias_plan};
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand) {
       AdmissionInputs inputs = base_admission;
+      if (const auto* transport = communication::detail::session_bulk_transport()) {
+        inputs.current_staging_bytes = transport->staging_in_use();
+      }
       inputs.coexistence_bytes = demand.coexistence;
       inputs.pending_payload = demand.pending_payload;
       inputs.pending_meta = demand.pending_meta;

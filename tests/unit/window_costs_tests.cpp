@@ -501,3 +501,48 @@ TEST_CASE("stage local index retire set is held plus alias-only extras",
   CHECK(owner_transfer_charge(0, 7, false) == 43);
 }
 
+TEST_CASE("persistent staging delta tracks host outbound payloads, not envelopes",
+          "[window-costs][admission]") {
+  // me=0 持有组 0/1 全部块;组 1 执行者为 rank 1 → id 2,3 是 Host 出边。
+  // staging 需求须按出边载荷长度计(2x2MiB),不能按信封/元数据反推;
+  // 断言用相对差值(当前持有量变化引起的 host_only 增量),与计划器位置细节无关。
+  const StateLayout layout(6, 2);
+  const StageDistribution dist = StageDistribution::initial(layout, 2);
+  const BlockGroupIterator it(layout, {2});
+  const WindowScheduler scheduler(2);
+  const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
+  const WindowSchedule window = scheduler.schedule(sched, 0, 2);
+  constexpr std::uint64_t kPayload = std::uint64_t{2} << 20;
+  CompressedState source = make_state(layout, 0, 2, kPayload, all_ids(layout));
+  const auto costs_at = [&](std::uint64_t current_staging) {
+    return persistent_prefix_costs(it, window, dist, source, it.blocks_per_group(), kPayload, 0,
+                                   false, 0, 0, nullptr, nullptr, nullptr, current_staging);
+  };
+  const auto costs = costs_at(0);
+  const auto covered = costs_at(2 * kPayload);
+  const auto partial = costs_at(kPayload);
+  REQUIRE(costs.size() == 2);
+  // 未持有 staging 时多计 4MiB(两块出边载荷);全持有时不计;半持有补差额 2MiB。
+  CHECK(costs.back().host_only - covered.back().host_only == 2 * kPayload);
+  CHECK(costs.back().host_only - partial.back().host_only == kPayload);
+}
+
+TEST_CASE("persistent staging delta is gated to sharded states", "[window-costs][admission]") {
+  const StateLayout layout(6, 2);
+  const StageDistribution dist = StageDistribution::initial(layout, 2);
+  const BlockGroupIterator it(layout, {2});
+  const WindowScheduler scheduler(2);
+  const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
+  const WindowSchedule window = scheduler.schedule(sched, 0, 2);
+  constexpr std::uint32_t kPayload = 4096;
+  CompressedState sharded = make_state(layout, 0, 2, kPayload, all_ids(layout));
+  CompressedState solo = make_state(layout, 0, 1, kPayload, all_ids(layout));
+  const auto sharded_costs = persistent_prefix_costs(
+      it, window, dist, sharded, it.blocks_per_group(), kPayload, 0, false, 0, 0, nullptr,
+      nullptr, nullptr, 0);
+  const auto solo_costs = persistent_prefix_costs(it, window, dist, solo, it.blocks_per_group(),
+                                                  kPayload, 0, false, 0, 0, nullptr, nullptr,
+                                                  nullptr, 0);
+  // 同一窗口:分片状态多计两块出边 staging(2x4096),单 rank 状态零计价。
+  CHECK(sharded_costs.back().host_only - solo_costs.back().host_only == 2 * kPayload);
+}

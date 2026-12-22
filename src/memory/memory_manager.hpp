@@ -293,6 +293,10 @@ class MemoryManager {
     Slot* first = nullptr;
     Slot* last = nullptr;
     std::size_t owners = 0;
+    // The preceding free slots all belong to fully idle pages. Preserve the
+    // original queue order for whole-page reuse, admission and reclamation.
+    mutable Slot* candidate = nullptr;
+    Slot* first_candidate() const noexcept;
   };
   using FreeList = std::map<std::uint64_t, FreeBin>;
 

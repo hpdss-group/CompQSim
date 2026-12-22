@@ -235,6 +235,14 @@ std::uint64_t MemoryManager::match_upper_bound(MemoryTier tier,
              : capacity * 2;
 }
 
+MemoryManager::Slot* MemoryManager::FreeBin::first_candidate() const noexcept {
+  // A last release can make a previously eligible page idle. Skip such a
+  // prefix lazily, once per bin, without caching device or generation tests.
+  while (candidate && candidate->page && !candidate->page->leased)
+    candidate = candidate->next;
+  return candidate;
+}
+
 void MemoryManager::Slot::enqueue() noexcept {
   auto& queue = bin->second;
   if (!fresh) {
@@ -243,7 +251,10 @@ void MemoryManager::Slot::enqueue() noexcept {
     if (next) next->prev = this;
     else queue.last = this;
     queue.first = this;
+    if (!page || page->leased) queue.candidate = this;
   } else {
+    // New page segments are queued before the first lease is published.
+    if (!queue.candidate) queue.candidate = this;
     prev = queue.last;
     next = nullptr;
     if (prev) prev->next = this;
@@ -254,6 +265,7 @@ void MemoryManager::Slot::enqueue() noexcept {
 
 void MemoryManager::Slot::unlink() noexcept {
   auto& queue = bin->second;
+  if (queue.candidate == this) queue.candidate = next;
   if (prev) prev->next = next;
   else queue.first = next;
   if (next) next->prev = prev;
@@ -264,7 +276,8 @@ void MemoryManager::Slot::unlink() noexcept {
 MemoryManager::Slot* MemoryManager::compatible(
     const FreeList& list, std::uint64_t capacity, std::uint64_t upper, int device_id) {
   for (auto it = list.lower_bound(capacity); it != list.end() && it->first <= upper; ++it) {
-    for (auto* slot = it->second.first; slot; slot = slot->next) {
+    auto* start = device_id >= 0 ? it->second.first_candidate() : it->second.first;
+    for (auto* slot = start; slot; slot = slot->next) {
       if (it->first > capacity && slot->fresh) break;
       // 未发布页(无租约成员)段不借用:借用一槽会钉住整页并销毁其可回收
       // 字节——准入按可回收容量计价的页只能经回收变现(见 try_allocate),
@@ -1011,8 +1024,12 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
               !slot->reusable(capacity, device_id)) continue;
           // A retired generation must not reduce the usable page size.
           if (std::all_of(page->members.begin(), page->members.end(),
-                          [&](const Slot* s) { return s->reusable(capacity, device_id); }))
-            return borrow_found(*slot, MemoryTier::kDevice);
+                          [&](const Slot* s) { return s->reusable(capacity, device_id); })) {
+            auto handle = borrow_found(*slot, MemoryTier::kDevice);
+            // Reactivation makes siblings in the skipped prefix eligible again.
+            bin->second.candidate = bin->second.first;
+            return handle;
+          }
         }
       }
     }

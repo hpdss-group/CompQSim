@@ -1143,3 +1143,62 @@ TEST_CASE("Admission over budget with pageless tier-1 idle slots matches try_all
   live.reset({});
   f.check_identity();
 }
+
+TEST_CASE("Whole page reactivation preserves free-list order after an idle prefix",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  auto& m = fx.mgr;
+  constexpr auto bytes = 64 * KIB;
+  auto take = [&](std::size_t n) { return m.try_allocate_device(bytes, kDev, 0, n); };
+  HandleGuard a(m, take(3)), b(m, take(2)), c(m, take(1));
+  REQUIRE(fx.fake->alloc_calls == 1);
+  auto old_a = a.handle;
+  auto old_b = b.handle;
+  auto old_c = c.handle;
+  a.reset({});
+  b.reset({});
+  c.reset({});
+  CHECK(m.reclaimable_bytes(kDev) == 3 * bytes);
+  // A single-slot request must not pin an idle packet page.
+  HandleGuard solo(m, take(1));
+  REQUIRE(fx.fake->alloc_calls == 2);
+  CHECK(m.reclaimable_bytes(kDev) == 3 * bytes);
+  c.reset(take(3));
+  REQUIRE(c.handle.slot == old_c.slot);
+  CHECK(m.reclaimable_bytes(kDev) == 0);
+  b.reset(take(2));
+  a.reset(take(1));
+  CHECK(b.handle.slot == old_b.slot);
+  CHECK(a.handle.slot == old_a.slot);
+  CHECK_THROWS(m.device_read(old_a));
+  CHECK_THROWS(m.device_read(old_b));
+  CHECK_THROWS(m.device_read(old_c));
+  CHECK(fx.fake->alloc_calls == 2);
+  solo.reset({});
+  CHECK(m.reclaim_device_idle(kDev) == bytes);
+  b.reset({});
+  a.reset({});
+  c.reset({});
+  CHECK(m.reclaim_device_idle(kDev) == 3 * bytes);
+  fx.check_identity();
+}
+
+TEST_CASE("Fresh siblings appended after an idle prefix remain exact-size only",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  auto& m = fx.mgr;
+  constexpr auto bytes = 64 * KIB;
+  HandleGuard old(m, m.try_allocate_device(bytes, kDev, 0, 2));
+  old.reset({});
+  // Different slot count prevents reactivation of the old page.
+  HandleGuard first(m, m.try_allocate_device(bytes, kDev, 0, 3));
+  HandleGuard smaller(m, m.try_allocate_device(bytes / 2, kDev, 0, 1));
+  CHECK(smaller.handle.capacity == bytes / 2);
+  HandleGuard second(m, m.try_allocate_device(bytes, kDev, 0, 2));
+  CHECK(fx.fake->alloc_calls == 3);
+  CHECK(m.reclaim_device_idle(kDev) == 2 * bytes);
+  HandleGuard third(m, m.try_allocate_device(bytes, kDev, 0, 1));
+  CHECK(fx.fake->alloc_calls == 3);
+  CHECK(m.reclaimable_bytes(kDev) == 0);
+  fx.check_identity();
+}

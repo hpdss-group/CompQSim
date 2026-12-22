@@ -1723,6 +1723,118 @@ TEST_CASE("schedule_cost::select handles wide native blocks and tight device bud
     CHECK(peak < compqsim::kDefaultGroupQubits);
   }
 }
+
+TEST_CASE("schedule_cost::select multi-node single-window narrow branch",
+          "[planner][schedule-cost][hierarchical]") {
+  using compqsim::ClusterTopology;
+  using namespace compqsim::schedule_cost;
+
+  // 32-qubit circuit (b=16) with a heavy sparse prefix on 9 high qubits 16..24
+  // before initializing 25..31, followed by 2 sweeps over 16..31 (48 high-qubit
+  // touches total). At 2N x 8 (ranks=16), auto-plan at cap=28 packs into 4
+  // single-window stages (groups=16 <= ranks=16) and prunes 6-stage plans;
+  // probing actual_peak - 1 = 27 admits a 6-stage multi-window plan with
+  // strictly lower Quote::Execution price.
+  CircuitBuilder cb(32);
+  for (std::uint32_t q = 0; q < 16; ++q) cb.h(q);
+  // Block 0 (12 high qubits 16..27): heavy sparse prefix on 16..23 before
+  // touching 24..27, then touch 16..27 twice so width=27 cannot pack into 1 stage.
+  for (std::uint32_t q = 16; q < 24; ++q) cb.h(q);
+  for (int rep = 0; rep < 30; ++rep) {
+    for (std::uint32_t q = 16; q < 23; ++q) {
+      cb.cnot(q, q + 1).rz(0.35, q + 1).cnot(q, q + 1);
+    }
+    for (std::uint32_t q = 16; q < 24; ++q) cb.rx(0.41, q);
+  }
+  for (std::uint32_t q = 24; q < 28; ++q) cb.h(q);
+  for (std::uint32_t q = 16; q < 28; ++q) cb.rx(0.21, q);
+
+  // Block 1 (12 high qubits 20..31): touched twice -> 1 stage at 28, 2 at 27.
+  for (std::uint32_t q = 28; q < 32; ++q) cb.h(q);
+  for (std::uint32_t q = 20; q < 32; ++q) cb.rx(0.23, q);
+  for (std::uint32_t q = 20; q < 32; ++q) cb.rx(0.25, q);
+
+  // Block 2 (12 high qubits 16..27): touched twice -> 1 stage at 28, 2 at 27.
+  for (std::uint32_t q = 16; q < 28; ++q) cb.rx(0.27, q);
+  for (std::uint32_t q = 16; q < 28; ++q) cb.rx(0.29, q);
+
+  // Block 3 (12 high qubits 20..31): 1 stage at 28.
+  for (std::uint32_t q = 20; q < 32; ++q) cb.rx(0.31, q);
+  const Circuit circuit = cb.build();
+
+  Options opts;
+  opts.codec = "native";
+  opts.block_qubits = 16;
+  opts.group_qubits = 0;
+  opts.fidelity_error_budget = 1e-3;
+
+  const auto topo_2n = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes(
+          {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1}));
+  const auto topo_1n = std::make_shared<const ClusterTopology>(
+      ClusterTopology::single_node(16));
+
+  compqsim::NativePlanLimits limits_2n{std::uint64_t{60} << 30, 32};
+  limits_2n.topology = topo_2n;
+  compqsim::NativePlanLimits limits_1n{std::uint64_t{60} << 30, 32};
+  limits_1n.topology = topo_1n;
+
+  const auto peak_width = [](const ExecutionPlan& p) {
+    unsigned peak = p.config.block_qubits;
+    for (const auto& s : p.stages) {
+      peak = std::max<unsigned>(
+          peak, p.config.block_qubits + static_cast<unsigned>(s.inner.size()));
+    }
+    return peak;
+  };
+
+  // (1) Explicit group_qubits=28 must NOT trigger the narrow branch.
+  Options forced_opts = opts;
+  forced_opts.group_qubits = 28;
+  const auto forced_2n = select(circuit, forced_opts, 16, limits_2n);
+  REQUIRE_FALSE(forced_2n.stages.empty());
+  CHECK(peak_width(forced_2n) == 28);
+
+  // (2) 2N multi-node auto-plan triggers the narrow branch and selects a
+  // narrower multi-stage plan with strictly lower Quote::Execution price.
+  const auto auto_2n = select(circuit, opts, 16, limits_2n);
+  REQUIRE_FALSE(auto_2n.stages.empty());
+  CHECK(peak_width(auto_2n) < peak_width(forced_2n));
+  CHECK(auto_2n.stages.size() > forced_2n.stages.size());
+  {
+    TrafficCache q_cur, q_alt;
+    const auto cur_cost = estimate(circuit, forced_2n, limits_2n, opts, 16, q_cur, true);
+    const auto alt_cost = estimate(circuit, auto_2n, limits_2n, opts, 16, q_alt, true);
+    CHECK(price(alt_cost) < price(cur_cost));
+  }
+
+  // (3) 1N single-node topology must NOT trigger the multi-node narrow branch.
+  const auto auto_1n = select(circuit, opts, 16, limits_1n);
+  REQUIRE_FALSE(auto_1n.stages.empty());
+  CHECK(peak_width(auto_1n) == peak_width(forced_2n));
+  CHECK(auto_1n.stages.size() == forced_2n.stages.size());
+
+  // (4) Guard: actual_peak == min_gate_width with single-window exchange
+  // must safely skip the narrow probe without throwing or underflowing.
+  {
+    CircuitBuilder cb_min(26);
+    cb_min.cnot(22, 23).h(23).cnot(24, 25).h(25);
+    const Circuit c_min = cb_min.build();
+    Options min_opts;
+    min_opts.codec = "native";
+    min_opts.block_qubits = 22;
+    min_opts.group_qubits = 0;
+    // group_cap() == 24 (200 MiB -> cap 24), while each CNOT/H touches only 1
+    // high mixing qubit (min_gate_width == 23). This yields 2 stages of width
+    // 23 == min_gate_width with groups = 8 <= ranks = 16.
+    compqsim::NativePlanLimits tight_2n{std::uint64_t{200} << 20, 32};
+    tight_2n.topology = topo_2n;
+    REQUIRE(tight_2n.group_cap() == 24);
+    const auto p_min = select(c_min, min_opts, 16, tight_2n);
+    REQUIRE(p_min.stages.size() == 2);
+    CHECK(peak_width(p_min) == 23);
+  }
+}
 #endif
 
 TEST_CASE("Parity orientation preserves P and RZ phases and respects closed runs",

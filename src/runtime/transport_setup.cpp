@@ -32,7 +32,6 @@ constexpr std::uint64_t kCommReserveBytes = std::uint64_t{512} << 20;
 constexpr std::uint64_t kTileMaxBytes = std::uint64_t{8} << 20;
 constexpr const char* kTransportLedgerKey = "rccl:transport";
 constexpr const char* kStagingHostLedgerKey = "rccl:staging_host";
-constexpr std::uint64_t kNoErrorVote = std::numeric_limits<std::uint64_t>::max();
 
 // 统一 64 位物理设备标识:FNV-1a(device_physical_id(device_id))。
 // 与 verify_device_uniqueness 共享同一函数;失败抛错由调用方汇入票面。
@@ -55,22 +54,6 @@ SessionTransportStatus status_of() {
   return status;
 }
 
-// MIN 错误票:无错投 kNoErrorVote,出错投本 rank;任一出错时由首错 rank
-// 广播其真实错误字符串并抛 UniformConfigError(保留根因,不只报"失败")。
-// 调用方保证全体一致进入(本函数恰一次 MIN + 至多一次广播)。
-void vote_error_or_throw(const std::string& local_error, int rank) {
-  const std::uint64_t ticket = communication::allreduce_min_u64(
-      local_error.empty() ? kNoErrorVote : static_cast<std::uint64_t>(rank));
-  if (ticket == kNoErrorVote) return;
-  std::string message;
-  if (static_cast<int>(ticket) == rank) message = local_error;
-  std::vector<std::byte> bytes(
-      reinterpret_cast<const std::byte*>(message.data()),
-      reinterpret_cast<const std::byte*>(message.data()) + message.size());
-  communication::broadcast_bytes(bytes, static_cast<int>(ticket));
-  throw UniformConfigError(
-      std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-}
 
 }  // namespace
 
@@ -234,9 +217,9 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
       capacity = std::nullopt;
     }
   }
-  vote_error_or_throw(capacity ? std::string{} : (local_error.empty()
+  communication::vote_error_or_throw(capacity ? std::string{} : (local_error.empty()
       ? std::string("device memory budget too small for RCCL communicator + dual arena")
-      : local_error), info.rank);
+      : local_error));
   const std::uint64_t local_capacity = *capacity;
   // 3) 查询共同片长。
   const std::uint64_t tile =
@@ -312,20 +295,13 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
   } else if (!within_budget) {
     step_error = "RCCL transport exceeds device memory budget";
   }
-  // 6) 成功票(MIN 错误票):任一失败 → 本地回滚后广播根因并全体抛错。
-  const std::uint64_t ticket = communication::allreduce_min_u64(
-      step_error.empty() ? kNoErrorVote : static_cast<std::uint64_t>(info.rank));
-  if (ticket != kNoErrorVote) {
+  // 6) 成功票(MIN 错误票):任一失败 → 先 abort_in_flight 再本地回滚,
+  // 避免未出错 rank 在 ~RcclTransport() 中对残缺通信域调用 ncclCommFinalize
+  // 等待 10 秒超时;随后广播根因并全体抛 UniformConfigError。
+  communication::vote_error_or_throw(step_error, [&] {
+    if (transport) transport->abort_in_flight();
     transport.reset();
-    std::string message;
-    if (static_cast<int>(ticket) == info.rank) message = step_error;
-    std::vector<std::byte> bytes(
-        reinterpret_cast<const std::byte*>(message.data()),
-        reinterpret_cast<const std::byte*>(message.data()) + message.size());
-    communication::broadcast_bytes(bytes, static_cast<int>(ticket));
-    throw UniformConfigError(
-        std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-  }
+  });
   // 成功票已通过:此后的账本登记/安装失败无法再经票协调(全体已离开
   // 票面),直接作业级终止。on_reset 只注销设备账本;Host staging 账本由
   // 物理释放回调唯一负责(受控释放先于 reset 完成,见 mpi_session)。

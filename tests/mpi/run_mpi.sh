@@ -111,6 +111,10 @@ if [[ "$multi" == 1 ]]; then
             NCCL_MAX_P2P_NCHANNELS NCCL_NCHANNELS_PER_NET_PEER; do
     [[ -n "${!_v:-}" ]] && args+=(-x "$_v")
   done
+  # 远端容器可能预设旧值:显式传递保持标记,让 ib_wrap.sh 把未导出项同步 unset。
+  [[ -n "${NCCL_NET_GDR_LEVEL:-}" ]] && args+=(-x _COMPQSIM_KEEP_GDR_LEVEL=1)
+  [[ -n "${NCCL_NCHANNELS_PER_NET_PEER:-}" ]] && args+=(-x _COMPQSIM_KEEP_NET_CH=1)
+  [[ -n "${HSA_FORCE_FINE_GRAIN_PCIE:-}" ]] && args+=(-x _COMPQSIM_KEEP_FINE_GRAIN=1)
 fi
 
 # 跨节点:每个 rank 先经 ib_wrap.sh 按本节点 IB 网卡钉死 UCX 设备再 exec

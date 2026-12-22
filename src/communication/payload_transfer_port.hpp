@@ -46,9 +46,12 @@ class PayloadTransferPort {
   virtual void release_payload_handle(const BufferHandle& handle) = 0;
   // Host 账本当前占用(in-use+idle+external+metadata;staging 预算口径)。
   virtual std::uint64_t host_occupied_bytes() const = 0;
+  // 回收 Host 闲置池以腾出预算空间(不触及在用块与 staging);返回回收字节数。
+  virtual std::uint64_t reclaim_host_idle() { return 0; }
+  // Capacity class used to group receive allocations.
+  virtual std::uint64_t device_payload_capacity(std::uint64_t bytes) const { return bytes; }
   // 同一容量档的剩余落点数(含本次)只是合页提示;仍逐块准入、逐块归还,
   // 设备无可行路径时返回空句柄,由调用方降级 Host。
-  virtual std::uint64_t device_payload_capacity(std::uint64_t bytes) const { return bytes; }
   virtual BufferHandle try_allocate_device_payload(std::uint64_t bytes, int device_id,
                                                    std::uint64_t budget_mb,
                                                    std::size_t remaining = 1) = 0;

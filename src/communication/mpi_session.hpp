@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,11 @@ std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value);
 
 // root 侧广播字节缓冲(先广播长度,再广播内容);非 root 侧 buf 被覆盖。
 void broadcast_bytes(std::vector<std::byte>& buffer, int root);
+
+// 集体错误票(MIN 错误 rank + 根因字符串广播):任一 rank 非空时先调用
+// on_error(如有),再由首错 rank 广播错误文本并全体抛 UniformConfigError。
+void vote_error_or_throw(const std::string& local_error,
+                         const std::function<void()>& on_error = {});
 
 // root 侧收集:各 rank 的 counts/字节按 rank 升序拼接返回(root);
 // 非 root 返回空。counts 为每 rank 待发字节(内部经 Allgather+Gatherv)。

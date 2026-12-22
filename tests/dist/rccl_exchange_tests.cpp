@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <chrono>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -659,10 +660,15 @@ TEST_CASE("rccl exchange rejects null outbound blocks collectively and stays reu
   }
   const auto before = transport->counters();
   auto op = exchange.begin(std::move(outbound));
-  int polls = 0;
+  // 首次 4/8-rank 全互连 P2P 建链在 blocking=0 下经 poll_submit 异步推进,
+  // 紧循环计数会受单次 ncclCommGetAsyncError 极低开销影响提前触顶;
+  // 改用 wall-clock 超时并在空轮询时短暂让出,避免误判正常异步建链为挂起。
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   while (!op.poll()) {
-    REQUIRE(++polls < 1000000);
-    std::this_thread::yield();
+    if (std::chrono::steady_clock::now() >= deadline) {
+      FAIL("rccl exchange poll timed out after 30s");
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
   const auto received = op.complete();
   const auto after = transport->counters();

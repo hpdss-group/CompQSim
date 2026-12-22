@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -397,6 +398,25 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   resize_or_abort(buffer, static_cast<std::size_t>(size), "broadcast_bytes");
   broadcast_segmented(buffer.data(), static_cast<std::uint64_t>(size), root,
                       "MPI_Bcast(bytes payload)");
+}
+
+void vote_error_or_throw(const std::string& local_error,
+                         const std::function<void()>& on_error) {
+  require_active("vote_error_or_throw");
+  constexpr std::uint64_t kNoError = std::numeric_limits<std::uint64_t>::max();
+  const int rank = session().rank;
+  const std::uint64_t ticket = allreduce_min_u64(
+      local_error.empty() ? kNoError : static_cast<std::uint64_t>(rank));
+  if (ticket == kNoError) return;
+  if (on_error) on_error();
+  std::string message;
+  if (static_cast<int>(ticket) == rank) message = local_error;
+  std::vector<std::byte> bytes(
+      reinterpret_cast<const std::byte*>(message.data()),
+      reinterpret_cast<const std::byte*>(message.data()) + message.size());
+  broadcast_bytes(bytes, static_cast<int>(ticket));
+  throw UniformConfigError(
+      std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
 

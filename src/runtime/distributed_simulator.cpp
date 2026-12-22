@@ -229,7 +229,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       const auto estimate = estimate_context_memory(local_options, minimal, snapshot, false);
       const std::uint64_t workspace_min =
           std::uint64_t{1} << resolved.block_qubits;
-      transport_min_workspace = workspace_min * sizeof(float) * 2;
+      transport_min_workspace = workspace_min * sizeof(StateAmplitude);
       transport_fixed_context =
           estimate.device_bytes > transport_min_workspace
               ? estimate.device_bytes - transport_min_workspace
@@ -244,23 +244,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   std::uint64_t startup_input_fingerprint = 0;
   {
     // 3a 错误票 min(校验/设备错误);失败时由票面 rank 广播诊断。
-    const bool local_bad = !startup_error.empty() || !device_error.empty();
-    const auto ticket = communication::allreduce_min_u64(
-        local_bad ? static_cast<std::uint64_t>(info.rank)
-                  : std::numeric_limits<std::uint64_t>::max());
-    if (ticket != std::numeric_limits<std::uint64_t>::max()) {
-      std::string message;
-      if (static_cast<int>(ticket) == info.rank) {
-        message = startup_error.empty() ? device_error : startup_error;
-        if (!device_error.empty() && !startup_error.empty()) message += "; " + device_error;
-      }
-      std::vector<std::byte> bytes(
-          reinterpret_cast<const std::byte*>(message.data()),
-          reinterpret_cast<const std::byte*>(message.data()) + message.size());
-      communication::broadcast_bytes(bytes, static_cast<int>(ticket));
-      throw UniformConfigError(
-          std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-    }
+    std::string local_error = startup_error.empty() ? device_error : startup_error;
+    if (!device_error.empty() && !startup_error.empty()) local_error += "; " + device_error;
+    communication::vote_error_or_throw(local_error);
     // 3b 输入指纹 MIN/MAX(设备/预算数值不入指纹;admission 位入)。
     const bool admission = admission_participates(options.window_host_budget_mb,
                                                   options.host_memory_budget_mb,
@@ -545,7 +531,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       times[kTimes] = double(merged.native_batch_capacity_blocks);
       times[kTimes + 1] = double(merged.native_max_submitted_batch_blocks);
       communication::allreduce_max_f64_span(times, kTimes + 2);
-      for (std::size_t i = 0; i < kTimes; ++i) times[i] = merged.*(kLossyMaxTimings[i]);
+      for (std::size_t i = 0; i < kTimes; ++i) merged.*(kLossyMaxTimings[i]) = times[i];
       merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
       merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {

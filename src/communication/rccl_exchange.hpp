@@ -5,6 +5,10 @@
 // begin():目录 NBX → 目录校验 → 落点/只读租约/staging 预留 → W 协商票;
 // 失败在首个 RCCL 提交前协调(available 竞态外端口径:合同构建经票
 // 协同清理失败,正式构建同票后本地抛出,由执行区走作业级失败)。
+// 异常契约(刻意与查询路径区分):W 票前的准备失败经全体投票后以
+// std::runtime_error 抛出,模拟执行期按不可恢复故障 Abort(42);结果
+// 查询的 staging 拒绝则以 UniformConfigError 恢复性抛出(见
+// distributed_result)。两条路径的区分只在这一转换点,不靠异常巧合。
 // poll():有界状态步(gather → 提交接受 → 排队 scatter → 事件排干 →
 // 下一波);gather 按 copy_h2d 实际接受推进,事件未就绪即返回 false;
 // poll()==true ⇒ complete() 纯本地组装(无任何通信等待)。

@@ -44,11 +44,11 @@ std::uint64_t physical_id_hash64(int device_id) {
 SessionTransportStatus status_of() {
   SessionTransportStatus status;
   status.ready = true;
-  status.has_transport = communication::detail::session_bulk_transport() != nullptr;
+  status.has_transport = communication::detail::session_bulk_slot().transport.get() != nullptr;
   if (status.has_transport) {
     status.arena_capacity =
-        communication::detail::session_bulk_transport()->arena_capacity();
-    status.tile_bytes = communication::detail::session_bulk_tile_bytes();
+        communication::detail::session_bulk_slot().transport.get()->arena_capacity();
+    status.tile_bytes = communication::detail::session_bulk_slot().tile_bytes;
   }
   return status;
 }
@@ -56,11 +56,11 @@ SessionTransportStatus status_of() {
 }  // namespace
 
 void release_session_transport() {
-  communication::detail::reset_session_bulk_transport();
+  communication::detail::session_bulk_slot().reset();
 }
 
 bool release_idle_staging() {
-  auto* transport = communication::detail::session_bulk_transport();
+  auto* transport = communication::detail::session_bulk_slot().transport.get();
   if (transport == nullptr || transport->exclusive_held() ||
       transport->staging_in_use() == 0) {
     return false;
@@ -88,7 +88,7 @@ std::uint64_t reclaim_host_pressure(const Options& options, std::uint64_t pendin
   if (required() <= budget) return 0;
   std::uint64_t reclaimed = manager.reclaim_idle(false);
   if (required() > budget) {
-    auto* transport = communication::detail::session_bulk_transport();
+    auto* transport = communication::detail::session_bulk_slot().transport.get();
     const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
     if (release_idle_staging()) reclaimed += staging;
   }
@@ -151,17 +151,25 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
     hash_ok = false;
     local_error = e.what();
   }
-  const auto key = communication::detail::session_bulk_transport_key();
-  const bool have_matching = hash_ok && key.installed && key.world_size == info.size &&
-                             key.device_id == device_id &&
-                             key.physical_hash == physical;
+  const auto& slot = communication::detail::session_bulk_slot();
+  const bool have_matching = hash_ok && slot.installed() && slot.world_size == info.size &&
+                             slot.device_id == device_id &&
+                             slot.physical_hash == physical;
   // 重建决策先于创建:全体 AND 判定无需重建(票无条件参与,防集合错位)。
   const bool keep_all = communication::allreduce_and(have_matching);
   if (have_matching && keep_all) {
     auto& mgr = memory::MemoryManager::instance();
-    const std::uint64_t occupied = mgr.device_occupied_bytes(device_id);
     const std::uint64_t budget =
         mgr.device_budget_bytes(device_id, request.device_memory_budget_mb);
+    std::uint64_t occupied = mgr.device_occupied_bytes(device_id);
+    // Idle pool slots retained from a previous, larger-budget run are
+    // reclaimable: free them before judging a tighter budget instead of
+    // reporting a false shortage (same accounting as the simulator's
+    // device-room snapshot).
+    if (request.device_memory_budget_mb != 0 && occupied > budget) {
+      mgr.reclaim_device_idle(device_id, occupied - budget);
+      occupied = mgr.device_occupied_bytes(device_id);
+    }
     const bool within = request.device_memory_budget_mb == 0 || occupied <= budget;
     if (!communication::allreduce_and(within)) {
       throw UniformConfigError(
@@ -173,11 +181,11 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
   }
   // 重建路径全员进入:旧 transport 在用与否先经集体票决定(任一 rank 在用
   // 全体一致拒绝,不释放、不卡死)。
-  if (!communication::allreduce_and(!communication::detail::bulk_transport_in_use())) {
+  if (!communication::allreduce_and(!communication::detail::session_bulk_slot().in_use())) {
     throw std::invalid_argument(
         "compqsim: ensure_session_transport during active transport use");
   }
-  if (key.installed) release_session_transport();
+  if (slot.installed()) release_session_transport();
   // 2) 容量计算与容量票(MIN 错误票,保留根因)。
   auto& mgr = memory::MemoryManager::instance();
   std::optional<std::uint64_t> capacity;
@@ -190,9 +198,15 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
         allocator = mgr.device_allocator(device_id);
       }
       if (allocator != nullptr) {
-        occupied_before = mgr.device_occupied_bytes(device_id);
+        // Unconditionally reclaim idle pool slots before measuring:
+        // retained idle counts in occupied_bytes and is absent from the
+        // allocator's free bytes, so any conditional reclaim misses the
+        // common cases (occupied <= budget yet quota starved after the
+        // comm reserve; auto budget where occupied > budget never holds).
+        mgr.reclaim_device_idle(device_id);
         const std::uint64_t budget =
             mgr.device_budget_bytes(device_id, request.device_memory_budget_mb);
+        occupied_before = mgr.device_occupied_bytes(device_id);
         const std::uint64_t quota =
             budget > occupied_before ? budget - occupied_before : 0;
         const std::uint64_t physical_room =
@@ -306,9 +320,8 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
   try {
     mgr.note_external_device_usage(device_id, kTransportLedgerKey,
                                    transport->comm_footprint_bytes() + 2 * local_capacity);
-    communication::detail::install_session_bulk_transport(
-        std::move(transport),
-        communication::detail::BulkTransportKey{true, info.size, device_id, physical}, tile,
+    communication::detail::session_bulk_slot().install(
+        std::move(transport), info.size, device_id, physical, tile,
         [device_id] {
           auto& manager = memory::MemoryManager::instance();
           manager.note_external_device_usage(device_id, kTransportLedgerKey, 0);

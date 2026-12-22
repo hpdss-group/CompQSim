@@ -33,6 +33,7 @@
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
+#include "support/fault_transport.hpp"
 #include "runtime/result_parts.hpp"
 #include "communication/rccl_exchange.hpp"
 #include "runtime/memory_payload_port.hpp"
@@ -243,7 +244,7 @@ int run_staging_pollution(const ExecutionSessionInfo& info) {
     compqsim::runtime::SessionTransportRequest req;
     req.device_id = dev;
     compqsim::runtime::ensure_session_transport(req);
-    auto* transport = communication::detail::session_bulk_transport();
+    auto* transport = communication::detail::session_bulk_slot().transport.get();
     if (transport == nullptr) return 3;
     static compqsim::runtime::MemoryPayloadPort port;
     compqsim::communication::RcclExchangeConfig ecfg;
@@ -261,7 +262,7 @@ int run_staging_pollution(const ExecutionSessionInfo& info) {
     // 下方预算按 staging+状态+该占用+scratch 的真实峰值推导。
   }
   manager.reclaim_idle(false);
-  const auto* transport = communication::detail::session_bulk_transport();
+  const auto* transport = communication::detail::session_bulk_slot().transport.get();
   const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
   if (staging < (std::uint64_t{4} << 20)) {
     std::fprintf(stderr, "[rank %d] staging-pollution setup: idle staging=%llu\n", info.rank,
@@ -286,6 +287,57 @@ int run_staging_pollution(const ExecutionSessionInfo& info) {
   }
   if (result_a.amplitude(0) != Amplitude(1.0, 0.0)) return 7;
   std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=staging-pollution\n", info.rank);
+  return 0;
+}
+
+// Cache pollution regression: query block A (cached), fetch block B fails
+// collectively in staging preparation (UniformConfigError), then re-query
+// block A. The failed fetch mutates `cache` in place on every rank
+// (holder overwrites, non-holder clears) before the broadcast; without
+// invalidating cached_block first, the re-query hits the dirty cache and
+// silently returns block B / zeros. Fault injection makes the failure
+// deterministic on all ranks at once.
+int run_cache_pollution(const ExecutionSessionInfo& info) {
+  if (info.size != 2) return 2;
+  const int dev = resolved_device(info);
+  if (dev < 0) return 2;
+  compqsim::runtime::SessionTransportRequest req;
+  req.device_id = dev;
+  compqsim::runtime::ensure_session_transport(req);
+  auto& slot = communication::detail::session_bulk_slot();
+  if (!slot.transport) return 3;
+  const int world = slot.world_size;
+  const int slot_dev = slot.device_id;
+  const std::uint64_t phys = slot.physical_hash;
+  const std::uint64_t tile = slot.tile_bytes;
+  auto* raw = slot.transport.release();  // leaked into the wrapper below (test seam)
+  auto wrapper = std::make_unique<compqsim::test::FaultTransport>(raw);
+  auto* fault = wrapper.get();
+  slot.install(std::move(wrapper), world, slot_dev, phys, tile, [dev] {
+    memory::MemoryManager::instance().note_external_device_usage(dev, "rccl:transport", 0);
+  });
+  const StateLayout layout(18, 17);  // two 1MiB blocks
+  Options options;
+  options.codec = "raw";
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  publish_raw(state, info.rank, layout, info.rank == 0 ? 0 : layout.block_amplitudes());
+  auto result = make_simulation_result(SimulationResultParts{
+      std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
+      options, run_id, dev});
+  if (result.amplitude(0) != Amplitude(1.0, 0.0)) return 4;  // caches block 0
+  fault->fail_staging_alloc = true;
+  bool threw = false;
+  try {
+    (void)result.amplitude(std::uint64_t{1} << 17);  // block 1 fetch must fail
+  } catch (const UniformConfigError&) {
+    threw = true;
+  }
+  fault->fail_staging_alloc = false;
+  if (!threw) return 5;
+  if (result.amplitude(0) != Amplitude(1.0, 0.0)) return 6;  // dirty-cache hit would fail here
+  if (result.amplitude(std::uint64_t{1} << 17) != Amplitude(0.0, 0.0)) return 7;
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=cache-pollution\n", info.rank);
   return 0;
 }
 
@@ -355,7 +407,7 @@ int run_alias_index(const ExecutionSessionInfo& info) {
   // 结果所有 vs 会话所有:结果销毁后索引与查询缓存必须归零,但查询触发的
   // session transport staging 仍由会话持有并须准确计入账本(审阅 P2-3)。
   const auto* session_transport =
-      info.size > 1 ? communication::detail::session_bulk_transport() : nullptr;
+      info.size > 1 ? communication::detail::session_bulk_slot().transport.get() : nullptr;
   const std::uint64_t session_staging =
       session_transport != nullptr ? session_transport->staging_in_use() : 0;
   const std::uint64_t session_bytes = manager.external_host_bytes();
@@ -431,6 +483,8 @@ int main(int argc, char** argv) {
     rc = run_empty_rank(info);
   } else if (mode == "staging-pollution") {
     rc = run_staging_pollution(info);
+  } else if (mode == "cache-pollution") {
+    rc = run_cache_pollution(info);
   } else if (mode == "alias-index") {
     rc = run_alias_index(info);
   } else if (mode == "alias-index-over-budget") {
@@ -438,7 +492,7 @@ int main(int argc, char** argv) {
   } else {
     std::fprintf(stderr,
                  "usage: %s <batch|batch-over-budget|cache-reuse|empty-rank|alias-index|"
-                 "alias-index-over-budget|staging-pollution>\n",
+                 "alias-index-over-budget|staging-pollution|cache-pollution>\n",
                  argv[0]);
   }
   finalize_execution_session();

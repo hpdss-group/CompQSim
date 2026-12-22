@@ -174,9 +174,9 @@ struct SimulationResult::Impl {
 
   bulk::DeviceBulkTransport* ensure_query_transport() {
     if (state.shard_size() <= 1) return nullptr;
-    auto* transport = communication::detail::session_bulk_transport();
+    auto* transport = communication::detail::session_bulk_slot().transport.get();
     if (transport != nullptr &&
-        communication::detail::session_bulk_generation() == bound_generation_) {
+        communication::detail::session_bulk_slot().generation == bound_generation_) {
       return transport;  // 同代次 ⟹ 同一集体安装,全体同步命中
     }
     runtime::SessionTransportRequest request;
@@ -185,8 +185,8 @@ struct SimulationResult::Impl {
     request.fixed_context_bytes = transport_fixed_context_bytes;
     request.min_workspace_bytes = transport_min_workspace_bytes;
     runtime::ensure_session_transport(request);  // 集体:全体同条件进入
-    bound_generation_ = communication::detail::session_bulk_generation();
-    return communication::detail::session_bulk_transport();
+    bound_generation_ = communication::detail::session_bulk_slot().generation;
+    return communication::detail::session_bulk_slot().transport.get();
   }
 
   // 跨结果查询防污染:本次预约(HostLease)已安装后统一走安全点压力回收
@@ -201,41 +201,21 @@ struct SimulationResult::Impl {
   // (max_total = 预算 - (occupied - in_use));分配在广播前完成,
   // 失败经 AND 票全体一致拒绝(不单 rank 挂起)。
   void prepare_query_staging(bulk::DeviceBulkTransport* transport, std::uint64_t bytes) {
-    const std::uint64_t in_use = transport->staging_in_use();
     const std::uint64_t want = std::min(bytes, transport->tile_bytes());
-    std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
-    if (options.host_memory_budget_mb != 0) {
-      auto& manager = memory::MemoryManager::instance();
-      const std::uint64_t budget = options.host_memory_budget_mb << 20;
-      std::uint64_t occupied = manager.host_usage().occupied_bytes();
-      // 会话 transport 的 staging 必已登记:容量超过总占用是账本不变量
-      // 破坏,按致命错误由查询执行段 abort,不伪装成容量不足。
-      if (in_use > occupied) {
-        throw std::runtime_error(
-            "compqsim: pinned staging exceeds host ledger (invariant violated)");
-      }
-      max_total = bulk::staging_limit(budget, occupied, in_use, 0);
-      if (want > 0 && max_total < want && manager.reclaim_idle(false) > 0) {
-        occupied = manager.host_usage().occupied_bytes();
-        if (in_use > occupied) {
-          throw std::runtime_error(
-              "compqsim: pinned staging exceeds host ledger (invariant violated)");
-        }
-        max_total = bulk::staging_limit(budget, occupied, in_use, 0);
-      }
+    auto& manager = memory::MemoryManager::instance();
+    const std::uint64_t budget = options.host_memory_budget_mb << 20;
+    // 会话 transport 的 staging 必已登记:容量超过总占用是账本不变量
+    // 破坏,按致命错误由查询执行段 abort,不伪装成容量不足。容量拒绝
+    // (含 granted==0)经 AND 票全体一致拒绝,其余异常原样上抛致命处理。
+    const auto prep = bulk::prepare_staging_with_reclaim(
+        *transport, want, budget,
+        [&manager] { return manager.host_usage().occupied_bytes(); },
+        [&manager] { return manager.reclaim_idle(false); }, true);
+    if (prep == bulk::StagingPrepResult::kInvariantViolated) {
+      throw std::runtime_error(
+          "compqsim: pinned staging exceeds host ledger (invariant violated)");
     }
-    // 非空传输必须获得非零可用容量;仅检查异常会漏掉 granted==0 的预算拒绝,
-    // 使两端都投成功后在 D2H 阶段才失败(审阅 P1-5)。只有明确的物理 OOM
-    // (StagingUnavailable)与零授予可一致拒绝,其余异常原样上抛致命处理。
-    std::uint64_t granted = 0;
-    bool ok = true;
-    try {
-      granted = transport->prepare_staging(want, max_total);
-    } catch (const bulk::StagingUnavailable&) {
-      ok = false;
-    }
-    if (bytes > 0 && granted == 0) ok = false;
-    if (!communication::allreduce_and(ok)) {
+    if (!communication::allreduce_and(prep == bulk::StagingPrepResult::kOk)) {
       throw UniformConfigError("query pinned staging allocation failed");
     }
   }
@@ -407,6 +387,26 @@ struct SimulationResult::Impl {
       const std::optional<orbit_alias_table::Record>* resolved = nullptr) {
     if (!count) count = state.layout().block_amplitudes();
     if (cached_block == id) return cache.data() + first;
+    // Ledger guard: any exit from the miss path (including a collective
+    // UniformConfigError from staging preparation) re-registers the cache
+    // by its actual capacity, so the ledger cannot drift from `cache`.
+    // cached_block is invalidated before cache is mutated (below), so a
+    // failed fetch of a new block can never be mistaken for a hit on the
+    // previously cached block with polluted/cleared contents.
+    struct CacheLedgerGuard {
+      Impl* self;
+      // noexcept by construction: this runs during stack unwinding, and
+      // the first-ever miss may need a fresh map node for cache_key();
+      // an allocation failure there must not std::terminate the process
+      // (ledger drift on that catastrophic path is preferable).
+      ~CacheLedgerGuard() {
+        try {
+          memory::MemoryManager::instance().note_external_host_usage(
+              self->cache_key(), self->cache.capacity() * sizeof(StateAmplitude));
+        } catch (...) {
+        }
+      }
+    } ledger_guard{this};
     std::optional<memory::HostLease> reservation;
     std::optional<orbit_alias_table::Record> remote_storage;
     const std::optional<orbit_alias_table::Record>* remote_ptr = resolved;
@@ -433,6 +433,7 @@ struct SimulationResult::Impl {
       }
       owner_amps.resize(static_cast<std::size_t>(layout.block_amplitudes()));
       broadcast_amplitudes_tiled(owner_amps, owner_holder, layout.block_amplitudes());
+      cached_block = ~BlockId{0};  // invalidate before mutating cache (see guard)
       cache.resize(static_cast<std::size_t>(layout.block_amplitudes()));
       const float gain = state.reconstruction_gain();
       for (std::uint64_t j = 0; j < layout.block_amplitudes(); ++j) {
@@ -447,10 +448,6 @@ struct SimulationResult::Impl {
       // Every rank derived the identical cache from the broadcast owner
       // amplitudes; a second broadcast would only repeat the same bytes.
       cached_block = id;
-      // 与普通分支共用缓存登记点:按实际 capacity 记账至结果销毁
-      // (此前远端首次查询漏记,后续预算判定低估占用)。
-      memory::MemoryManager::instance().note_external_host_usage(
-          cache_key(), cache.capacity() * sizeof(StateAmplitude));
       return cache.data() + first;
     }
     const auto needed = count * sizeof(StateAmplitude);
@@ -461,9 +458,11 @@ struct SimulationResult::Impl {
       reservation.emplace(reservation_key("cache"), needed);
       check_query_host_budget();
       cache = decode_state_block(state.read_held(id), state, options, query_context, first, count);
+      cached_block = ~BlockId{0};  // invalidate before the broadcast below
     } else {
       // A broadcast reuses retained capacity. Admit only a real growth and
       // reserve exactly so the resulting capacity is known.
+      cached_block = ~BlockId{0};  // invalidate before mutating cache
       cache.clear();
       if (cache.capacity() * sizeof(StateAmplitude) < needed) {
         reservation.emplace(reservation_key("cache"), needed);
@@ -475,9 +474,6 @@ struct SimulationResult::Impl {
     broadcast_amplitudes_tiled(cache, holder_of(id), count);
     // Only a complete block may be reused by a subsequent query.
     cached_block = count == state.layout().block_amplitudes() ? id : ~BlockId{0};
-    // Host 查询缓存进同一账本(单块振幅缓存,按实际 capacity 计账)。
-    memory::MemoryManager::instance().note_external_host_usage(
-        cache_key(), cache.capacity() * sizeof(StateAmplitude));
     return cache.data();
   }
 
@@ -573,7 +569,7 @@ SimulationResult make_simulation_result(SimulationResultParts&& parts) {
   impl->device_id = parts.device_id;
   impl->transport_fixed_context_bytes = parts.transport_fixed_context_bytes;
   impl->transport_min_workspace_bytes = parts.transport_min_workspace_bytes;
-  impl->bound_generation_ = communication::detail::session_bulk_generation();
+  impl->bound_generation_ = communication::detail::session_bulk_slot().generation;
   if (impl->options.codec != "raw" && impl->state.shard_size() > 1) {
     const auto local = orbit_alias_table::records_of(impl->state);
     std::vector<orbit_alias_table::Record> local_remote;

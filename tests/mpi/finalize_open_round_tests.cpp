@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     compqsim::runtime::SessionTransportRequest request;
     request.device_id = device_id;
     compqsim::runtime::ensure_session_transport(request);
-    transport = compqsim::communication::detail::session_bulk_transport();
+    transport = compqsim::communication::detail::session_bulk_slot().transport.get();
   }
 
   compqsim::communication::RcclExchangeConfig cfg;

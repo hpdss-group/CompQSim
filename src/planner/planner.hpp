@@ -44,6 +44,16 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
                    const std::shared_ptr<const ClusterTopology>& topology = nullptr,
                    const std::vector<std::size_t>& explicit_ends = {});
 
+// Single-layer candidate search for callers (such as schedule_cost::select)
+// that apply a post-partition mode selection (e.g. alias mode) across the
+// top refined candidates before final tie-breaking.
+std::vector<ExecutionPlan> plan_candidates(
+    const Circuit& circuit, const Options& options, int ranks,
+    const PlanCost& objective = {}, unsigned automatic_cap = 0,
+    const std::shared_ptr<const ClusterTopology>& topology = nullptr,
+    std::size_t max_candidates = 2,
+    const std::vector<std::size_t>& explicit_ends = {});
+
 // 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
 // (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与
 // 全局→局部映射正确、CX 控制目标角色保持、select 位 ⊆ condition 位、

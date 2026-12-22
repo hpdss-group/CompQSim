@@ -172,13 +172,15 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t current_staging_bytes = 0);
 
 // Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
+// occupied_delta 非零 = 对占用做假想调整(仅准入试算用,见 AdmissionInputs)。
 // 准入预检/权威复核/取包计价同口径共用。
-std::uint64_t host_room_bytes(const Options& options);
+std::uint64_t host_room_bytes(const Options& options, std::int64_t occupied_delta = 0);
 
 // 持久集中可容纳性:先扣除 Host 瞬态峰值,再按完整块计算设备层可接收
 // 块数,剩余块必须在 Host 余量内(设备先行、溢出 Host 的可完成路径;
 // Host 预算 0 = 不限)。上界在准入时点一次确定。
-bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options);
+bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options,
+                           std::int64_t occupied_delta = 0);
 
 // 纯本地准入计算(无集体、无 trace):瞬态最长可容纳前缀 → 持久前缀
 // 截断 → 预取共存判定。集体决定(MIN/AND)留在 admit_window;本函数可
@@ -186,8 +188,8 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
 struct LocalAdmission {
   std::uint64_t width = 0;
   bool prefetch_ok = true;
-  // 持久 Host 预算是零宽度的决定因素(transient 已放行、persistent 全拒):
-  // 驱动据此在既有集体之前执行本地回收;其余零宽度原因不触发回收。
+  // 持久 Host 预算截断了瞬态已放行的宽度(零宽度或部分截断均是):
+  // 驱动据此在既有集体之前执行一次本地回收并重算;其余原因不触发回收。
   bool host_pressure = false;
 };
 
@@ -212,6 +214,10 @@ struct AdmissionInputs {
   std::uint64_t current_staging_bytes = 0;
   // 预取也可回收空闲主机块，只有正式准入可以释放空闲的 staging 缓冲。
   bool allow_staging_release = false;
+  // 假想占用调整(仅 admit_window 的 staging 释放试算使用):释放 staging
+  // 后账本占用将下降 current_staging_bytes,试算须把这一项与
+  // current_staging_bytes=0 的增长计价同时计入,否则净收益恒为假阴性。
+  std::int64_t host_occupied_delta = 0;
 };
 
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,

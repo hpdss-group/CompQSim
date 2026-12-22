@@ -737,8 +737,8 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
    if (size_ > 1) {
       std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
       try {
-        for (const auto& edge : op->out_edges) {
-          if (!edge.self) outgoing.emplace_back(edge.dst, edge.directory);
+        for (auto& edge : op->out_edges) {
+          if (!edge.self) outgoing.emplace_back(edge.dst, std::move(edge.directory));
         }
       } catch (const std::exception& e) {
         // 目录副本都构造不出:以空目录参与同一轮 NBX,失败最终走 W 票。
@@ -842,7 +842,7 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
         std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
         if (st.cfg.host_memory_budget_mb != 0) {
           const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
-          const std::uint64_t occupied = st.port->host_occupied_bytes();
+          std::uint64_t occupied = st.port->host_occupied_bytes();
           // 会话 transport 的 staging 必已登记入账:现存容量超过总占用是
           // 账本不变量破坏,致命错误而非容量不足(直接测试 transport 无登记
           // 回调,不在此列)。
@@ -850,6 +850,13 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
             op->fail_job("pinned staging exceeds host ledger (invariant violated)");
           }
           max_total = bulk::staging_limit(budget, occupied, in_use, 0);
+          if (needed > 0 && max_total < needed && st.port->reclaim_host_idle() > 0) {
+            occupied = st.port->host_occupied_bytes();
+            if (st.transport == detail::session_bulk_transport() && in_use > occupied) {
+              op->fail_job("pinned staging exceeds host ledger (invariant violated)");
+            }
+            max_total = bulk::staging_limit(budget, occupied, in_use, 0);
+          }
         }
         // 本轮无 Host 搬运但存在预算且超额时也要收缩闲置 staging(跨 run 恢复);
         // 容量足够则原样复用,不释放、不重申请。
@@ -940,13 +947,6 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
     ++st.round_seq;
     if (size_ == 1 || st.transport == nullptr) {
       op->queue_self_copies_sync();  // 同步 port 路径(内部先排干再重抛)
-      if (st.transport != nullptr) {
-        try {
-          st.transport->stream_synchronize();
-        } catch (const std::exception& e) {
-          op->fail_job(e.what() != nullptr ? e.what() : "transport stream sync failed");
-        }
-      }
       op->phase = RcclOp::Phase::kDone;
     } else {
       op->prepare_wave_plan();

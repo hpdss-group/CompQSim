@@ -14,7 +14,14 @@ if [[ -z "$dev" ]]; then
   echo "ib_wrap: 本节点无 ${BUS_SUBNET}x 地址的 IB 网卡,拒绝回退非 IB 路径" >&2
   exit 127
 fi
-# 若某 rank 显式继承外部 NCCL_NET_GDR_LEVEL=7,健康节点允许直通(已在 FPGA 排除后验证可用)。
+# 对齐 scripts/env.sh 的 unset 语义:清除远端容器可能残留的旧 RCCL/HSA 变量,
+# 仅保留启动端显式导出的可选覆写项。
+unset NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS NCCL_RUNTIME_CONNECT \
+      NCCL_NET_SHARED_BUFFERS NCCL_BUFFSIZE
+[[ "${_COMPQSIM_KEEP_GDR_LEVEL:-}" == "1" ]] || unset NCCL_NET_GDR_LEVEL
+[[ "${_COMPQSIM_KEEP_NET_CH:-}" == "1" ]] || unset NCCL_NCHANNELS_PER_NET_PEER
+[[ "${_COMPQSIM_KEEP_FINE_GRAIN:-}" == "1" ]] || unset HSA_FORCE_FINE_GRAIN_PCIE
+unset _COMPQSIM_KEEP_GDR_LEVEL _COMPQSIM_KEEP_NET_CH _COMPQSIM_KEEP_FINE_GRAIN
 
 # 非交互 ssh 远端 rank 默认继承 ulimit -Sn=1024,32/64 rank 会在 round 7 触发 EMFILE;
 # 每 rank 主动抬升软上限至 65536(非 root 时截断到当前硬上限)。

@@ -367,7 +367,10 @@ class RcclTransport final : public DeviceBulkTransport {
   void query_broadcast(int root, void* host_buf, std::uint64_t bytes) override {
     bind_device();
     const std::uint64_t tile = tile_bytes();
-    if (bytes == 0 || tile == 0) return;
+    if (bytes == 0) return;
+    if (tile == 0) {
+      throw std::runtime_error("compqsim: rccl: query_broadcast tile_bytes is zero");
+    }
     auto* buf = static_cast<std::byte*>(host_buf);
     for (std::uint64_t off = 0; off < bytes; off += tile) {
       const std::uint64_t chunk = std::min(tile, bytes - off);
@@ -388,7 +391,10 @@ class RcclTransport final : public DeviceBulkTransport {
   void query_allreduce_max_u64(std::uint64_t* host_values, std::size_t count) override {
     bind_device();
     const std::uint64_t tile = tile_bytes();
-    if (count == 0 || tile < sizeof(std::uint64_t)) return;
+    if (count == 0) return;
+    if (tile < sizeof(std::uint64_t)) {
+      throw std::runtime_error("compqsim: rccl: query_allreduce_max_u64 tile_bytes too small");
+    }
     const std::size_t elems_per_tile = static_cast<std::size_t>(tile / sizeof(std::uint64_t));
     for (std::size_t off = 0; off < count; off += elems_per_tile) {
       const std::size_t chunk = std::min(elems_per_tile, count - off);

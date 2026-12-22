@@ -749,13 +749,16 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
     communication::session_abort(42);
   }
   LocalAdmission local = local_admission(it, candidate, inputs);
-  if (inputs.allow_reclaim && local.host_pressure) {
+  if (local.host_pressure) {
     // 本地回收必须发生在既有集体之前:回收条件只依赖本 rank 状态,回收
     // 完成并完整重算后才进入同一次 MIN/AND,各 rank 集体序列恒一致。
+    // Host 闲置池回收不触及在用块(含 read_leases 保护的在途源块)与 staging,
+    // 预取路径也可安全执行;仅 staging 释放受 allow_reclaim 约束。
     auto& manager = memory::MemoryManager::instance();
-    bool recompute = manager.reclaim_idle(false) > 0;
-    if (recompute) local = local_admission(it, candidate, inputs);
-    if (local.host_pressure && runtime::release_idle_staging()) {
+    if (manager.reclaim_idle(false) > 0) {
+      local = local_admission(it, candidate, inputs);
+    }
+    if (inputs.allow_reclaim && local.host_pressure && runtime::release_idle_staging()) {
       inputs.current_staging_bytes = 0;
       local = local_admission(it, candidate, inputs);
     }

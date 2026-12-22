@@ -191,11 +191,12 @@ struct SimulationResult::Impl {
   // 失败经 AND 票全体一致拒绝(不单 rank 挂起)。
   void prepare_query_staging(bulk::DeviceBulkTransport* transport, std::uint64_t bytes) {
     const std::uint64_t in_use = transport->staging_in_use();
+    const std::uint64_t want = std::min(bytes, transport->tile_bytes());
     std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
     if (options.host_memory_budget_mb != 0) {
+      auto& manager = memory::MemoryManager::instance();
       const std::uint64_t budget = options.host_memory_budget_mb << 20;
-      const std::uint64_t occupied =
-          memory::MemoryManager::instance().host_usage().occupied_bytes();
+      std::uint64_t occupied = manager.host_usage().occupied_bytes();
       // 会话 transport 的 staging 必已登记:容量超过总占用是账本不变量
       // 破坏,按致命错误由查询执行段 abort,不伪装成容量不足。
       if (in_use > occupied) {
@@ -203,6 +204,14 @@ struct SimulationResult::Impl {
             "compqsim: pinned staging exceeds host ledger (invariant violated)");
       }
       max_total = bulk::staging_limit(budget, occupied, in_use, 0);
+      if (want > 0 && max_total < want && manager.reclaim_idle(false) > 0) {
+        occupied = manager.host_usage().occupied_bytes();
+        if (in_use > occupied) {
+          throw std::runtime_error(
+              "compqsim: pinned staging exceeds host ledger (invariant violated)");
+        }
+        max_total = bulk::staging_limit(budget, occupied, in_use, 0);
+      }
     }
     // 非空传输必须获得非零可用容量;仅检查异常会漏掉 granted==0 的预算拒绝,
     // 使两端都投成功后在 D2H 阶段才失败(审阅 P1-5)。只有明确的物理 OOM
@@ -210,13 +219,13 @@ struct SimulationResult::Impl {
     std::uint64_t granted = 0;
     bool ok = true;
     try {
-      granted = transport->prepare_staging(std::min(bytes, transport->tile_bytes()), max_total);
+      granted = transport->prepare_staging(want, max_total);
     } catch (const bulk::StagingUnavailable&) {
       ok = false;
     }
     if (bytes > 0 && granted == 0) ok = false;
     if (!communication::allreduce_and(ok)) {
-      throw std::runtime_error("compqsim: query pinned staging allocation failed");
+      throw UniformConfigError("query pinned staging allocation failed");
     }
   }
 
@@ -627,6 +636,8 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
     const Amplitude amp = promote(amps[local_of(index, layout)]);
     // global_phase 恰乘一次(概率与 Z 期望不受影响,不走此路径)。
     return amp * std::polar(1.0, impl_->global_phase);
+  } catch (const UniformConfigError&) {
+    throw;
   } catch (const std::exception& e) {
     abort_execution("amplitude", e);
   }
@@ -802,6 +813,8 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       }
     }
     return out;
+  } catch (const UniformConfigError&) {
+    throw;
   } catch (const std::exception& e) {
     abort_execution("amplitudes", e);
   }
@@ -826,6 +839,8 @@ double SimulationResult::probability(std::uint64_t index) {
     // 概率不受 global_phase 影响:直接取块(不经相位乘法路径)。
     const auto* amps = impl_->block_amplitudes(block_of(index, layout));
     return std::norm(promote(amps[local_of(index, layout)]));
+  } catch (const UniformConfigError&) {
+    throw;
   } catch (const std::exception& e) {
     abort_execution("probability", e);
   }
@@ -855,6 +870,8 @@ double SimulationResult::norm() {
         });
     // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
     return std::sqrt(communication::allreduce_sum_f64(partial));
+  } catch (const UniformConfigError&) {
+    throw;
   } catch (const std::exception& e) {
     abort_execution("norm", e);
   }
@@ -920,6 +937,8 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
           }
         });
     return communication::allreduce_sum_f64(partial);
+  } catch (const UniformConfigError&) {
+    throw;
   } catch (const std::exception& e) {
     abort_execution("z_expectation", e);
   }
@@ -987,6 +1006,8 @@ StorageSummary SimulationResult::storage_summary() const {
     return {counts[0], counts[1], counts[2], counts[3], counts[4],
             counts[5], counts[6], counts[7], counts[8], counts[9],
             metadata_bytes, impl_->state.reconstruction_gain()};
+  } catch (const UniformConfigError&) {
+    throw;
   } catch (const std::exception& e) {
     abort_execution("storage_summary", e);
   }

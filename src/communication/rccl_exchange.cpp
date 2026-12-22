@@ -777,7 +777,7 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
           if (!edge.self) outgoing.emplace_back(edge.dst, std::move(edge.directory));
         }
       } catch (const std::exception& e) {
-        // 目录副本都构造不出:以空目录参与同一轮 NBX,失败最终走 W 票。
+        // 发送列表构建失败时仍以空目录参与同一轮 NBX，随后统一报告错误。
         prep_error.set(e);
         outgoing.clear();
       }

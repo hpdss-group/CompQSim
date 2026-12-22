@@ -419,7 +419,6 @@ void vote_error_or_throw(const std::string& local_error,
       std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
-
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {
   require_active("gather_bytes_root");
   const int root = 0;

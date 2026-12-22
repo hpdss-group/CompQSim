@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,7 @@
 
 #include <compqsim/execution_session.hpp>
 #include "communication/mpi_session.hpp"
+#include "core/errors.hpp"
 
 namespace comm = compqsim::communication;
 using compqsim::ExecutionSessionInfo;
@@ -127,6 +129,29 @@ TEST_CASE("collective helpers behave", "[mpi][session]") {
     CHECK(all.empty());
   }
   comm::session_barrier();  // 挂尾屏障:证明全体到达一致点
+}
+
+TEST_CASE("Error vote rolls back all ranks and reports the first failing rank",
+          "[mpi][session]") {
+  const auto info = compqsim::execution_session_info();
+  int rollbacks = 0;
+  const auto rollback = [&] { ++rollbacks; };
+  comm::vote_error_or_throw({}, rollback);
+  CHECK(rollbacks == 0);
+
+  // Leave rank zero healthy on multi-rank runs to exercise a nonzero root.
+  const int first = info.size > 1 ? 1 : 0;
+  std::string error;
+  if (info.rank >= first) error = "rejected by rank " + std::to_string(info.rank);
+  std::string message;
+  try {
+    comm::vote_error_or_throw(error, rollback);
+  } catch (const compqsim::UniformConfigError& e) {
+    message = e.what();
+  }
+  CHECK(rollbacks == 1);
+  CHECK(message == "compqsim: rejected by rank " + std::to_string(first));
+  comm::session_barrier();
 }
 
 TEST_CASE("sparse byte exchange routes per peer across rotating rounds",

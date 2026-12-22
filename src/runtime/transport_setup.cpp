@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -53,7 +52,6 @@ SessionTransportStatus status_of() {
   }
   return status;
 }
-
 
 }  // namespace
 

@@ -210,8 +210,8 @@ struct AdmissionInputs {
   const StageAliasPlan* alias_plan = nullptr;
   // 会话 transport 当前 pinned staging 占用(准入时由 pipeline 填入;默认 0)。
   std::uint64_t current_staging_bytes = 0;
-  // 正式准入允许本地回收后重算(回收在既有集体之前完成);预取试探为 false。
-  bool allow_reclaim = false;
+  // 预取也可回收空闲主机块，只有正式准入可以释放空闲的 staging 缓冲。
+  bool allow_staging_release = false;
 };
 
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,

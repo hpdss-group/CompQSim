@@ -392,10 +392,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     const AdmissionInputs base_admission{current, state, options, bpg, block_bytes,
                                          window_budget, me, 0, controlled, 0, 0,
                                          registry, local_ptr, alias_plan};
-    // allow_reclaim 只对正式准入为真:本地回收必须在 admit_window 的既有
-    // MIN/AND 之前完成,任何 rank 本地的重试条件都不得影响集体调用序列。
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand,
-                     bool allow_reclaim) {
+                     bool allow_staging_release) {
       AdmissionInputs inputs = base_admission;
       if (const auto* transport = communication::detail::session_bulk_transport()) {
         inputs.current_staging_bytes = transport->staging_in_use();
@@ -403,7 +401,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       inputs.coexistence_bytes = demand.coexistence;
       inputs.pending_payload = demand.pending_payload;
       inputs.pending_meta = demand.pending_meta;
-      inputs.allow_reclaim = allow_reclaim;
+      inputs.allow_staging_release = allow_staging_release;
       return admit_window(it, decision.schedule, at_cursor, scheduler, inputs,
                           si, trace_path);
     };
@@ -879,13 +877,12 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
   if (local.host_pressure) {
     // 本地回收必须发生在既有集体之前:回收条件只依赖本 rank 状态,回收
     // 完成并完整重算后才进入同一次 MIN/AND,各 rank 集体序列恒一致。
-    // Host 闲置池回收不触及在用块(含 read_leases 保护的在途源块)与 staging,
-    // 预取路径也可安全执行;仅 staging 释放受 allow_reclaim 约束。
+    // 预取时只回收空闲主机块，保留读租约保护的源块和在途 staging。
     auto& manager = memory::MemoryManager::instance();
     if (manager.reclaim_idle(false) > 0) {
       local = local_admission(it, candidate, inputs);
     }
-    if (inputs.allow_reclaim && local.host_pressure && runtime::release_idle_staging()) {
+    if (inputs.allow_staging_release && local.host_pressure && runtime::release_idle_staging()) {
       inputs.current_staging_bytes = 0;
       local = local_admission(it, candidate, inputs);
     }

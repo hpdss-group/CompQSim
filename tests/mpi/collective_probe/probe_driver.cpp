@@ -178,7 +178,7 @@ Counts snapshot() {
 }
 
 unsigned long long rccl_bytes_now() {
-  auto* t = compqsim::communication::detail::session_bulk_transport();
+  auto* t = compqsim::communication::detail::session_bulk_slot().transport.get();
   if (t == nullptr) return 0;
   const auto c = t->counters();
   return c.bytes_sent + c.bytes_received;

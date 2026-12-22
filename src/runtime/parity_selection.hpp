@@ -74,7 +74,7 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
       options.codec != "native") return best;
   const auto quote = [&](const Circuit& c, const ExecutionPlan& p) {
     TrafficCache cache;
-    return estimate(c, p, limits, options, ranks, cache, true);
+    return estimate(c, p, limits, options, ranks, cache);
   };
   // A full state may fit and still lose to streaming: peak scratch is
   // released once per simulation, regardless of how few passes use it.
@@ -124,16 +124,13 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
   return best;
 }
 
-// Only reconsider the final bank count, after cuts, aliasing, placement
-// and any circuit rewrite are settled. Admission still checks the result.
+// Bank count is settled inside select() by execution pricing (the
+// pipeline_amortized gate); window exchange is non-blocking, so no
+// separate handoff-risk downgrade applies here.
 inline ExecutionPlan select_native(const Circuit& circuit, const Options& options, int ranks,
                                    const NativePlanLimits& limits,
                                    std::optional<Circuit>& replacement) {
-  auto best = select_native_layout(circuit, options, ranks, limits, replacement);
-  if (ranks > 1 && best.config.workspace == WorkspaceMode::kPipeline &&
-      !pipeline_fits_handoffs(replacement ? *replacement : circuit, best, limits, options, ranks))
-    best.config.workspace = WorkspaceMode::kSingle;
-  return best;
+  return select_native_layout(circuit, options, ranks, limits, replacement);
 }
 
 }  // namespace compqsim::schedule_cost

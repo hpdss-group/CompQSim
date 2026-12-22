@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -65,6 +66,15 @@ constexpr std::uint64_t staging_limit(std::uint64_t budget, std::uint64_t occupi
   const std::uint64_t room = budget - base;
   return pending < room ? room - pending : 0;
 }
+
+// Outcome of prepare_staging_with_reclaim (below). kUnavailable is a
+// recoverable capacity refusal (the caller maps it onto its own collective
+// protocol: UniformConfigError for result queries, a prepare-error vote
+// for exchanges); kInvariantViolated means staging_in_use exceeds the
+// host ledger, which is a fatal accounting bug, never a capacity refusal.
+enum class StagingPrepResult { kOk, kUnavailable, kInvariantViolated };
+
+// prepare_staging_with_reclaim is defined after DeviceBulkTransport below.
 
 struct TransportCounters {
   std::uint64_t waves = 0;        // 已提交 RCCL 波次数
@@ -156,6 +166,38 @@ class DeviceBulkTransport {
   // 中止在途工作(作业级 abort 前调用;尽力而为,不抛)。
   virtual void abort_in_flight() noexcept = 0;
 };
+
+// Single staging-preparation sequence shared by exchange and query paths:
+// compute the budget limit, reclaim the idle host pool once if that makes
+// the difference, recompute, then prepare (also shrinking an oversized
+// idle staging when want==0). `occupied`/`reclaim_idle_pool` abstract the
+// two ledger sources (MemoryManager directly, or via PayloadTransferPort);
+// `require_registered` asserts in_use is part of `occupied`.
+inline StagingPrepResult prepare_staging_with_reclaim(
+    DeviceBulkTransport& transport, std::uint64_t want, std::uint64_t budget_bytes,
+    const std::function<std::uint64_t()>& occupied,
+    const std::function<std::uint64_t()>& reclaim_idle_pool, bool require_registered) {
+  const std::uint64_t in_use = transport.staging_in_use();
+  std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
+  if (budget_bytes != 0) {
+    std::uint64_t occ = occupied();
+    if (require_registered && in_use > occ) return StagingPrepResult::kInvariantViolated;
+    max_total = staging_limit(budget_bytes, occ, in_use, 0);
+    if (want > 0 && max_total < want && reclaim_idle_pool() > 0) {
+      occ = occupied();
+      if (require_registered && in_use > occ) return StagingPrepResult::kInvariantViolated;
+      max_total = staging_limit(budget_bytes, occ, in_use, 0);
+    }
+  }
+  if (want == 0 && (budget_bytes == 0 || in_use <= max_total)) return StagingPrepResult::kOk;
+  std::uint64_t granted = 0;
+  try {
+    granted = transport.prepare_staging(want, max_total);
+  } catch (const StagingUnavailable&) {
+    granted = 0;
+  }
+  return (want > 0 && granted == 0) ? StagingPrepResult::kUnavailable : StagingPrepResult::kOk;
+}
 
 // 唯一 RAII 独占租约(替代旧两套平行实现)。
 class ExclusiveTransportLease {

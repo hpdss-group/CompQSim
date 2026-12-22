@@ -51,13 +51,6 @@ struct Cost {
 inline constexpr double kReleasePassesPerUnit = 24.;
 inline constexpr double kTransferPassesPerUnit = 20.;
 
-// Discount only the overlap at risk on a dependent window. Exchanging
-// inputs has the same byte cost for either bank count, but the pipeline
-// needs them earlier. Keep local stages and the original cut prices intact.
-inline double exposed_overlap(double serial, double pipelined, double moved) {
-  return std::max(0., serial - pipelined) * std::clamp(moved, 0., 1.);
-}
-
 // A transition is useful only inside a consecutive run on this rank. Count
 // all stages, including those using two logical banks after a physical fold.
 struct PipelineReuse {
@@ -339,14 +332,11 @@ struct TrafficCache {
     num_qubits = circuit.num_qubits;
   }
 };
+// The single pricing path: every caller prices the plan it will actually
+// execute (workspace/bank admission included), so search and final
+// selection cannot diverge.
 Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-              const Options& options, unsigned ranks, TrafficCache& quotes,
-              bool execution_price = false);
-
-// Check a selected layout without feeding handoff risk into the cut search.
-bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
-                            const NativePlanLimits& limits, const Options& options,
-                            unsigned ranks);
+              const Options& options, unsigned ranks, TrafficCache& quotes);
 
 ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits);

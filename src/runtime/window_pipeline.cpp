@@ -361,7 +361,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand,
                      bool allow_reclaim) {
       AdmissionInputs inputs = base_admission;
-      if (const auto* transport = communication::detail::session_bulk_transport()) {
+      if (const auto* transport = communication::detail::session_bulk_slot().transport.get()) {
         inputs.current_staging_bytes = transport->staging_in_use();
       }
       inputs.coexistence_bytes = demand.coexistence;
@@ -758,9 +758,27 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
     if (manager.reclaim_idle(false) > 0) {
       local = local_admission(it, candidate, inputs);
     }
-    if (inputs.allow_reclaim && local.host_pressure && runtime::release_idle_staging()) {
-      inputs.current_staging_bytes = 0;
-      local = local_admission(it, candidate, inputs);
+    if (inputs.allow_reclaim && local.host_pressure && inputs.current_staging_bytes > 0) {
+      // Staging release is not free (stream sync + host free/realloc on the
+      // next exchange) and is often a wash: persistent costs already credit
+      // the retained staging via staging_growth(need, current), so releasing
+      // S bytes of ledger room while raising the growth charge by up to S
+      // nets zero whenever need >= current_staging_bytes. Release only when
+      // the width is zero (admission otherwise fails outright) or when a
+      // hypothetical-release trial (room += S, current = 0) proves a wider
+      // window; the idle-pool reclaim above has no such tradeoff.
+      bool release = local.width == 0;
+      if (!release) {
+        AdmissionInputs relaxed = inputs;
+        relaxed.current_staging_bytes = 0;
+        relaxed.host_occupied_delta =
+            -static_cast<std::int64_t>(inputs.current_staging_bytes);
+        release = local_admission(it, candidate, relaxed).width > local.width;
+      }
+      if (release && runtime::release_idle_staging()) {
+        inputs.current_staging_bytes = 0;
+        local = local_admission(it, candidate, inputs);
+      }
     }
   }
   const auto decided_w = communication::allreduce_min_u64(local.width);

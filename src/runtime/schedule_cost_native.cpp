@@ -14,10 +14,8 @@
 
 namespace compqsim::schedule_cost {
 
-enum class Quote { Search, Execution, FinalHandoff };
-
 static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-                     const Options& options, unsigned ranks, TrafficCache& quotes, Quote use) {
+                     const Options& options, unsigned ranks, TrafficCache& quotes) {
   const auto masks = quotes.stage_masks(circuit, p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
@@ -171,7 +169,6 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     if (groups > 1.) tail = std::max(tail, batches * store);
     const bool contiguous = !raw && !paired && !real && !sparse && !constant &&
                             shape.block_bits == p.layout.num_qubits - b;
-    double serial = 0.;
     for (unsigned m = 0; m < count; ++m) {
       auto& path = paths[m];
       const double run = m ? consecutive : 1.;
@@ -184,9 +181,6 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       const double work = active / run * pipeline_cost(
           run, reload_passes * batches, gate, store * batches, path.direct && moved_total == 0.);
       path.cost.work += groups + 2. * active + groups * batches + work;
-      if (m == 0) serial = work;
-      else if (use == Quote::FinalHandoff)
-        path.cost.work += exposed_overlap(serial, work, moved_total);
     }
     // Decode prices describe the previous representation, even if the
     // next stage changes its group width or storage representation.
@@ -211,17 +205,11 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       previous_payload[k] = packet.payload;
     }
   }
-  if (use == Quote::FinalHandoff && count == 2) {
-    // Stress the earlier receive: require the remaining overlap to cover
-    // one nominal exchange becoming exposed on the critical path. This
-    // reserve is used only for bank admission, never to price a cut.
-    paths[1].cost.work += kTransferPassesPerUnit * paths[1].cost.exchange[0];
-  }
   auto best = paths[0].cost;
   if (count == 2 && price(paths[1].cost) < price(best)) {
     best = paths[1].cost;
     best.pipeline_amortized = reuse.worthwhile(paths[0].cost, best, bank / kUnitBytes);
-    if (use != Quote::Search && !best.pipeline_amortized) best = paths[0].cost;
+    if (!best.pipeline_amortized) best = paths[0].cost;
   }
   if (compact && best.execution_workspace() == WorkspaceMode::kSingle)
     best.codec_batch_cap = 1u << compact_bits;
@@ -230,17 +218,8 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
 }
 
 Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-              const Options& options, unsigned ranks, TrafficCache& quotes, bool execution_price) {
-  return evaluate(circuit, p, limits, options, ranks, quotes,
-                  execution_price ? Quote::Execution : Quote::Search);
-}
-
-bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
-                            const NativePlanLimits& limits, const Options& options,
-                            unsigned ranks) {
-  TrafficCache quotes;
-  return evaluate(circuit, plan, limits, options, ranks, quotes,
-                  Quote::FinalHandoff).execution_workspace() == WorkspaceMode::kPipeline;
+              const Options& options, unsigned ranks, TrafficCache& quotes) {
+  return evaluate(circuit, p, limits, options, ranks, quotes);
 }
 
 ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& base,
@@ -275,7 +254,7 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
         limits.topology);
     // Compare alias layouts on the banks they can actually use. The
     // placement and owner storage can differ even with the same cuts.
-    const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
+    const auto cost = estimate(circuit, trial, limits, options, ranks, quotes);
     if (!std::isfinite(price(cost))) continue;
     if (have && price(cost) >= price(best_cost)) {
       if (mode != AliasMode::kFull || !limits.topology || !limits.topology->multi_node() ||
@@ -303,7 +282,7 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
   const auto score = [&](const ExecutionPlan& p) {
     return p.stages.empty()
                ? 0.
-               : price(estimate(circuit, p, limits, options, ranks, quotes, true));
+               : price(estimate(circuit, p, limits, options, ranks, quotes));
   };
   const auto ceiling = limits.group_cap();
   const auto resolved_b = resolve_plan_config(options, circuit.num_qubits).block_qubits;
@@ -334,7 +313,7 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
       continue;
     }
     cand = select_alias_mode(circuit, cand, limits, options, ranks, quotes);
-    const auto cost = estimate(circuit, cand, limits, options, ranks, quotes, true);
+    const auto cost = estimate(circuit, cand, limits, options, ranks, quotes);
     const double value = price(cost);
     if (best.stages.empty() || value < best_price) {
       best_price = value;
@@ -352,7 +331,7 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
       auto trial = plan(circuit, options, ranks, {}, cap, limits.topology);
       if (trial.config.group_qubits < cap) break;  // rank parallelism limit
       trial = select_alias_mode(circuit, trial, limits, options, ranks, quotes);
-      const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
+      const auto cost = estimate(circuit, trial, limits, options, ranks, quotes);
       const double value = wide_price(cost, baseline);
       if (value < minimum) {
         minimum = value;

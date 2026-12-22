@@ -43,16 +43,8 @@ struct ExecutionSession {
   std::uint64_t open_exchange_rounds = 0;
   std::uint64_t sparse_exchange_seq = 0;
   // 会话唯一持有的设备块传输(计划 C9):setup 注入,finalize reset。
-  std::unique_ptr<bulk::DeviceBulkTransport> transport;
-  std::function<void()> transport_on_reset;
-  int transport_world_size = 0;
-  int transport_device_id = -1;
-  std::uint64_t transport_physical_hash = 0;
-  std::uint64_t transport_tile_bytes = 0;
-  // 会话 transport 的全局一致代次:每次成功(重)建递增。结果对象记录其
-  // 绑定代次,查询入口据此判断是否需要全体一致地重建,避免按本地设备
-  // 匹配与否分裂集体调用序列(见 runtime/distributed_result.cpp)。
-  std::uint64_t transport_generation = 0;
+  // 全部 transport 状态(键/tile/代次/回调)收敛在这一个成员内。
+  communication::detail::BulkTransportSlot bulk;
 };
 
 ExecutionSession& session() {
@@ -77,7 +69,7 @@ void require_active(const char* where) {
   std::fprintf(stderr, "[rank %d] compqsim: MPI_Abort(%d)\n", session().rank, code);
   std::fflush(stderr);
   // C9:作业级中止先尽力中止在途 RCCL 工作(不经全局回调注册表)。
-  if (session().transport) session().transport->abort_in_flight();
+  if (session().bulk.transport) session().bulk.transport->abort_in_flight();
   MPI_Abort(comm, code);
   std::abort();  // MPI_Abort 未生效时兜底
 }
@@ -247,7 +239,7 @@ void finalize_execution_session() {
   }
   // 存储集合生命周期契约(仅契约构建):结果对象不得跨 finalize 存活
   //(公共契约既有要求);集合残留 = 调用误用,本地抛出,不动会话资源。
-  if (st.transport && st.transport->exclusive_held()) {
+  if (st.bulk.in_use()) {
     throw_invalid("finalize_execution_session: bulk transport still in exclusive use");
   }
   if constexpr (kContractChecks) {
@@ -262,7 +254,7 @@ void finalize_execution_session() {
     }
   }
   // C9:守卫通过后先销毁 transport(注销账本在其析构回调中),再释放 MPI。
-  communication::detail::reset_session_bulk_transport();
+  st.bulk.reset();
   // 清理本库资源(借用与拥有同);仅拥有模式调用 MPI_Finalize。
   if (st.local_comm != MPI_COMM_NULL) {
     check_mpi(MPI_Comm_free(&st.local_comm), "MPI_Comm_free(local)");
@@ -599,55 +591,39 @@ void note_exchange_round_closed() {
   --session().open_exchange_rounds;
 }
 
-BulkTransportKey session_bulk_transport_key() {
-  const ExecutionSession& st = session();
-  BulkTransportKey key;
-  key.installed = st.transport != nullptr;
-  key.world_size = st.transport_world_size;
-  key.device_id = st.transport_device_id;
-  key.physical_hash = st.transport_physical_hash;
-  return key;
+BulkTransportSlot& session_bulk_slot() { return session().bulk; }
+
+bool BulkTransportSlot::in_use() const {
+  return transport && transport->exclusive_held();
 }
 
-bulk::DeviceBulkTransport* session_bulk_transport() {
-  return session().transport.get();
-}
-
-std::uint64_t session_bulk_tile_bytes() { return session().transport_tile_bytes; }
-
-std::uint64_t session_bulk_generation() {
-  return session().transport_generation;
-}
-
-void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
-                                    BulkTransportKey key, std::uint64_t tile_bytes,
-                                    std::function<void()> on_reset) {
-  ExecutionSession& st = session();
-  if (st.transport && st.transport->exclusive_held()) {
-    throw_invalid("install_session_bulk_transport: transport in use");
+void BulkTransportSlot::install(std::unique_ptr<bulk::DeviceBulkTransport> t, int world,
+                                int device, std::uint64_t physical, std::uint64_t tile,
+                                std::function<void()> on_reset_cb) {
+  if (in_use()) {
+    throw_invalid("bulk transport slot install: transport in use");
   }
-  st.transport = std::move(transport);
-  st.transport_on_reset = std::move(on_reset);
-  st.transport_world_size = key.world_size;
-  st.transport_device_id = key.device_id;
-  st.transport_physical_hash = key.physical_hash;
-  st.transport_tile_bytes = tile_bytes;
+  transport = std::move(t);
+  on_reset = std::move(on_reset_cb);
+  world_size = world;
+  device_id = device;
+  physical_hash = physical;
+  tile_bytes = tile;
   // 每次成功安装(含重建)使全局代次前进;所有 rank 经同一集体决策进入
   // 该函数,故代次在所有 rank 上一致。
-  ++st.transport_generation;
+  ++generation;
 }
 
-void reset_session_bulk_transport() {
-  ExecutionSession& st = session();
-  if (!st.transport) return;
-  if (st.transport->exclusive_held()) {
-    throw_invalid("reset_session_bulk_transport: transport in use");
+void BulkTransportSlot::reset() {
+  if (!transport) return;
+  if (in_use()) {
+    throw_invalid("bulk transport slot reset: transport in use");
   }
-  ++st.transport_generation;  // 集体销毁:代次递增使旧结果感知失效
+  ++generation;  // 集体销毁:代次递增使旧结果感知失效
   // 受控释放第一步:物理 staging 必须经检查释放成功(析构的 best-effort
   // 路径只用于异常退场,不得作为重建/finalize 的正常释放手段)。
   try {
-    st.transport->release_staging();
+    transport->release_staging();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "compqsim: controlled staging release failed: %s\n",
                  e.what() != nullptr ? e.what() : "unknown error");
@@ -655,18 +631,13 @@ void reset_session_bulk_transport() {
     session_abort(42);
   }
   // 再销毁 transport 并执行外部清账回调,最后清空键字段。
-  st.transport.reset();
-  if (st.transport_on_reset) st.transport_on_reset();
-  st.transport_on_reset = nullptr;
-  st.transport_world_size = 0;
-  st.transport_device_id = -1;
-  st.transport_physical_hash = 0;
-  st.transport_tile_bytes = 0;
-}
-
-bool bulk_transport_in_use() {
-  const ExecutionSession& st = session();
-  return st.transport && st.transport->exclusive_held();
+  transport.reset();
+  if (on_reset) on_reset();
+  on_reset = nullptr;
+  world_size = 0;
+  device_id = -1;
+  physical_hash = 0;
+  tile_bytes = 0;
 }
 
 }  // namespace detail

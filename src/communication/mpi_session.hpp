@@ -80,29 +80,31 @@ bool memory_sets_empty();
 std::uint64_t memory_active_read_leases();
 
 // ---- 会话 transport 所有权(计划 C9)----
-// ExecutionSession 唯一持有 DeviceBulkTransport;runtime(transport_setup)
-// 创建并注入,finalize 在守卫后 reset()。重建键由 setup 管理并经 install 传入。
-struct BulkTransportKey {
-  bool installed = false;
+// ExecutionSession 唯一持有 DeviceBulkTransport(经单个 BulkTransportSlot
+// 成员);runtime(transport_setup)创建并注入,finalize 在守卫后 reset()。
+// 重建键(world_size/device_id/physical_hash)+ tile + 代次全部收敛在 slot
+// 内,不再由 mpi_session 逐字段透传。代次每次集体安装/销毁递增(全体一致);
+// 结果对象记录绑定代次,查询入口据此判定是否需要集体重建。
+struct BulkTransportSlot {
+  std::unique_ptr<bulk::DeviceBulkTransport> transport;
+  std::function<void()> on_reset;  // transport 析构后执行的外部账本清零回调
   int world_size = 0;
   int device_id = -1;
   std::uint64_t physical_hash = 0;
+  std::uint64_t tile_bytes = 0;
+  std::uint64_t generation = 0;
+
+  bool installed() const { return transport != nullptr; }
+  bool in_use() const;  // 是否被独占租约持有
+  // 安装(占用计数须为 0;旧实例由先行 reset 负责——setup 串行保证);
+  // 成功安装代次 +1。
+  void install(std::unique_ptr<bulk::DeviceBulkTransport> t, int world, int device,
+               std::uint64_t physical, std::uint64_t tile, std::function<void()> on_reset_cb);
+  // 销毁并清空:代次 +1 → 受控释放 staging → 销毁 transport → on_reset 清账本。
+  void reset();
 };
 
-BulkTransportKey session_bulk_transport_key();
-bulk::DeviceBulkTransport* session_bulk_transport();  // 未安装返回 nullptr
-std::uint64_t session_bulk_tile_bytes();
-// 安装(占用计数须为 0;旧实例由先行 reset 负责——setup 串行保证)。
-// on_reset:transport 析构**后**执行的外部账本清零回调(绑定 device_id)。
-void install_session_bulk_transport(std::unique_ptr<bulk::DeviceBulkTransport> transport,
-                                    BulkTransportKey key, std::uint64_t tile_bytes,
-                                    std::function<void()> on_reset);
-// 销毁并清空:先代次递增 → 先释放 transport(GPU/pinned)→ 再执行 on_reset 清账本。
-void reset_session_bulk_transport();
-// 集体代次:每次集体安装/销毁递增(全体一致);结果对象记录绑定代次,
-// 查询入口据此判定是否需要集体重建(本地判定不分叉,审阅 P0-1)。
-std::uint64_t session_bulk_generation();
-bool bulk_transport_in_use();  // 当前 transport 是否被独占租约持有
+BulkTransportSlot& session_bulk_slot();
 
 }  // namespace detail
 

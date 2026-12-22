@@ -55,7 +55,7 @@ compqsim::bulk::DeviceBulkTransport* ensure_dev(int device_id) {
   if (g_size > 1) {
     compqsim::runtime::ensure_session_transport(request);
   }
-  return comm::detail::session_bulk_transport();
+  return comm::detail::session_bulk_slot().transport.get();
 }
 
 cf::CompressedBlock make_host_block(std::uint64_t id, std::uint32_t len) {
@@ -460,7 +460,7 @@ int run_rebuild_asym() {
       refused = true;
     }
     if (!refused) die("asymmetric rebuild was not refused");
-    if (comm::detail::session_bulk_transport() != transport ||
+    if (comm::detail::session_bulk_slot().transport.get() != transport ||
         transport->device_id() != g_device) {
       die("asymmetric refusal disturbed the installed transport");
     }
@@ -469,7 +469,7 @@ int run_rebuild_asym() {
   compqsim::runtime::SessionTransportRequest request;
   request.device_id = other;
   compqsim::runtime::ensure_session_transport(request);
-  auto* moved = comm::detail::session_bulk_transport();
+  auto* moved = comm::detail::session_bulk_slot().transport.get();
   if (moved == nullptr || moved->device_id() != other) die("post-release rebuild failed");
   std::printf("[rank %d] rebuild-asym OK (peer-held lease blocks rebuild collectively)\n",
               g_rank);
@@ -494,26 +494,26 @@ int run_partial_rebuild_query() {
   opt_a.group_qubits = 2;
   opt_a.device_id = dev_a;
   auto result_a = compqsim::simulate(circuit, opt_a);
-  const std::uint64_t gen_a = comm::detail::session_bulk_generation();
+  const std::uint64_t gen_a = comm::detail::session_bulk_slot().generation;
   const double a0 = result_a.amplitude(0).real();  // block 0:0.707107(缓存块)
   if (std::abs(a0 - 0.70710678) > 1e-5) die("result A amplitude wrong before swap");
-  if (comm::detail::session_bulk_generation() != gen_a) {
+  if (comm::detail::session_bulk_slot().generation != gen_a) {
     die("result A first query unexpectedly rebuilt its transport");
   }
   compqsim::Options opt_b = opt_a;
   opt_b.device_id = dev_b;
   auto result_b = compqsim::simulate(circuit, opt_b);
-  const std::uint64_t gen_b = comm::detail::session_bulk_generation();
+  const std::uint64_t gen_b = comm::detail::session_bulk_slot().generation;
   if (gen_b == gen_a) die("device swap did not advance the transport generation");
   if (std::abs(result_b.amplitude(0).real() - a0) > 1e-5) die("result B amplitude wrong");
   // 回查 A 的 block 1(index 3,未缓存且非零):必须重建回 A 并逐值正确。
   const double a3 = result_a.amplitude(3).real();
-  const std::uint64_t gen_a2 = comm::detail::session_bulk_generation();
+  const std::uint64_t gen_a2 = comm::detail::session_bulk_slot().generation;
   if (gen_a2 == gen_b) die("uncached A query did not rebuild to device A");
   if (std::abs(a3 - a0) > 1e-5) die("result A uncached amplitude wrong after rebuild");
   // 再查 B 的未缓存块:重建回 B,证明两个结果各自的设备身份都被遵守。
   const double b3 = result_b.amplitude(3).real();
-  const std::uint64_t gen_b2 = comm::detail::session_bulk_generation();
+  const std::uint64_t gen_b2 = comm::detail::session_bulk_slot().generation;
   if (gen_b2 == gen_a2) die("uncached B query did not rebuild to device B");
   if (std::abs(b3 - a0) > 1e-5) die("result B uncached amplitude wrong after rebuild");
   std::printf("[rank %d] partial-rebuild-query OK (A->B->A->B amplitudes stable, "
@@ -553,7 +553,7 @@ int run_rebuild() {
     request.device_id = other;
     compqsim::runtime::ensure_session_transport(request);
   }
-  auto* transport_b = comm::detail::session_bulk_transport();
+  auto* transport_b = comm::detail::session_bulk_slot().transport.get();
   if (transport_b == nullptr || transport_b->device_id() != other) {
     die("rebuild did not install the new device transport");
   }
@@ -620,6 +620,49 @@ int run_h2d_partial() {
     expect_pattern_block(block, 700 + pred * 100 + rel);
   }
   std::printf("[rank %d] h2d-partial OK (deterministic partial accept + pending)\n", g_rank);
+  return 0;
+}
+
+// Rebuild-path device-pool reclaim: park a large idle device pool, tear
+// down the transport, then re-ensure under a budget whose quota over the
+// idle residue is below the fixed comm reserve. Without reclaiming the
+// idle pool first, capacity folds to zero and ensure rejects although
+// reclaiming the (unused) pool makes the same budget ample.
+int run_budget_rebuild_reclaim() {
+  auto* transport = ensure_dev(g_device);
+  if (transport == nullptr) die("no transport installed");
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr std::uint64_t kChunk = std::uint64_t{64} << 20;
+  constexpr std::uint64_t kPark = std::uint64_t{768} << 20;
+  std::vector<compqsim::BufferHandle> handles;
+  std::uint64_t parked = 0;
+  while (parked < kPark) {
+    auto handle = mgr.try_allocate_device(kChunk, g_device, 0);
+    if (handle.null()) break;
+    handles.push_back(handle);
+    parked += kChunk;
+  }
+  if (parked < kPark) die("could not park enough idle device pool");
+  for (const auto& handle : handles) mgr.release_payload(handle);
+  compqsim::runtime::release_session_transport();
+  const std::uint64_t occupied = mgr.device_occupied_bytes(g_device);
+  if (mgr.reclaimable_bytes(g_device) < kPark) die("parked pool not retained as idle");
+  compqsim::runtime::SessionTransportRequest request;
+  request.device_id = g_device;
+  request.device_memory_budget_mb = (occupied >> 20) + 256;  // quota 256MiB pre-reclaim
+  compqsim::runtime::SessionTransportStatus status;
+  try {
+    status = compqsim::runtime::ensure_session_transport(request);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[rank %d] tight-budget rebuild rejected: %s\n", g_rank, e.what());
+    die("tight-budget rebuild rejected despite reclaimable idle pool");
+  }
+  if (!status.has_transport || status.arena_capacity == 0) {
+    die("tight-budget rebuild did not install a usable transport");
+  }
+  std::printf("[rank %d] budget-rebuild-reclaim OK (parked=%lluMiB arena=%llu)\n", g_rank,
+              static_cast<unsigned long long>(parked >> 20),
+              static_cast<unsigned long long>(status.arena_capacity));
   return 0;
 }
 
@@ -691,9 +734,8 @@ compqsim::bulk::DeviceBulkTransport* install_fault_session_transport() {
   auto wrapper = std::make_unique<compqsim::test::FaultTransport>(raw);
   wrapper->fail_staging_release = true;
   compqsim::bulk::DeviceBulkTransport* installed = wrapper.get();
-  comm::detail::install_session_bulk_transport(
-      std::move(wrapper),
-      comm::detail::BulkTransportKey{true, g_size, g_device, 0},
+  comm::detail::session_bulk_slot().install(
+      std::move(wrapper), g_size, g_device, 0,
       std::uint64_t{64} << 10, [] {});
   installed->prepare_staging(std::uint64_t{4} << 10,
                              std::numeric_limits<std::uint64_t>::max());
@@ -894,6 +936,8 @@ int main(int argc, char** argv) {
       rc = run_partial_rebuild_query();
     } else if (std::strcmp(scenario, "h2d-partial") == 0) {
       rc = run_h2d_partial();
+    } else if (std::strcmp(scenario, "budget-rebuild-reclaim") == 0) {
+      rc = run_budget_rebuild_reclaim();
     } else if (std::strcmp(scenario, "hetero-budget") == 0) {
       rc = run_hetero_budget();
     } else if (std::strcmp(scenario, "hetero-zero") == 0) {

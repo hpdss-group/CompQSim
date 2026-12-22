@@ -479,7 +479,7 @@ std::vector<ExecutionPlan> plan_candidates(
     if (finalists.size() >= limit) break;
     if (!finalists.empty() && cand.score > cutoff) break;
     ExecutionPlan trial{cfg, layout, std::move(cand.stages), {}};
-    if (min_passes > 1 && trial.stages.size() > 1 && std::isfinite(cand.score)) {
+    if (trial.stages.size() > 1 && std::isfinite(cand.score)) {
       refine_cuts(circuit, trial, objective, cand.score);
     }
     finalize_plan(circuit, trial, ranks, topology);

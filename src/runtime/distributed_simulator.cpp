@@ -326,7 +326,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           estimate.host_bytes <= snapshot.host_room_bytes) {
         // 首选上下文是否被闲置 staging 挤窄:与"释放后"余量对照估算,
         // 只有估算确实变大时才真实释放并采用新余量。
-        const auto* transport = communication::detail::session_bulk_transport();
+        const auto* transport = communication::detail::session_bulk_slot().transport.get();
         const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
         if (staging > 0 && transport != nullptr && !transport->exclusive_held()) {
           ContextMemorySnapshot relaxed = snapshot;
@@ -500,7 +500,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.host_memory_budget_mb = effective.host_memory_budget_mb;
     runtime::MemoryPayloadPort payload_port;
     communication::RcclBlockExchange exchange(
-        R > 1 ? communication::detail::session_bulk_transport() : nullptr, &payload_port,
+        R > 1 ? communication::detail::session_bulk_slot().transport.get() : nullptr, &payload_port,
         exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);

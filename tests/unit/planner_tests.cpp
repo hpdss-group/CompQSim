@@ -732,14 +732,6 @@ TEST_CASE("Pipeline choice counts useful successors per rank, not global state s
   }
 }
 
-TEST_CASE("Dependent windows only discount overlap on moved inputs", "[planner][workspace-choice]") {
-  using compqsim::schedule_cost::exposed_overlap;
-  CHECK(exposed_overlap(120., 80., 0.) == 0.);
-  CHECK(exposed_overlap(120., 80., .75) == 30.);
-  CHECK(exposed_overlap(120., 80., 1.) == 40.);
-  CHECK(exposed_overlap(80., 120., 1.) == 0.);
-}
-
 TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") {
   using compqsim::schedule_cost::pipeline_cost;
   CHECK(pipeline_cost(1, 2, 10, 8, true) == 20);
@@ -1734,7 +1726,7 @@ TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
   // touches total). At 2N x 8 (ranks=16), auto-plan at cap=28 packs into 4
   // single-window stages (groups=16 <= ranks=16) and prunes 6-stage plans;
   // probing actual_peak - 1 = 27 admits a 6-stage multi-window plan with
-  // strictly lower Quote::Execution price.
+  // strictly lower execution price.
   CircuitBuilder cb(32);
   for (std::uint32_t q = 0; q < 16; ++q) cb.h(q);
   // Block 0 (12 high qubits 16..27): heavy sparse prefix on 16..23 before
@@ -1796,27 +1788,27 @@ TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
   CHECK(peak_width(forced_2n) == 28);
 
   // (2) 2N multi-node auto-plan triggers the narrow branch and selects a
-  // narrower multi-stage plan with strictly lower Quote::Execution price.
+  // narrower multi-stage plan with strictly lower execution price.
   const auto auto_2n = select(circuit, opts, 16, limits_2n);
   REQUIRE_FALSE(auto_2n.stages.empty());
   CHECK(peak_width(auto_2n) < peak_width(forced_2n));
   CHECK(auto_2n.stages.size() > forced_2n.stages.size());
   {
     TrafficCache q_cur, q_alt;
-    const auto cur_cost = estimate(circuit, forced_2n, limits_2n, opts, 16, q_cur, true);
-    const auto alt_cost = estimate(circuit, auto_2n, limits_2n, opts, 16, q_alt, true);
+    const auto cur_cost = estimate(circuit, forced_2n, limits_2n, opts, 16, q_cur);
+    const auto alt_cost = estimate(circuit, auto_2n, limits_2n, opts, 16, q_alt);
     CHECK(price(alt_cost) < price(cur_cost));
   }
 
   // (3) 1N single-node topology uses the same unified single-layer search and
-  // must achieve Quote::Execution price <= the explicit cap=28 baseline.
+  // must achieve execution price <= the explicit cap=28 baseline.
   const auto forced_1n = select(circuit, forced_opts, 16, limits_1n);
   const auto auto_1n = select(circuit, opts, 16, limits_1n);
   REQUIRE_FALSE(auto_1n.stages.empty());
   {
     TrafficCache q_f1, q_a1;
-    const auto f1_cost = estimate(circuit, forced_1n, limits_1n, opts, 16, q_f1, true);
-    const auto a1_cost = estimate(circuit, auto_1n, limits_1n, opts, 16, q_a1, true);
+    const auto f1_cost = estimate(circuit, forced_1n, limits_1n, opts, 16, q_f1);
+    const auto a1_cost = estimate(circuit, auto_1n, limits_1n, opts, 16, q_a1);
     CHECK(price(a1_cost) <= price(f1_cost) + 1e-6);
   }
 

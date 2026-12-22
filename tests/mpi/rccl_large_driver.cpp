@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     request.device_id = dev;
     compqsim::runtime::ensure_session_transport(request);
   }
-  auto* transport = comm::detail::session_bulk_transport();
+  auto* transport = comm::detail::session_bulk_slot().transport.get();
   auto& mgr = mem::MemoryManager::instance();
   if (mgr.device_allocator(dev) == nullptr) {
     mgr.attach_device_allocator(dev, mem::create_device_allocator(dev));

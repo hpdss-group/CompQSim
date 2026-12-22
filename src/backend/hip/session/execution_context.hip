@@ -50,6 +50,7 @@
 #include "compression/envelope_format.hpp"
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/hip_error.hpp"
+#include "backend/hip/packet_copy.hpp"
 #include "backend/hip/session/pinned_staging.hpp"
 #include "backend/hip/session/workspace_banks.hpp"
 #include "compression/quality/stage_quality_state.hpp"
@@ -80,32 +81,6 @@ DeviceAdmission device_admission(const Options& options) {
   const memory::DeviceUsage retained{occupied - idle, budget};
   return {occupied, budget, idle,
           std::min(retained.room_bytes(), memory::physical_room(free + idle, total))};
-}
-
-struct PacketCopies {
-  struct Copy {
-    const unsigned char* src;
-    unsigned char* dst;
-    std::uint32_t bytes;
-  } items[backend::hip::PlanarCodec::kNativeBatchBlocks];
-};
-
-__global__ void copy_packets(PacketCopies copies) {
-  const auto item = copies.items[blockIdx.y];
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const auto stride = gridDim.x * blockDim.x;
-  if ((reinterpret_cast<std::uintptr_t>(item.src) | reinterpret_cast<std::uintptr_t>(item.dst)) & 15u) {
-    for (auto i = tid; i < item.bytes; i += stride) item.dst[i] = item.src[i];
-    return;
-  }
-  const auto* src = static_cast<const unsigned char*>(__builtin_assume_aligned(item.src, 16));
-  auto* dst = static_cast<unsigned char*>(__builtin_assume_aligned(item.dst, 16));
-  for (auto i = tid; i < item.bytes / 16; i += stride)
-    __builtin_memcpy(dst + 16 * i, src + 16 * i, 16);
-  if (tid < item.bytes % 16) {
-    const auto i = item.bytes - 1 - tid;
-    dst[i] = src[i];
-  }
 }
 
 template <WorkspaceLayout Layout>

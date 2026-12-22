@@ -28,6 +28,8 @@
 #include <memory>
 #include <utility>
 
+#include "core/packet_copies.hpp"
+
 namespace compqsim {
 namespace bulk {
 
@@ -87,6 +89,8 @@ struct BulkTransportConfig {
   std::function<void(std::uint64_t host_total)> on_staging_changed;
 };
 
+using DeviceCopyBatch = PacketCopies<32>;
+
 class DeviceBulkTransport {
  public:
   virtual ~DeviceBulkTransport() = default;
@@ -121,6 +125,9 @@ class DeviceBulkTransport {
   // event_ready / stream_synchronize 时发射,完成事件后回填 Host 落点。
   virtual void copy_d2h(void* dst_host, const void* src_device, std::uint64_t bytes) = 0;
   virtual void copy_d2d(void* dst_device, const void* src_device, std::uint64_t bytes) = 0;
+  // Like copy_d2d, enqueue on the transport stream before returning. Only
+  // the pointed-to storage, not the descriptors, must outlive the event.
+  virtual void copy_d2d_batch(const DeviceCopyBatch& batch, std::size_t count) = 0;
 
   // 提交一波 RCCL P2P(group 内全部 send/recv);返回时可能仍在
   // Submitting(submit_in_progress()==true),须 poll_submit() 到接受。

@@ -84,6 +84,36 @@ struct InEdge {
   std::uint64_t cursor_off = 0;
 };
 
+// Only group disjoint slices of one gather or one scatter. Keep no pending
+// descriptors across a host staging pause, a send, or the completion event.
+class WaveCopies {
+ public:
+  explicit WaveCopies(bulk::DeviceBulkTransport& transport) : transport_(transport) {}
+
+  void add(void* dst, const void* src, std::uint64_t bytes) {
+    // Large contiguous transfers keep the native asynchronous copy path.
+    if (bytes > (1u << 20)) {
+      flush();
+      transport_.copy_d2d(dst, src, bytes);
+      return;
+    }
+    batch_.items[count_++] = {static_cast<const unsigned char*>(src),
+                              static_cast<unsigned char*>(dst), static_cast<std::uint32_t>(bytes)};
+    if (count_ == batch_.capacity) flush();
+  }
+
+  void flush() {
+    if (!count_) return;
+    transport_.copy_d2d_batch(batch_, count_);
+    count_ = 0;
+  }
+
+ private:
+  bulk::DeviceBulkTransport& transport_;
+  bulk::DeviceCopyBatch batch_{};
+  std::size_t count_ = 0;
+};
+
 struct WavePlan {
   std::vector<bulk::WaveIo> sends;
   std::vector<bulk::WaveIo> recvs;
@@ -203,6 +233,7 @@ struct RcclOp final : ExchangeOperation::Impl {
   bool advance_gather() {
     auto* transport = owner->transport;
     auto* send_base = static_cast<std::byte*>(transport->send_arena());
+    WaveCopies copies(*transport);
     while (gather_out_idx < out_edges.size()) {
       auto& out = out_edges[gather_out_idx];
       if (out.self) {
@@ -237,9 +268,10 @@ struct RcclOp final : ExchangeOperation::Impl {
         std::byte* dst_ptr = send_base + io.arena_offset + gather_copied;
         std::uint64_t accepted = 0;
         if (is_dev) {
-          transport->copy_d2d(dst_ptr, src_ptr, want);
+          copies.add(dst_ptr, src_ptr, want);
           accepted = want;
         } else {
+          copies.flush();
           accepted = transport->copy_h2d(dst_ptr, src_ptr, want);
         }
         if (accepted == 0) return false;
@@ -255,6 +287,7 @@ struct RcclOp final : ExchangeOperation::Impl {
       ++gather_send_idx;
       gather_copied = 0;
     }
+    copies.flush();
     return true;
   }
 
@@ -506,9 +539,10 @@ void RcclOp::queue_self_d2h() {
 }
 
 void RcclOp::queue_scatter() {
-  // recv arena → 落点:Device 落点立即 D2D 入队;Host 落点仅入队内部 D2H 队列
+  // recv arena → 落点:Device 落点同波批量 D2D 入队;Host 落点仅入队内部 D2H 队列
   // (transport 按 tile 打包/切片,record_event/event_ready 时排干)。
   auto* transport = owner->transport;
+  WaveCopies copies(*transport);
   std::uint64_t slot = 0;
   std::size_t range = 0;
   for (auto& in : in_edges) {
@@ -531,8 +565,9 @@ void RcclOp::queue_scatter() {
         void* dst = static_cast<std::byte*>(
                         owner->port->device_write(entry.landing, entry.meta.payload_len)) +
                     in.cursor_off;
-        transport->copy_d2d(dst, arena_src, n);
+        copies.add(dst, arena_src, n);
       } else {
+        copies.flush();
         if (transport->staging_in_use() == 0) {
           throw_rccl("host landing without prepared pinned staging");
         }
@@ -550,6 +585,7 @@ void RcclOp::queue_scatter() {
     }
     slot += chunk;
   }
+  copies.flush();
   if (wave == 0) queue_self_d2h();
 }
 
@@ -797,14 +833,21 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
       std::sort(op->in_edges.begin(), op->in_edges.end(),
                 [](const InEdge& a, const InEdge& b) { return a.src < b.src; });
       if (!prep_error.has) {
+        DeviceLandingBatch landings(*st.port, st.cfg.device_id, st.cfg.device_memory_budget_mb);
+        const bool device = st.cfg.device_id >= 0 && st.port->device_attached(st.cfg.device_id);
+        if (device && !st.cfg.device_memory_budget_mb) {
+          for (const auto& in : op->in_edges) {
+            if (in.self) continue;
+            for (const auto& entry : in.entries) landings.count(entry.meta.payload_len);
+          }
+        }
         for (auto& in : op->in_edges) {
           for (auto& entry : in.entries) {
             try {
               if (entry.meta.payload_len == 0) {
                 entry.landing = kNullBuffer;  // Zero/Alias:仅信封,无载荷租约
-              } else if (st.cfg.device_id >= 0 && st.port->device_attached(st.cfg.device_id)) {
-                entry.landing = st.port->try_allocate_device_payload(
-                    entry.meta.payload_len, st.cfg.device_id, st.cfg.device_memory_budget_mb);
+              } else if (device) {
+                entry.landing = landings.allocate(entry.meta.payload_len, in.self);
                 if (entry.landing.null()) {
                   entry.landing = st.port->allocate_host_payload(entry.meta.payload_len);
                 }

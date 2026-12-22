@@ -70,6 +70,9 @@ class FaultTransport final : public bulk::DeviceBulkTransport {
   void copy_d2d(void* dst, const void* src, std::uint64_t bytes) override {
     inner_->copy_d2d(dst, src, bytes);
   }
+  void copy_d2d_batch(const bulk::DeviceCopyBatch& batch, std::size_t count) override {
+    inner_->copy_d2d_batch(batch, count);
+  }
 
   void submit_wave(const bulk::WaveIo* sends, std::size_t send_count,
                    const bulk::WaveIo* recvs, std::size_t recv_count) override {

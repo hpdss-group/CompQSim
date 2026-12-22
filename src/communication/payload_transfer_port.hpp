@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,10 +46,12 @@ class PayloadTransferPort {
   virtual void release_payload_handle(const BufferHandle& handle) = 0;
   // Host 账本当前占用(in-use+idle+external+metadata;staging 预算口径)。
   virtual std::uint64_t host_occupied_bytes() const = 0;
-  // 无路径(预算/容量)时返回空句柄(调用方降级 Host),语义同
-  // MemoryManager::try_allocate_device(remaining=1)。
+  // 同一容量档的剩余落点数(含本次)只是合页提示;仍逐块准入、逐块归还,
+  // 设备无可行路径时返回空句柄,由调用方降级 Host。
+  virtual std::uint64_t device_payload_capacity(std::uint64_t bytes) const { return bytes; }
   virtual BufferHandle try_allocate_device_payload(std::uint64_t bytes, int device_id,
-                                                   std::uint64_t budget_mb) = 0;
+                                                   std::uint64_t budget_mb,
+                                                   std::size_t remaining = 1) = 0;
 
   // ---- 设备存在性与批量搬运 ----
   virtual bool device_attached(int device_id) const = 0;
@@ -63,6 +66,28 @@ class PayloadTransferPort {
                            const ScatterItem* items, std::size_t count,
                            bool remote_slab, const ScratchBudget& budget) = 0;
 
+};
+
+// 仅存活于本轮落点准备阶段。两次遍历保持目录顺序,不跨轮保存容量或句柄。
+class DeviceLandingBatch {
+ public:
+  DeviceLandingBatch(PayloadTransferPort& port, int device_id, std::uint64_t budget_mb)
+      : port_(port), device_id_(device_id), budget_mb_(budget_mb) {}
+
+  void count(std::uint64_t bytes) {
+    if (bytes && !budget_mb_) ++remaining_[port_.device_payload_capacity(bytes)];
+  }
+
+  BufferHandle allocate(std::uint64_t bytes, bool self) {
+    const auto left = self || budget_mb_ ? 1 : remaining_.at(port_.device_payload_capacity(bytes))--;
+    return port_.try_allocate_device_payload(bytes, device_id_, budget_mb_, left);
+  }
+
+ private:
+  PayloadTransferPort& port_;
+  int device_id_;
+  std::uint64_t budget_mb_;
+  std::map<std::uint64_t, std::size_t> remaining_;
 };
 
 // RAII 只读租约集(计划 C2):构造时按 (slot, generation) 去重并取得,

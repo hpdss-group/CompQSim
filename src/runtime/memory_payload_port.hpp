@@ -29,8 +29,10 @@ class MemoryPayloadPort final : public communication::PayloadTransferPort {
   BufferHandle allocate_host_payload(std::uint64_t bytes) override;
   void release_payload_handle(const BufferHandle& handle) override;
   std::uint64_t host_occupied_bytes() const override;
+  std::uint64_t device_payload_capacity(std::uint64_t bytes) const override;
   BufferHandle try_allocate_device_payload(std::uint64_t bytes, int device_id,
-                                           std::uint64_t budget_mb) override;
+                                           std::uint64_t budget_mb,
+                                           std::size_t remaining = 1) override;
 
   bool device_attached(int device_id) const override;
   void sync_copy_stream(int device_id) override;

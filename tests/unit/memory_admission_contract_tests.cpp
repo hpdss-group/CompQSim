@@ -26,6 +26,7 @@
 #include "core/buffer_handle.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
 
 TEST_CASE("Pending payload and block records cannot wrap host usage", "[memory][contract]") {
   compqsim::memory::HostUsage usage;
@@ -920,6 +921,59 @@ TEST_CASE("Reclaiming one idle page preserves interleaved slots from a live page
   next.reset({});
   CHECK(m.reclaim_idle(true) == 2 * bytes);
   f.check_identity();
+}
+
+TEST_CASE("Receive pages count only nonempty remote blocks of the same capacity",
+          "[memory][contract][rccl]") {
+  Fixture fx(kAutoTotal);
+  compqsim::runtime::MemoryPayloadPort port;
+  using compqsim::communication::DeviceLandingBatch;
+  constexpr auto bytes = 64 * KIB;
+  SECTION("Interleaved lengths share a page and keep separate leases") {
+    DeviceLandingBatch batch(port, kDev, 0);
+    batch.count(bytes - 1);
+    batch.count(0);
+    batch.count(4 * bytes);
+    batch.count(bytes);
+    HandleGuard a(fx.mgr, batch.allocate(bytes - 1, false));
+    REQUIRE_FALSE(a.handle.null());
+    CHECK(fx.fake->live_bytes() == 2 * bytes);
+    HandleGuard b(fx.mgr, batch.allocate(4 * bytes, false));
+    HandleGuard c(fx.mgr, batch.allocate(bytes, false));
+    REQUIRE_FALSE(b.handle.null());
+    REQUIRE_FALSE(c.handle.null());
+    CHECK(fx.fake->alloc_calls == 2);
+    CHECK(a.handle.slot != c.handle.slot);
+    a.reset({});
+    CHECK(fx.mgr.device_id_of(c.handle) == kDev);
+    fx.check_identity();
+  }
+  SECTION("Explicit budgets and self transfers retain single-slot admission") {
+    DeviceLandingBatch limited(port, kDev, 512);
+    limited.count(bytes);
+    limited.count(bytes);
+    HandleGuard first(fx.mgr, limited.allocate(bytes, false));
+    REQUIRE_FALSE(first.handle.null());
+    CHECK(fx.fake->live_bytes() == bytes);
+    DeviceLandingBatch local(port, kDev, 0);
+    HandleGuard self(fx.mgr, local.allocate(bytes, true));
+    REQUIRE_FALSE(self.handle.null());
+    CHECK(fx.fake->live_bytes() == 2 * bytes);
+    DeviceLandingBatch tight(port, kDev, 1);
+    CHECK(tight.allocate(2 * MIB, false).null());
+  }
+  SECTION("A failed round leaves no capacity hint on the port") {
+    fx.fake->hard_fail_at = 1;
+    DeviceLandingBatch failed(port, kDev, 0);
+    failed.count(bytes);
+    failed.count(bytes);
+    REQUIRE_THROWS_AS(failed.allocate(bytes, false), std::runtime_error);
+    DeviceLandingBatch next(port, kDev, 0);
+    next.count(bytes);
+    HandleGuard single(fx.mgr, next.allocate(bytes, false));
+    REQUIRE_FALSE(single.handle.null());
+    CHECK(fx.fake->live_bytes() == bytes);
+  }
 }
 
 TEST_CASE("Packet slots share physical pages but release and recycle independently",

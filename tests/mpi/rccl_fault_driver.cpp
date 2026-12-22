@@ -797,7 +797,8 @@ struct DrainPort final : comm::PayloadTransferPort {
     if (pending) released_while_pending = true;
   }
   std::uint64_t host_occupied_bytes() const override { return 0; }
-  compqsim::BufferHandle try_allocate_device_payload(std::uint64_t n, int, std::uint64_t) override {
+  compqsim::BufferHandle try_allocate_device_payload(std::uint64_t n, int, std::uint64_t,
+                                                      std::size_t) override {
     return {slots++, 1, n, compqsim::MemoryTier::kDevice};
   }
   bool device_attached(int) const override { return true; }

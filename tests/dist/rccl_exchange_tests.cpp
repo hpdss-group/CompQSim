@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -715,6 +716,77 @@ TEST_CASE("rccl query primitives are bitwise exact over tiles", "[rccl][query]")
     }
     CHECK(values[n / 2] == static_cast<std::uint64_t>(w.size));
   }
+}
+
+TEST_CASE("rccl transport queues exact D2D batches on the transport stream",
+          "[rccl][d2d-batch]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  REQUIRE(capable);
+  auto* transport = ensure_test_transport(w, dev);
+  compqsim::bulk::ExclusiveTransportLease lease(*transport);
+  auto* alloc = mem::MemoryManager::instance().device_allocator(dev);
+  REQUIRE(alloc != nullptr);
+  constexpr std::size_t kBytes = 64 * 1024;
+  REQUIRE(transport->arena_capacity() >= kBytes);
+  auto* src = static_cast<unsigned char*>(transport->send_arena());
+  auto* dst = static_cast<unsigned char*>(transport->recv_arena());
+  REQUIRE(src != nullptr);
+  REQUIRE(dst != nullptr);
+  const auto input = pattern_bytes(777 + w.rank, kBytes);
+  std::vector<std::byte> expected(kBytes, std::byte{0xEE});
+  alloc->copy_h2d(input.data(), src, kBytes);
+  alloc->copy_h2d(expected.data(), dst, kBytes);
+
+  const auto ev0 = compqsim_test_hip_event_sync_calls;
+  const auto st0 = compqsim_test_hip_stream_sync_calls;
+  compqsim::bulk::DeviceCopyBatch batch{};
+  // 未使用的描述符指向尾部保护区,越过 count 也会被逐字节检查发现。
+  const auto guard = [&] {
+    for (std::size_t i = 0; i < batch.capacity; ++i)
+      batch.items[i] = {src + i, dst + kBytes - batch.capacity + i, 1};
+  };
+  guard();
+  transport->copy_d2d_batch(batch, 0);
+  CHECK_THROWS_AS(transport->copy_d2d_batch(batch, 33), std::invalid_argument);
+
+  // 满批覆盖 16B 边界两侧、仅源/仅目标和两端均未对齐。片间留保护区。
+  constexpr std::uint32_t lengths[] = {1, 15, 16, 17, 31, 32, 33, 63};
+  for (std::size_t i = 0; i < 32; ++i) {
+    const auto from = (31 - i) * 96 + (i / 8 % 2);
+    const auto to = i * 96 + 16 + i / 16;
+    const auto n = lengths[i % 8];
+    batch.items[i] = {src + from, dst + to, n};
+    std::copy_n(input.data() + from, n, expected.data() + to);
+  }
+  transport->copy_d2d_batch(batch, 32);
+  // 立即复用描述符。长片跨越向量及字节拷贝的 grid stride,单片再读前批结果。
+  guard();
+  batch.items[0] = {src + 4096, dst + 4096, 32785};
+  batch.items[1] = {src + 1025, dst + 37001, 2113};
+  batch.items[2] = {src + 7, dst + 40000, 15};
+  transport->copy_d2d_batch(batch, 3);
+  std::copy_n(input.data() + 4096, 32785, expected.data() + 4096);
+  std::copy_n(input.data() + 1025, 2113, expected.data() + 37001);
+  std::copy_n(input.data() + 7, 15, expected.data() + 40000);
+  guard();
+  batch.items[0] = {dst + 37001, dst + 41001, 2113};
+  transport->copy_d2d_batch(batch, 1);
+  std::copy_n(input.data() + 1025, 2113, expected.data() + 41001);
+
+  transport->record_event();
+  int spins = 0;
+  while (!transport->event_ready()) REQUIRE(++spins < 1000000);
+  CHECK(compqsim_test_hip_event_sync_calls == ev0);
+  CHECK(compqsim_test_hip_stream_sync_calls == st0);
+  std::vector<std::byte> got(kBytes);
+  alloc->copy_d2h(dst, got.data(), kBytes);
+  const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin());
+  const auto offset = mismatch.first - got.begin();
+  CAPTURE(w.rank, offset);
+  CHECK(mismatch.first == got.end());
 }
 
 TEST_CASE("rccl transport queues D2H across small staging tiles byte-exact",

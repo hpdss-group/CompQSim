@@ -50,9 +50,14 @@ int MemoryPayloadPort::device_id_of(const BufferHandle& handle) const {
 BufferHandle MemoryPayloadPort::allocate_host_payload(std::uint64_t bytes) {
   return memory::MemoryManager::instance().allocate_payload(bytes);
 }
+std::uint64_t MemoryPayloadPort::device_payload_capacity(std::uint64_t bytes) const {
+  return memory::MemoryManager::round_capacity(bytes);
+}
 BufferHandle MemoryPayloadPort::try_allocate_device_payload(std::uint64_t bytes, int device_id,
-                                                            std::uint64_t budget_mb) {
-  return memory::MemoryManager::instance().try_allocate_device(bytes, device_id, budget_mb, 1);
+                                                            std::uint64_t budget_mb,
+                                                            std::size_t remaining) {
+  return memory::MemoryManager::instance().try_allocate_device(bytes, device_id, budget_mb,
+                                                               remaining);
 }
 
 bool MemoryPayloadPort::device_attached(int device_id) const {

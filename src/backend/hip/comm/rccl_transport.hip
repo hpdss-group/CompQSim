@@ -12,11 +12,13 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "backend/hip/hip_error.hpp"
+#include "backend/hip/packet_copy.hpp"
 #include "core/device_bulk_transport.hpp"
 #include "core/rccl_async_wait.hpp"
 
@@ -217,6 +219,14 @@ class RcclTransport final : public DeviceBulkTransport {
     checked(hipMemcpyAsync(dst_device, src_device, static_cast<std::size_t>(bytes),
                            hipMemcpyDeviceToDevice, stream_),
             "hipMemcpyAsync(D2D)");
+  }
+
+  void copy_d2d_batch(const DeviceCopyBatch& batch, std::size_t count) override {
+    if (count > batch.capacity)
+      throw std::invalid_argument("compqsim: device copy batch exceeds capacity");
+    if (!count) return;
+    bind_device();
+    checked(backend::hip::enqueue_packet_copies(batch, count, stream_), "RCCL packet copies");
   }
 
   void submit_wave(const WaveIo* sends, std::size_t send_count,

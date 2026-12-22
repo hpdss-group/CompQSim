@@ -2,7 +2,7 @@
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
  private:
   bool dither_key_replay_ = false;  // 构造期 runtime_switches 快照(PlanarCodec 重放透传)
-  PacketCopies packet_copies_{};
+  PacketCopies<backend::hip::PlanarCodec::kNativeBatchBlocks> packet_copies_{};
   unsigned copy_count_ = 0;
 
   void finish_persist() {
@@ -20,14 +20,8 @@
   void flush_packet_copies() {
     if (!copy_count_) return;
     [[maybe_unused]] const auto t0 = profile_now();
-    if (copy_count_ == 1) {
-      const auto& c = packet_copies_.items[0];
-      hip_check(hipMemcpyAsync(c.dst, c.src, c.bytes, hipMemcpyDeviceToDevice, stream_),
-                "hipMemcpyAsync(single packet)");
-    } else {
-      hipLaunchKernelGGL(copy_packets, dim3(8, copy_count_), dim3(256), 0, stream_, packet_copies_);
-      hip_check(hipGetLastError(), "batch packet persist");
-    }
+    hip_check(backend::hip::enqueue_packet_copies(packet_copies_, copy_count_, stream_),
+              "batch packet persist");
     copy_count_ = 0;
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }

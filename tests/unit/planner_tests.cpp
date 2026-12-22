@@ -1724,7 +1724,7 @@ TEST_CASE("schedule_cost::select handles wide native blocks and tight device bud
   }
 }
 
-TEST_CASE("schedule_cost::select multi-node single-window narrow branch",
+TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
           "[planner][schedule-cost][hierarchical]") {
   using compqsim::ClusterTopology;
   using namespace compqsim::schedule_cost;
@@ -1808,11 +1808,17 @@ TEST_CASE("schedule_cost::select multi-node single-window narrow branch",
     CHECK(price(alt_cost) < price(cur_cost));
   }
 
-  // (3) 1N single-node topology must NOT trigger the multi-node narrow branch.
+  // (3) 1N single-node topology uses the same unified single-layer search and
+  // must achieve Quote::Execution price <= the explicit cap=28 baseline.
+  const auto forced_1n = select(circuit, forced_opts, 16, limits_1n);
   const auto auto_1n = select(circuit, opts, 16, limits_1n);
   REQUIRE_FALSE(auto_1n.stages.empty());
-  CHECK(peak_width(auto_1n) == peak_width(forced_2n));
-  CHECK(auto_1n.stages.size() == forced_2n.stages.size());
+  {
+    TrafficCache q_f1, q_a1;
+    const auto f1_cost = estimate(circuit, forced_1n, limits_1n, opts, 16, q_f1, true);
+    const auto a1_cost = estimate(circuit, auto_1n, limits_1n, opts, 16, q_a1, true);
+    CHECK(price(a1_cost) <= price(f1_cost) + 1e-6);
+  }
 
   // (4) Guard: actual_peak == min_gate_width with single-window exchange
   // must safely skip the narrow probe without throwing or underflowing.

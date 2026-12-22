@@ -330,9 +330,47 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
 
 }  // namespace
 
-ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
-                   const PlanCost& objective, unsigned automatic_cap,
+namespace {
+
+void finalize_plan(const Circuit& circuit, ExecutionPlan& out, int ranks,
                    const std::shared_ptr<const ClusterTopology>& topology) {
+  auto& stages = out.stages;
+  // barrier 分配:位置 p(= before_op_index)分给唯一满足 first < p <= last
+  // 的 Stage;p == 0 归第一个 Stage。每条 barrier 恰被引用一次。
+  // 空 stages(电路无非 I 门)时 barrier 无执行语义,不分配(validate
+  // 对空计划同样放行)。
+  if (!stages.empty()) {
+    for (std::size_t bi = 0; bi < circuit.barriers.size(); ++bi) {
+      const std::size_t p = circuit.barriers[bi].before_op_index;
+      auto it = std::lower_bound(
+          stages.begin(), stages.end(), p,
+          [](const Stage& s, std::size_t pos) { return s.last_op < pos; });
+      if (it != stages.end() &&
+          ((p == 0 && it == stages.begin()) ||
+           (p > it->first_op && p <= it->last_op))) {
+        it->barrier_ids.push_back(bi);
+      } else {
+        throw_invalid("internal: barrier " + std::to_string(bi) +
+                      " could not be assigned to any stage");
+      }
+    }
+  }
+
+  out.stage_decisions = pauli_orbit::build_stage_decisions(
+      out,
+      out.config.alias_mode != AliasMode::kOff ? pauli_orbit::stage_masks(circuit, out)
+                                                : std::vector<pauli_orbit::Mask>{},
+      ranks, ExecutorPolicy::kRoundRobin, out.config.alias_mode, topology);
+  validate_plan_against_circuit(circuit, out);
+}
+
+}  // namespace
+
+std::vector<ExecutionPlan> plan_candidates(
+    const Circuit& circuit, const Options& options, int ranks,
+    const PlanCost& objective, unsigned automatic_cap,
+    const std::shared_ptr<const ClusterTopology>& topology,
+    std::size_t max_candidates) {
   if (ranks < 1) throw_invalid("plan ranks must be >= 1, got " + std::to_string(ranks));
   auto cfg = resolve_plan_config(options, circuit.num_qubits);
   const auto b = cfg.block_qubits;
@@ -370,77 +408,102 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
     cfg.group_qubits = std::min(cfg.group_qubits, std::max(parallel, minimum));
   }
   const auto g = cfg.group_qubits;
-  ExecutionPlan out;
-  out.config = cfg;
-  out.layout = StateLayout(circuit.num_qubits, b);
+  const StateLayout layout(circuit.num_qubits, b);
 
   // 两遍构建:先扫描确定每个 Stage 的最终 Inner(容量判定的唯一依据),
   // 封段后按最终 Inner 统一局部化——不得在扫描中途局部化,因为后续加入
   // 更小的 Inner 位会移动已有局部位号。
-  auto& stages = out.stages;
-  if (objective) {
-    // A streamed plan may spend one extra pass on better balance.
-    // A plan fitting in one pass also competes with sparse splits.
-    double best = 0.;
-    std::size_t min_passes = 0;
-    for (unsigned cap = g;;) {
-      // A single pass can still process mostly zero amplitudes. Price
-      // narrower greedy cuts against it: these can skip entire groups
-      // without forcing symmetric, fully populated stages.
-      const bool split = min_passes == 1;
-      const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
-      if (min_passes && !split && spans.size() > min_passes + 1) break;
-      ExecutionPlan probe{cfg, out.layout, {}, {}};
-      unsigned peak = b;
-      for (const auto& span : spans) {
-        probe.stages.push_back(materialize(circuit, b, span));
-        peak = std::max(peak, b + bit_count(span.inner));
-      }
-      const double score = objective(probe);
-      // An infeasible cut must not set the pruning bound for narrower plans.
-      if (!min_passes && std::isfinite(score)) min_passes = spans.size();
-      if (cap == g || score < best) {
-        best = score;
-        stages = std::move(probe.stages);
-      }
-      if (peak <= minimum || (std::isfinite(best) && peak <= kDefaultGroupQubits) ||
-          (min_passes == 1 && (!automatic_cap || options.group_qubits))) break;
-      cap = peak - 1;
-    }
-    if (min_passes > 1) refine_cuts(circuit, out, objective, best);
-  } else {
+  if (!objective) {
+    ExecutionPlan out{cfg, layout, {}, {}};
     for (const auto& span : greedy_spans(circuit, b, g))
-      stages.push_back(materialize(circuit, b, span));
+      out.stages.push_back(materialize(circuit, b, span));
+    finalize_plan(circuit, out, ranks, topology);
+    return {std::move(out)};
   }
 
-  // barrier 分配:位置 p(= before_op_index)分给唯一满足 first < p <= last
-  // 的 Stage;p == 0 归第一个 Stage。每条 barrier 恰被引用一次。
-  // 空 stages(电路无非 I 门)时 barrier 无执行语义,不分配(validate
-  // 对空计划同样放行)。
-  if (!stages.empty()) {
-    for (std::size_t bi = 0; bi < circuit.barriers.size(); ++bi) {
-      const std::size_t p = circuit.barriers[bi].before_op_index;
-      auto it = std::lower_bound(
-          stages.begin(), stages.end(), p,
-          [](const Stage& s, std::size_t pos) { return s.last_op < pos; });
-      if (it != stages.end() &&
-          ((p == 0 && it == stages.begin()) ||
-           (p > it->first_op && p <= it->last_op))) {
-        it->barrier_ids.push_back(bi);
-      } else {
-        throw_invalid("internal: barrier " + std::to_string(bi) +
-                      " could not be assigned to any stage");
-      }
+  struct CoarseCandidate {
+    double score = std::numeric_limits<double>::infinity();
+    std::vector<Stage> stages;
+  };
+  std::vector<CoarseCandidate> coarse;
+  double best = std::numeric_limits<double>::infinity();
+  std::size_t min_passes = 0;
+  // Automatic width selection sweeps the full [kDefaultGroupQubits, g] range
+  // in a single pass so narrower multi-window / 2x-workspace cuts are never
+  // pruned by pass count; explicit Options::group_qubits keeps min_passes + 1.
+  const bool relax_pass_pruning = !options.group_qubits && automatic_cap != 0;
+  for (unsigned cap = g;;) {
+    // A single pass can still process mostly zero amplitudes. Price
+    // narrower greedy cuts against it: these can skip entire groups
+    // without forcing symmetric, fully populated stages.
+    const bool split = min_passes == 1;
+    const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
+    if (!relax_pass_pruning && min_passes && !split && spans.size() > min_passes + 1) break;
+    ExecutionPlan probe{cfg, layout, {}, {}};
+    unsigned peak = b;
+    for (const auto& span : spans) {
+      probe.stages.push_back(materialize(circuit, b, span));
+      peak = std::max(peak, b + bit_count(span.inner));
+    }
+    const double score = objective(probe);
+    // An infeasible cut must not set the pruning bound for narrower plans.
+    if (!min_passes && std::isfinite(score)) min_passes = spans.size();
+    if (cap == g || score < best) best = score;
+    coarse.push_back({score, std::move(probe.stages)});
+    if (peak <= minimum || (std::isfinite(best) && peak <= kDefaultGroupQubits) ||
+        (min_passes == 1 && (!automatic_cap || options.group_qubits))) break;
+    cap = peak - 1;
+  }
+
+  if (coarse.empty()) {
+    ExecutionPlan out{cfg, layout, {}, {}};
+    finalize_plan(circuit, out, ranks, topology);
+    return {std::move(out)};
+  }
+
+  // Defer refine_cuts() to at most max_candidates (within 1.20x of the coarse
+  // winner) so narrower cuts that benefit strongly from boundary refinement
+  // compete fairly without paying nested plan() / repeated refine_cuts() cost.
+  std::stable_sort(coarse.begin(), coarse.end(),
+                   [](const CoarseCandidate& a, const CoarseCandidate& b) {
+                     return a.score < b.score;
+                   });
+  constexpr double kRefineRatioCutoff = 1.20;
+  const std::size_t limit = std::max<std::size_t>(1, relax_pass_pruning ? max_candidates : 1);
+  const double cutoff = std::isfinite(coarse.front().score)
+                            ? coarse.front().score * kRefineRatioCutoff
+                            : std::numeric_limits<double>::infinity();
+  std::vector<ExecutionPlan> finalists;
+  finalists.reserve(std::min(limit, coarse.size()));
+  for (auto& cand : coarse) {
+    if (finalists.size() >= limit) break;
+    if (!finalists.empty() && cand.score > cutoff) break;
+    ExecutionPlan trial{cfg, layout, std::move(cand.stages), {}};
+    if (min_passes > 1 && trial.stages.size() > 1 && std::isfinite(cand.score)) {
+      refine_cuts(circuit, trial, objective, cand.score);
+    }
+    finalize_plan(circuit, trial, ranks, topology);
+    finalists.push_back(std::move(trial));
+  }
+  return finalists;
+}
+
+ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
+                   const PlanCost& objective, unsigned automatic_cap,
+                   const std::shared_ptr<const ClusterTopology>& topology) {
+  auto finalists = plan_candidates(circuit, options, ranks, objective, automatic_cap, topology,
+                                   /*max_candidates=*/2);
+  if (finalists.size() == 1 || !objective) return std::move(finalists.front());
+  std::size_t best_idx = 0;
+  double best_score = objective(finalists[0]);
+  for (std::size_t i = 1; i < finalists.size(); ++i) {
+    const double s = objective(finalists[i]);
+    if (s < best_score) {
+      best_score = s;
+      best_idx = i;
     }
   }
-
-  out.stage_decisions = pauli_orbit::build_stage_decisions(
-      out,
-      out.config.alias_mode != AliasMode::kOff ? pauli_orbit::stage_masks(circuit, out)
-                                                : std::vector<pauli_orbit::Mask>{},
-      ranks, ExecutorPolicy::kRoundRobin, out.config.alias_mode, topology);
-  validate_plan_against_circuit(circuit, out);
-  return out;
+  return std::move(finalists[best_idx]);
 }
 
 }  // namespace compqsim

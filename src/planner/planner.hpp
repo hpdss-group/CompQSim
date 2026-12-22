@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/options.hpp"
@@ -39,6 +40,15 @@ using PlanCost = std::function<double(const ExecutionPlan&)>;
 ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
                    const PlanCost& objective = {}, unsigned automatic_cap = 0,
                    const std::shared_ptr<const ClusterTopology>& topology = nullptr);
+
+// Single-layer candidate search for callers (such as schedule_cost::select)
+// that apply a post-partition mode selection (e.g. alias mode) across the
+// top refined candidates before final tie-breaking.
+std::vector<ExecutionPlan> plan_candidates(
+    const Circuit& circuit, const Options& options, int ranks,
+    const PlanCost& objective = {}, unsigned automatic_cap = 0,
+    const std::shared_ptr<const ClusterTopology>& topology = nullptr,
+    std::size_t max_candidates = 2);
 
 // 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
 // (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与

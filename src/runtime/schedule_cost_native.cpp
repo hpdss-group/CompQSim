@@ -301,7 +301,9 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits) {
   TrafficCache quotes;
   const auto score = [&](const ExecutionPlan& p) {
-    return p.stages.empty() ? 0. : price(estimate(circuit, p, limits, options, ranks, quotes));
+    return p.stages.empty()
+               ? 0.
+               : price(estimate(circuit, p, limits, options, ranks, quotes, true));
   };
   const auto ceiling = limits.group_cap();
   const auto resolved_b = resolve_plan_config(options, circuit.num_qubits).block_qubits;
@@ -321,12 +323,28 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
       ceiling,
       std::max({static_cast<unsigned>(kDefaultGroupQubits),
                 ceiling > 2 ? ceiling - 2 : 0u, min_gate_width}));
-  auto best = plan(circuit, options, ranks, score, streamed, limits.topology);
+  auto finalists = plan_candidates(circuit, options, ranks, score, streamed, limits.topology,
+                                   /*max_candidates=*/2);
+  ExecutionPlan best;
+  Cost baseline;
+  double best_price = std::numeric_limits<double>::infinity();
+  for (auto& cand : finalists) {
+    if (cand.stages.empty()) {
+      if (best.stages.empty()) best = std::move(cand);
+      continue;
+    }
+    cand = select_alias_mode(circuit, cand, limits, options, ranks, quotes);
+    const auto cost = estimate(circuit, cand, limits, options, ranks, quotes, true);
+    const double value = price(cost);
+    if (best.stages.empty() || value < best_price) {
+      best_price = value;
+      baseline = cost;
+      cand.config.workspace = cost.execution_workspace();
+      cand.config.codec_batch_cap = cost.codec_batch_cap;
+      best = std::move(cand);
+    }
+  }
   if (best.stages.empty()) return best;
-  best = select_alias_mode(circuit, best, limits, options, ranks, quotes);
-  const auto baseline = estimate(circuit, best, limits, options, ranks, quotes);
-  best.config.workspace = baseline.execution_workspace();
-  best.config.codec_batch_cap = baseline.codec_batch_cap;
   if (!options.group_qubits && best.config.group_qubits >= streamed) {
     double minimum = price(baseline);
     for (unsigned cap = std::max(streamed, best.config.group_qubits) + 1;
@@ -334,38 +352,13 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
       auto trial = plan(circuit, options, ranks, {}, cap, limits.topology);
       if (trial.config.group_qubits < cap) break;  // rank parallelism limit
       trial = select_alias_mode(circuit, trial, limits, options, ranks, quotes);
-      const auto cost = estimate(circuit, trial, limits, options, ranks, quotes);
+      const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
       const double value = wide_price(cost, baseline);
       if (value < minimum) {
         minimum = value;
         trial.config.workspace = cost.execution_workspace();
         trial.config.codec_batch_cap = cost.codec_batch_cap;
         best = std::move(trial);
-      }
-    }
-  }
-  if (!options.group_qubits && limits.topology && limits.topology->multi_node()) {
-    unsigned actual_peak = resolved_b;
-    bool has_single_window_exchange = false;
-    for (std::size_t i = 0; i < best.stages.size(); ++i) {
-      const unsigned width = resolved_b + static_cast<unsigned>(best.stages[i].inner.size());
-      actual_peak = std::max(actual_peak, width);
-      const std::uint64_t groups = std::uint64_t{1} << (circuit.num_qubits - width);
-      if (i > 0 && groups <= static_cast<std::uint64_t>(ranks)) {
-        has_single_window_exchange = true;
-      }
-    }
-    if (has_single_window_exchange && actual_peak > min_gate_width) {
-      auto narrow = plan(circuit, options, ranks, score, actual_peak - 1, limits.topology);
-      if (!narrow.stages.empty() && narrow.stages.size() != best.stages.size()) {
-        narrow = select_alias_mode(circuit, narrow, limits, options, ranks, quotes);
-        const auto cur_cost = estimate(circuit, best, limits, options, ranks, quotes, true);
-        const auto alt_cost = estimate(circuit, narrow, limits, options, ranks, quotes, true);
-        if (price(alt_cost) < price(cur_cost)) {
-          narrow.config.workspace = alt_cost.execution_workspace();
-          narrow.config.codec_batch_cap = alt_cost.codec_batch_cap;
-          best = std::move(narrow);
-        }
       }
     }
   }

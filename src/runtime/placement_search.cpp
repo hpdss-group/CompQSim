@@ -55,8 +55,7 @@ const Slots& extend(Layer& layer, const Slots& expr, const SupportImage& image,
     std::size_t pick = 0;
     for (std::size_t q = 0; q < width; ++q) {
       if ((used >> q) & 1u) continue;
-      auto probe = basis;
-      const bool independent = probe.add(image.project(expr[q]));
+      const bool independent = !basis.contains(image.project(expr[q]));
       const bool match = j < neighbor.size() && neighbor[j] == expr[q];
       const bool stays = j < layer.front().slots.size() && layer.front().slots[j] == expr[q];
       const int score = 4 * independent + 2 * match + stays;
@@ -65,15 +64,13 @@ const Slots& extend(Layer& layer, const Slots& expr, const SupportImage& image,
         best = score;
       }
     }
-    basis.add(image.project(expr[pick]));
+    // Each of the k slots must add a dimension to distribute across all ranks.
+    if (!basis.add(image.project(expr[pick]))) return layer.front().slots;
     assigned |= Bits{1} << positions[j];
     used |= Bits{1} << pick;
     s.placement_bits[positions[j]] = static_cast<std::uint8_t>(pick);
     slot.push_back(expr[pick]);
   }
-  // Do not force a new hierarchical layout on a still concentrated
-  // prefix. Keep the original schedule as a candidate in all cases.
-  if (image.dimensions(slot) < k) return layer.front().slots;
   for (const auto& c : layer)
     if (c.slots == slot) return c.slots;
   std::size_t next = 0;
@@ -139,6 +136,24 @@ std::vector<StageSchedule> placement_path(const ExecutionPlan& p,
     for (std::size_t step = 0; step < n; ++step) {
       const auto i = backward ? n - 1 - step : step;
       neighbor = extend(layers[i], units[i], loads[i].image, neighbor, limits);
+    }
+  }
+  // Try up to two common node bits on boundaries with a paired schedule.
+  if (topo && topo->multi_node()) {
+    for (std::size_t i = 1; i < n; ++i) {
+      if (!p.stage_decisions[i].schedule.pair && !p.stage_decisions[i - 1].schedule.pair) continue;
+      const auto& previous = units[i - 1];
+      int tried = 0;
+      for (auto bit : units[i]) {
+        if (!loads[i - 1].image.project(bit) || !loads[i].image.project(bit) ||
+            std::find(previous.begin(), previous.end(), bit) == previous.end()) {
+          continue;
+        }
+        for (auto j : {i - 1, i}) {
+          extend(layers[j], units[j], loads[j].image, Slots{bit}, limits);
+        }
+        if (++tried == 2) break;
+      }
     }
   }
   if (std::all_of(layers.begin(), layers.end(), [](const Layer& l) { return l.size() == 1; }))

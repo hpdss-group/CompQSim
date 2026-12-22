@@ -40,39 +40,20 @@ double window_time(const std::vector<WindowWork>& windows, bool dual) {
 
 namespace {
 using Bits = std::uint64_t;
+using Projection = SupportImage::Basis;
 
 // Project the varying support columns onto group coordinates. The origin
 // is a representative offset, not an assertion about nonzero amplitudes.
-struct Projection {
-  std::array<Bits, kMaxQubits> pivots{};
-
-  Projection(const SupportImage& image, const std::vector<std::uint32_t>& outer) {
-    std::array<Bits, kMaxQubits> columns{};
-    for (std::size_t i = 0; i < outer.size(); ++i) {
-      for (Bits row = image.rows[outer[i]]; row; row &= row - 1)
-        columns[__builtin_ctzll(row)] |= Bits{1} << i;
-    }
-    for (auto col : columns) {
-      while (col) {
-        auto& pivot = pivots[__builtin_ctzll(col)];
-        if (!pivot) {
-          pivot = col;
-          break;
-        }
-        col ^= pivot;
-      }
-    }
+Projection project_groups(const SupportImage& image, const std::vector<std::uint32_t>& outer) {
+  std::array<Bits, kMaxQubits> columns{};
+  for (std::size_t i = 0; i < outer.size(); ++i) {
+    for (Bits row = image.rows[outer[i]]; row; row &= row - 1)
+      columns[__builtin_ctzll(row)] |= Bits{1} << i;
   }
-
-  bool contains(Bits group) const {
-    while (group) {
-      const auto pivot = pivots[__builtin_ctzll(group)];
-      if (!pivot) return false;
-      group ^= pivot;
-    }
-    return true;
-  }
-};
+  Projection projected;
+  for (auto col : columns) projected.add(col);
+  return projected;
+}
 
 // A power-of-two schedule has disjoint window and owner fields. Permute
 // only the former. Fast-changing free coordinates cluster useful groups
@@ -177,7 +158,7 @@ double refine_windows(ExecutionPlan& p, const std::vector<PlacementLoad>& loads,
     if (!route) continue;
     const auto outer = pauli_orbit::detail::physical_bits(
         pauli_orbit::detail::outer_physical_mask(p.layout, p.stages[i].inner));
-    const Projection projected(load.image, outer);
+    const auto projected = project_groups(load.image, outer);
     const auto score = [&](const StageSchedule& proposal) {
       return window_price(proposal, *route, projected, load, limits, dual,
                           static_cast<double>(target.blocks_per_group()));

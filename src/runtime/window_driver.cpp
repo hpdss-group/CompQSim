@@ -376,9 +376,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const std::vector<pauli_orbit::StageScheduleDecision>& stage_decisions =
       plan.stage_decisions;
 
-  // Schedules are immutable across quality retries. Compile their coordinate
-  // changes once, without predicting packet lengths or allocating per-block
-  // maps. Eligibility depends only on common plan/options, never local data.
+  // Compile coordinate changes once, without predicting packet lengths or
+  // allocating per-block maps. Eligibility depends only on shared plan facts.
   std::vector<std::optional<StageRoute>> routes;
   if (R > 1 && native_codec &&
       !admission_participates(options.window_host_budget_mb, options.host_memory_budget_mb,
@@ -398,6 +397,15 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
   }
 
+  // Only homogeneous two-node runs use stage prefetch. Topology is global,
+  // but a single rank with an explicit memory budget must veto it for all.
+  window_detail::StagePrefetch prefetch{plan, {}, {}};
+  const auto mesh = communication::session_topology();
+  const bool may_prefetch = R > 1 && native_codec && !kContractChecks && mesh &&
+      mesh->node_count == 2 && mesh->homogeneous() &&
+      communication::allreduce_and(!options.device_memory_budget_mb &&
+                                   !options.host_memory_budget_mb &&
+                                   !options.window_host_budget_mb);
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
     const Stage& stage = plan.stages[si];
@@ -444,7 +452,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // are transferred on first visit inside the unified window exchange and
     // kAlias metadata is synthesized locally at the destination; needs_ref
     // entries gate source retirement through SourceRetirement.
-    std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
     StageAliasPlan alias_plan;
     // An eligible input came from initialization or an alias-free stage.
     // Use the old collective for every potentially dynamic owner relation.
@@ -454,7 +461,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto alias_table = build_alias_table(state, current, next_distribution);
       alias_plan = build_stage_alias_plan(alias_table, current, next_distribution, it,
                                           decision.schedule, me);
-      alias_table_refs = alias_plan.retirement_refs;
     }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
@@ -514,10 +520,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     // Phase 6: window execution, then the stage commit reductions below.
     StageRunContext run_ctx{prep, current, state, destination, options, context, exchange,
-                            scheduler, si, mode, plan.config.workspace, decision, nullptr,
-                            alias_metadata_routed ? &alias_table_refs : nullptr,
+                            scheduler, si, mode, decision,
                             alias_metadata_routed ? &alias_plan : nullptr,
-                            trace_path, route};
+                            trace_path, route, may_prefetch ? &prefetch : nullptr};
     const auto packet_totals = run_window_pipeline(it, run_ctx);
 
     if constexpr (kContractChecks) {

@@ -341,6 +341,43 @@ TEST_CASE("placement follows independent support coordinates across ranks", "[pl
   CHECK_THROWS_AS(validate_plan_for_execute(p, p.layout, o), std::invalid_argument);
 }
 
+TEST_CASE("paired stages can share an XOR node bit missed by both sweeps", "[planner]") {
+  ExecutionPlan p{};
+  p.layout = StateLayout(6, 2);
+  p.stages.resize(2);
+  p.stages[0].inner = {2};
+  p.stages[1].inner = {3};
+  std::vector<schedule_cost::PlacementLoad> loads(2);
+  for (auto& load : loads) {
+    for (unsigned q = 2; q < 6; ++q) load.image.rows[q] = 1ull << q;
+    load.active_groups = 8;
+    load.input_units = 1.;
+  }
+  // Flat owners use q3 and q2 respectively. Only q4 XOR q5 can be
+  // shared without splitting a pair or leaving one node idle.
+  const pauli_orbit::Mask pair{(1ull << 4) | (1ull << 5), 0, 0, true};
+  const auto place = [&](const ClusterTopology& topology, pauli_orbit::Mask second) {
+    NativePlanLimits limits{};
+    limits.topology = std::make_shared<ClusterTopology>(topology);
+    p.stage_decisions = pauli_orbit::build_stage_decisions(
+        p, {pair, second}, 2, ExecutorPolicy::kRoundRobin, AliasMode::kFull, limits.topology);
+    return schedule_cost::placement_path(p, loads, limits);
+  };
+  const auto two_nodes = ClusterTopology::from_rank_nodes({0, 1});
+  const auto path = place(two_nodes, pair);
+  REQUIRE(path.size() == 2);
+  for (std::size_t i = 0; i < path.size(); ++i) {
+    REQUIRE(path[i].pair);
+    const BlockGroupIterator groups(p.layout, p.stages[i].inner);
+    for (BlockId b = 0; b < p.layout.num_blocks(); ++b) {
+      const int node = ((b >> 2) ^ (b >> 3)) & 1;
+      CHECK(path[i].executor(groups.locate(b).group) == node);
+    }
+  }
+  CHECK(place(two_nodes, {1ull << 5, 0, 0, true}).empty());
+  CHECK(place(ClusterTopology::single_node(2), pair).empty());
+}
+
 TEST_CASE("overlapping stage frontiers preserve every wire and phase", "[planner]") {
   Circuit c;
   c.num_qubits = 8;

@@ -279,6 +279,43 @@ struct PrefetchController {
   }
 };
 
+namespace {
+
+void remove_empty_peers(std::vector<communication::OutboundBlocks>& peers) {
+  peers.erase(std::remove_if(peers.begin(), peers.end(),
+                             [](const auto& peer) { return peer.blocks.empty(); }),
+              peers.end());
+}
+
+// Only the last window can post this exchange. Its predecessors have
+// completed and published immutable representatives into the candidate.
+communication::ExchangeOperation prefetch_stage(const BlockGroupIterator& it, StageRunContext& run) {
+  auto& buffer = *run.prefetch;
+  const auto& plan = buffer.plan;
+  const auto& current = run.decision.schedule;
+  auto next = plan.stage_decisions[run.si + 1].schedule;
+  next.shift = current.shift;  // Same executor policy as the stage driver.
+  const BlockGroupIterator target(plan.layout, plan.stages[run.si + 1].inner);
+  const int ranks = run.state.shard_size();
+  const int me = run.state.shard_rank();
+  std::vector<communication::OutboundBlocks> out(ranks);
+  for (int i = 0; i < ranks; ++i) out[i].dst = i;
+  run.destination.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
+    if (!block.meta.payload_len || current.is_mate(it.locate(id).group)) return;
+    const auto group = target.locate(id).group;
+    if (next.visit_index(group) >= 2u * ranks) return;
+    const int dst = next.executor(group);
+    if (dst == me) return;
+    out[dst].blocks.push_back(&block);
+    if (!buffer.sent.emplace(id, dst).second) throw_protocol("duplicate early send");
+  });
+  remove_empty_peers(out);
+  // Empty senders still participate in the same collective.
+  return run.exchange.begin(std::move(out));
+}
+
+}  // namespace
+
 // Runs one stage's windows through admission, exchange, optional prefetch,
 // ordered publication and source retirement. Each group is re-certified once
 // from its saved incoming balance; an owner packet that is itself an alias
@@ -296,10 +333,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
   const StageMode mode = run.mode;
   const pauli_orbit::StageScheduleDecision& decision = run.decision;
   OwnerRegistry delivered_storage;
-  if (run.registry) delivered_storage = *run.registry;
   const OwnerRegistry* registry = &delivered_storage;
-  const std::vector<std::pair<BlockId, BlockId>>* alias_table = run.alias_table;
   const StageAliasPlan* alias_plan = run.alias_plan;
+  const auto* alias_table = alias_plan ? &alias_plan->retirement_refs : nullptr;
   const char* trace_path = run.trace_path;
   // Derive the attempt facts from the objects already passed: the stage loop
   // must not be able to pair a stale copy with a different iterator/state.
@@ -381,9 +417,38 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       return res.window;
     };
 
+    // Drain the previous handoff into this stage. The shared buffer is
+    // reserved for the next one, even when both boundaries are eligible.
+    std::unordered_map<BlockId, int> sent_early;
+    WindowInputs held_early;
+    if (run.prefetch) {
+      sent_early.swap(run.prefetch->sent);
+      held_early.swap(run.prefetch->received);
+    }
+    const auto ranks = state.shard_size();
+    const bool try_early = run.prefetch && mode == StageMode::kNativeLossy &&
+        decision.trial_active && decision.schedule.pair &&
+        group_count >= 2u * ranks && group_count <= 4u * ranks &&
+        si + 1 < run.prefetch->plan.stages.size() &&
+        run.prefetch->plan.stage_decisions[si + 1].schedule.pair;
+    std::optional<communication::ExchangeOperation> early_op;
+    const auto poll_early = [&] {
+      if (!early_op) return;
+      early_op->poll();
+      if constexpr (kProfiling) stats.async_overlap_polls++;
+    };
     auto collect_inputs = [&](std::vector<compression::CompressedBlock> arrived,
-                              const WindowSchedule& window, const WindowFlow& flow) {
-      static_cast<void>(window);
+                              const WindowFlow& flow) {
+      // Rejoin the normal flow before counting arrivals and caching owners.
+      if (!held_early.empty()) {
+        for (const auto& transfer : flow.transfers) {
+          if (transfer.dst != me || transfer.local_synthesis) continue;
+          const auto entry = held_early.find(transfer.id);
+          if (entry == held_early.end()) continue;
+          arrived.push_back(std::move(entry->second));
+          held_early.erase(entry);
+        }
+      }
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
                        " blocks, expected " + std::to_string(flow.expected_arrivals) +
@@ -473,6 +538,21 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         }
         return communication::ExchangeOperation::completed();
       }
+      // Only suppress the exact (block, destination) already sent. Other
+      // alias readers and the normal retirement bookkeeping still apply.
+      if (!sent_early.empty()) {
+        for (auto& peer : flow.outbound) {
+          auto& blocks = peer.blocks;
+          const auto sent = [&](const auto* block) {
+            const auto entry = sent_early.find(block->id);
+            if (entry == sent_early.end() || entry->second != peer.dst) return false;
+            sent_early.erase(entry);
+            return true;
+          };
+          blocks.erase(std::remove_if(blocks.begin(), blocks.end(), sent), blocks.end());
+        }
+        remove_empty_peers(flow.outbound);
+      }
       auto op = exchange.begin(std::move(flow.outbound));
       if constexpr (kProfiling) stats.comm_rounds++;
       return op;
@@ -512,14 +592,14 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       if (prefetch.take_ready(inputs, group_op)) {
         // 已物化输入(ready_group 可空,如全零组)直接取走。
       } else {
-        inputs = collect_inputs(input_op->complete(), window, flow);
+        inputs = collect_inputs(input_op->complete(), flow);
       }
 
       const auto local_group = window.local_group(me);
       const auto next_cursor = cursor + window.group_count();
       auto receive_window = [&] {
         prefetch.ready_inputs.emplace(
-            collect_inputs(prefetch.op->complete(), prefetch.window, prefetch.flow));
+            collect_inputs(prefetch.op->complete(), prefetch.flow));
         prefetch.state = PrefetchController::State::kReceived;
       };
       auto prepare_window = [&] {
@@ -586,6 +666,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       };
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
+        poll_early();
         if (!overlap_groups || prefetch.state == PrefetchController::State::kIdle) return nullptr;
         if (prefetch.state == PrefetchController::State::kGroupPrepared)
           return &*prefetch.ready_group;
@@ -617,6 +698,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
+        poll_early();
         if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
           prefetch.op->poll();
           if constexpr (kProfiling) stats.async_overlap_polls++;
@@ -626,7 +708,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       // Every rank submits exactly once, even on a short window or a zero group.
       // A blocking handoff belongs here, never in a rank-local callback.
       if (!gates_first) prepare_window();
-      auto start_exchange = [&] { if (gates_first) prepare_window(); };
+      auto start_exchange = [&] {
+        if (gates_first) prepare_window();
+        if (try_early && next_cursor == group_count) {
+          early_op.emplace(prefetch_stage(it, run));
+          if constexpr (kProfiling) stats.comm_rounds++;
+        }
+      };
       // A prelaunched group has joined its validated reload. The previous
       // producer fence and the completed exchange cover all packet readers.
       // SourceRetirement still holds owners needed by later aliases.
@@ -667,6 +755,15 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           me, stats,
           controlled && !proposal_exact, group_op, prefetched_zero,
           trace_path, prepare_next, poll_next, start_exchange, std::move(before_output));
+      if (early_op) {
+        auto arrived = early_op->complete();
+        for (auto& block : arrived) {
+          const auto id = block.id;
+          if (!run.prefetch->received.emplace(id, std::move(block)).second)
+            throw_protocol("duplicate early packet");
+        }
+        early_op.reset();
+      }
       auto outputs = std::move(computed.outputs);
       if (decision.trial_active && local_group) {
         // 同卡配对/组内统一 Trial 收尾:Owner 包由流水线解析(配对组取已发布
@@ -741,6 +838,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       }
       cursor = next_cursor;
     }
+    if (!sent_early.empty() || !held_early.empty()) throw_protocol("unmatched early transfer");
   if (source_retirement) source_retirement->finish_stage();
   if constexpr (kProfiling) {
     stats.comm_waves += exchange.waves_submitted() - waves_at_entry;

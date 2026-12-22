@@ -1749,6 +1749,58 @@ TEST_CASE("plan narrows below kDefaultGroupQubits when wider cuts are infeasible
 }
 
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("first-touch planning narrows the last stage of a paired ring",
+          "[planner][schedule-cost][hierarchical]") {
+  using namespace compqsim::schedule_cost;
+  constexpr unsigned n = 27;
+  constexpr int ranks = 8;
+  CircuitBuilder cb(n);
+  for (unsigned q = 0; q < n; ++q) cb.h(q);
+  for (unsigned layer = 0; layer < 2; ++layer) {
+    for (unsigned q = 0; q < n; ++q) {
+      const auto target = (q + n - 1) % n;
+      cb.cnot(q, target).rz(.2, target).cnot(q, target);
+    }
+    for (unsigned q = 0; q < n; ++q) cb.rx(.3, q);
+  }
+  const auto circuit = cb.build();
+  Options opts;
+  opts.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+  compqsim::NativePlanLimits limits{60ull << 30, 32, 16};
+  limits.topology = std::make_shared<compqsim::ClusterTopology>(
+      compqsim::ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
+
+  // Stop immediately before the first-touch search to isolate its effect.
+  std::optional<Circuit> prior, revised;
+  auto base = select_native_layout(circuit, opts, ranks, limits, prior);
+  consider_layers(circuit, opts, ranks, limits, base, prior);
+  consider_pairable_width(circuit, opts, ranks, limits, base, prior);
+  const auto best = select_native(circuit, opts, ranks, limits, revised);
+  REQUIRE(prior.has_value());
+  REQUIRE(revised.has_value());
+  validate_plan_against_circuit(*revised, best);
+  validate_plan_for_execute(best, best.layout, opts);
+  // Charging the payload evenly over both visits misses this cut.
+  // The last boundary moves, but the already reordered gates stay intact.
+  REQUIRE_FALSE(base.stages.empty());
+  REQUIRE(best.stages.size() == base.stages.size());
+  CHECK(best.stages.back().inner.size() < base.stages.back().inner.size());
+  CHECK(best.source_indices == base.source_indices);
+  CHECK(compqsim::test::circuits_exactly_equal(*prior, *revised));
+  TrafficCache prev_cache, next_cache;
+  const auto prev = estimate(*prior, base, limits, opts, ranks, prev_cache, true);
+  const auto now = estimate(*revised, best, limits, opts, ranks, next_cache, true);
+  CHECK(now.remote[1] <= prev.remote[1]);
+  for (unsigned k : {0u, 1u}) CHECK(now.movement[k] <= prev.movement[k]);
+
+  // The same profitable rewrite must stay disabled under a caller's quota.
+  opts.window_host_budget_mb = 65536;
+  auto keep = base;
+  consider_first_touch(circuit, opts, ranks, limits, keep, prior);
+  REQUIRE(keep.stages.size() == base.stages.size());
+  CHECK(keep.stages.back().first_op == base.stages.back().first_op);
+}
+
 TEST_CASE("schedule_cost::select handles wide native blocks and tight device budgets",
           "[planner][schedule-cost]") {
   using namespace compqsim::schedule_cost;

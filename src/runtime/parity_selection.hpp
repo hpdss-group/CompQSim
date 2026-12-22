@@ -25,6 +25,10 @@ inline double scratch_units(const ExecutionPlan& p) {
                     static_cast<int>(workspace_shape(p).qubits) - 21);
 }
 
+inline double price_with_scratch(const Cost& cost, const ExecutionPlan& plan) {
+  return price(cost) + kReleasePassesPerUnit * scratch_units(plan);
+}
+
 // A single wide span can dictate the scratch size of every stage. Probe
 // just below the actual peak, not below the configured (often loose) cap.
 inline bool probe_narrower(const ExecutionPlan& p) {
@@ -59,10 +63,7 @@ inline bool prefer_orientation(const ExecutionPlan& trial, const Cost& next,
 inline bool prefer_split(const ExecutionPlan& trial, const Cost& next,
                          const ExecutionPlan& current, const Cost& prev) {
   if (!no_more_traffic(next, prev) || next.gate_passes >= prev.gate_passes) return false;
-  const auto total = [](const Cost& cost, const ExecutionPlan& p) {
-    return price(cost) + kReleasePassesPerUnit * scratch_units(p);
-  };
-  return total(next, trial) < .90 * total(prev, current);
+  return price_with_scratch(next, trial) < .90 * price_with_scratch(prev, current);
 }
 
 inline bool automatic_layout(const Options& options) {
@@ -131,9 +132,26 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
   return best;
 }
 
-// The original, fully priced layout remains a candidate. Recompute masks,
-// alias decisions, ownership and both memory forecasts for every new order.
-// A cache cannot be reused between different gate sequences.
+struct PricedPlan {
+  ExecutionPlan plan;
+  Cost cost;
+};
+
+// Quotes depend on gate order. Rebuild alias, placement and memory decisions
+// together, using a fresh cache for each candidate.
+inline std::optional<PricedPlan> price_order(const Circuit& circuit, const Options& options,
+                                             int ranks, const NativePlanLimits& limits,
+                                             unsigned width, const std::vector<std::size_t>& ends) {
+  auto trial = plan(circuit, options, ranks, {}, width, limits.topology, ends);
+  TrafficCache cache;
+  trial = select_alias_mode(circuit, trial, limits, options, ranks, cache);
+  const auto cost = estimate(circuit, trial, limits, options, ranks, cache, true);
+  if (!std::isfinite(price(cost))) return std::nullopt;
+  trial.config.workspace = cost.execution_workspace();
+  trial.config.codec_batch_cap = cost.codec_batch_cap;
+  return PricedPlan{std::move(trial), cost};
+}
+
 inline void consider_layers(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits, ExecutionPlan& best,
                             std::optional<Circuit>& replacement) {
@@ -145,9 +163,6 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
       circuit.num_qubits > rank_bits ? circuit.num_qubits - rank_bits : 0);
   if (peak <= b || ceiling < peak) return;
 
-  const auto score = [](const ExecutionPlan& p, const Cost& c) {
-    return price(c) + kReleasePassesPerUnit * scratch_units(p);
-  };
   // Keep the search budget independent of candidate enumeration order.
   const auto baseline_stages = best.stages.size();
   struct Candidate {
@@ -161,19 +176,15 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
   const auto& original = replacement ? *replacement : circuit;
   TrafficCache base_quotes;
   const auto baseline_cost = estimate(original, best, limits, options, ranks, base_quotes, true);
-  const double baseline = score(best, baseline_cost);
+  const double baseline = price_with_scratch(baseline_cost, best);
   const std::size_t capacity = detail ? 3 : 1;
   const auto consider = [&](LayeredOrder& order, unsigned width) {
     if (order.ends.size() > baseline_stages + 1) return;
     auto& c = order.circuit;
-    auto trial = plan(c, options, ranks, {}, width, limits.topology, order.ends);
-    TrafficCache cache;
-    trial = select_alias_mode(c, trial, limits, options, ranks, cache);
-    const auto cost = estimate(c, trial, limits, options, ranks, cache, true);
-    if (!std::isfinite(price(cost))) return;
-    trial.config.workspace = cost.execution_workspace();
-    trial.config.codec_batch_cap = cost.codec_batch_cap;
-    const auto value = score(trial, cost);
+    auto candidate = price_order(c, options, ranks, limits, width, order.ends);
+    if (!candidate) return;
+    auto& [trial, cost] = *candidate;
+    const auto value = price_with_scratch(cost, trial);
     if (value >= .95 * baseline ||
         (finalists.size() == capacity && value >= finalists.back().estimate)) return;
     // Keep distinct frontiers even when their aggregate costs are close.
@@ -253,6 +264,19 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
   replacement = std::move(winner->circuit);
 }
 
+inline bool can_search_pairs(const Options& options, int ranks, const NativePlanLimits& limits,
+                             const ExecutionPlan& p) {
+  const auto& topology = limits.topology;
+  return ranks > 1 && detail::is_power_of_two_u32(ranks) && topology &&
+         topology->multi_node() && topology->homogeneous() && topology->ranks == ranks &&
+         automatic_layout(options) && p.stages.size() >= 2;
+}
+
+inline bool has_pair_trial(const ExecutionPlan& p) {
+  return std::any_of(p.stage_decisions.begin(), p.stage_decisions.end(),
+                     [](const auto& d) { return d.trial_active && d.schedule.pair; });
+}
+
 // One less inner bit doubles the number of schedulable units. Only try
 // this at the rank limit, where an otherwise valid orbit pair would leave
 // ranks idle. Rebuild the order from the original DAG, never from an
@@ -260,10 +284,7 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
 inline void consider_pairable_width(const Circuit& circuit, const Options& options, int ranks,
                                     const NativePlanLimits& limits, ExecutionPlan& best,
                                     std::optional<Circuit>& replacement) {
-  if (ranks <= 1 || !limits.topology || !limits.topology->multi_node() ||
-      !limits.topology->homogeneous() || limits.topology->ranks != ranks ||
-      !automatic_layout(options) || best.stages.size() < 2 ||
-      !detail::is_power_of_two_u32(ranks)) return;
+  if (!can_search_pairs(options, ranks, limits, best)) return;
   const unsigned peak = workspace_shape(best).qubits;
   const unsigned b = best.layout.block_qubits;
   if (peak <= b + 1 || peak + detail::ceil_log2_u32(ranks) != circuit.num_qubits) return;
@@ -294,8 +315,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
       trial.config.alias_mode, limits.topology);
   // Reordering can invalidate a symmetry. An actual cross-group pair
   // must be available in the rebuilt schedule, with all ranks covered.
-  if (std::none_of(trial.stage_decisions.begin(), trial.stage_decisions.end(),
-                   [](const auto& d) { return d.trial_active && d.schedule.pair; })) return;
+  if (!has_pair_trial(trial)) return;
   const auto next = estimate(c, trial, limits, options, ranks, cache, true);
   // Require a meaningful saving (at least one transfer unit per rank)
   // without increasing spill or the remote cost if compression disappoints.
@@ -304,15 +324,16 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
       next.movement[1] > prev.movement[1]) return;
   trial.config.workspace = next.execution_workspace();
   trial.config.codec_batch_cap = next.codec_batch_cap;
-  const auto score = [](const Cost& cost, const ExecutionPlan& p) {
-    return price(cost) + kReleasePassesPerUnit * scratch_units(p);
-  };
-  if (score(next, trial) >= score(prev, best)) return;
+  if (price_with_scratch(next, trial) >= price_with_scratch(prev, best)) return;
   trial.source_indices = std::move(order->source_indices);
   if (!std::isfinite(refine_candidate(c, trial, limits, options, ranks))) return;
   best = std::move(trial);
   replacement = std::move(c);
 }
+
+void consider_first_touch(const Circuit& circuit, const Options& options, int ranks,
+                          const NativePlanLimits& limits, ExecutionPlan& best,
+                          std::optional<Circuit>& replacement);
 
 // Only reconsider the final bank count, after cuts, aliasing, placement
 // and any circuit rewrite are settled. Admission still checks the result.
@@ -322,6 +343,7 @@ inline ExecutionPlan select_native(const Circuit& circuit, const Options& option
   auto best = select_native_layout(circuit, options, ranks, limits, replacement);
   consider_layers(circuit, options, ranks, limits, best, replacement);
   consider_pairable_width(circuit, options, ranks, limits, best, replacement);
+  consider_first_touch(circuit, options, ranks, limits, best, replacement);
   if (ranks > 1 && best.config.workspace == WorkspaceMode::kPipeline &&
       !pipeline_fits_handoffs(replacement ? *replacement : circuit, best, limits, options, ranks))
     best.config.workspace = WorkspaceMode::kSingle;

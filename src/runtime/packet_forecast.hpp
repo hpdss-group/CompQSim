@@ -36,16 +36,23 @@ struct SupportImage {
 
   struct Basis {
     std::array<Bits, 64> pivots{};
-    bool add(Bits row) {
+
+    Bits reduce(Bits row) const {
       while (row) {
-        auto& pivot = pivots[__builtin_ctzll(row)];
-        if (!pivot) {
-          pivot = row;
-          return true;
-        }
+        const auto pivot = pivots[__builtin_ctzll(row)];
+        if (!pivot) break;
         row ^= pivot;
       }
-      return false;
+      return row;
+    }
+
+    bool contains(Bits row) const { return reduce(row) == 0; }
+
+    bool add(Bits row) {
+      row = reduce(row);
+      if (!row) return false;
+      pivots[__builtin_ctzll(row)] = row;
+      return true;
     }
   };
 
@@ -186,18 +193,11 @@ class Support {
   unsigned projected_bits(Bits hidden, unsigned* total_bits = nullptr) const {
     // A diagonal constraint is a combination in ker X. Constraints that
     // also vanish on Z_low restrict the block index alone.
-    std::array<Bits, kMaxQubits> basis{};
+    SupportImage::Basis basis;
     unsigned free = n_ - rank_;
-    auto add = [&](Bits row) {
-      while (row) {
-        const unsigned i = __builtin_ctzll(row);
-        if (!basis[i]) { basis[i] = row; ++free; break; }
-        row ^= basis[i];
-      }
-    };
-    for (unsigned i = 0; i < n_; ++i) add(x_[i]);
+    for (unsigned i = 0; i < n_; ++i) free += basis.add(x_[i]);
     if (total_bits) *total_bits = free;
-    for (Bits bits = hidden; bits; bits &= bits - 1) add(z_[__builtin_ctzll(bits)]);
+    for (Bits bits = hidden; bits; bits &= bits - 1) free += basis.add(z_[__builtin_ctzll(bits)]);
     return free - std::bitset<64>(hidden).count();
   }
 

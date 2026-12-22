@@ -1,3 +1,4 @@
+#include "runtime/parity_selection.hpp"
 #include "runtime/schedule_cost.hpp"
 #include "runtime/placement_search.hpp"
 #include "runtime/window_forecast.hpp"
@@ -424,6 +425,162 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
     }
   }
   return best;
+}
+
+namespace {
+// Only charge each nominal alias on the first window that needs its owner.
+// This is a cost estimate. Runtime delivery still uses certified alias records.
+struct TouchScore {
+  Cost cost;
+  double score = 0., first = 0.;
+  std::vector<double> boundary;
+};
+
+TouchScore touch_score(const Circuit& circuit, const ExecutionPlan& p,
+                       const NativePlanLimits& limits, const Options& options, unsigned ranks) {
+  TouchScore result;
+  TrafficCache cache;
+  std::vector<PlacementLoad> loads;
+  result.cost = evaluate(circuit, p, limits, options, ranks, cache, Quote::Execution, &loads);
+  result.score = price_with_scratch(result.cost, p);
+  result.boundary.resize(p.stages.size());
+  if (!std::isfinite(result.score) || loads.size() != p.stages.size()) return result;
+  const bool dual = p.config.workspace == WorkspaceMode::kPipeline;
+  for (std::size_t i = 1; i < loads.size(); ++i) {
+    const auto& prev = p.stage_decisions[i - 1];
+    const auto& schedule = p.stage_decisions[i].schedule;
+    const auto& load = loads[i];
+    const auto moved =
+        moved_fractions_for_schedules(p.layout, p.stages[i - 1].inner, prev.schedule,
+                                      p.stages[i].inner, schedule, ranks, limits.topology.get());
+    if (!moved.inter || !load.active_groups) continue;
+    const auto windows = schedule.group_count / ranks;
+    // Bound detailed replay. For partial occupancy keep the aggregate time
+    // and estimate only the first window's remote payload.
+    const bool full = load.workspace_priced && load.active_groups == schedule.group_count &&
+                      windows && windows <= 128 && windows * ranks == schedule.group_count;
+    bool pairs = false;
+    if (full && prev.trial_active && schedule.pair && prev.block_xor && windows % 2 == 0) {
+      const BlockGroupIterator target(p.layout, p.stages[i].inner);
+      pairs = target.locate(prev.block_xor).group == schedule.group_xor;
+    }
+    const double weight =
+        kTransferPassesPerUnit * (moved.intra * limits.exchange_multiplier +
+                                  moved.inter * limits.inter_node_exchange_multiplier);
+    const double count =
+        full ? static_cast<double>(windows) : std::max(1., std::ceil(load.active_groups / ranks));
+    const double headers = load.headers / schedule.group_count;
+    std::vector<WindowWork> work(full ? windows : 0, load.work);
+    double elapsed = 0.;
+    for (unsigned k = 0; k < 2; ++k) {
+      // The stress scenario charges both visits at full payload.
+      const bool reuse = pairs && k == 0;
+      const double per = load.payload[k] / (ranks * count);
+      const double first = moved.inter * per * (reuse ? 2. : 1.);
+      result.first += .5 * first;
+      result.boundary[i] += .5 * first;
+      if (!full) continue;
+      for (std::size_t w = 0; w < windows; ++w) {
+        const double factor = reuse ? (w % 2 ? 0. : 2.) : 1.;
+        work[w].exchange = weight * (per * factor + headers);
+      }
+      elapsed += .5 * window_time(work, dual);
+    }
+    // Replace the matching term only. Retain half the nominal overlap
+    // credit for host-side packing and imperfect progress.
+    if (full) {
+      const double delta = elapsed - load.aggregate[dual];
+      result.score += delta < 0. ? .5 * delta : delta;
+    }
+  }
+  return result;
+}
+}  // namespace
+
+void consider_first_touch(const Circuit& circuit, const Options& options, int ranks,
+                          const NativePlanLimits& limits, ExecutionPlan& best,
+                          std::optional<Circuit>& replacement) {
+  const auto n = best.stages.size();
+  if (!can_search_pairs(options, ranks, limits, best) || n > 32 ||
+      best.stage_decisions.size() != n || !has_pair_trial(best))
+    return;
+  const auto& current = replacement ? *replacement : circuit;
+  const auto b = best.layout.block_qubits;
+  const auto peak = workspace_shape(best).qubits;
+  const auto original = touch_score(current, best, limits, options, ranks);
+  if (!std::isfinite(original.score) || original.first < 1.) return;
+  auto minimum = original.score;
+  std::optional<ExecutionPlan> selected;
+  std::optional<Circuit> revised;
+  // A narrowed group is only useful when the whole plan survives both
+  // memory forecasts and does not increase pessimistic remote volume.
+  auto consider = [&](const Circuit& c, const std::vector<std::size_t>& ends,
+                      const std::vector<std::size_t>& indices, unsigned limit, bool changed) {
+    auto candidate = price_order(c, options, ranks, limits, limit, ends);
+    if (!candidate) return;
+    auto& trial = candidate->plan;
+    trial.source_indices = indices;
+    if (!std::isfinite(refine_candidate(c, trial, limits, options, ranks))) return;
+    const auto next = touch_score(c, trial, limits, options, ranks);
+    const bool safe = next.cost.movement[0] <= original.cost.movement[0] &&
+                      next.cost.movement[1] <= original.cost.movement[1] &&
+                      next.cost.remote[1] <= original.cost.remote[1] + 1e-8 &&
+                      next.cost.remote[0] <= original.cost.remote[0] * 1.01 + 1e-8;
+    if (!safe || !(next.score < minimum)) return;
+    if (next.score > .995 * original.score && next.first > .90 * original.first) return;
+    minimum = next.score;
+    selected = std::move(trial);
+    if (changed)
+      revised = c;
+    else
+      revised.reset();
+  };
+  std::vector<std::size_t> ends;
+  for (const auto& st : best.stages) ends.push_back(st.last_op);
+  if (auto order = pack_ready(circuit, b, peak, n + 1, {}))
+    consider(order->circuit, order->ends, order->source_indices, peak, true);
+  if (peak > b + 2) {
+    if (auto narrow = pack_ready(circuit, b, peak - 1, n + 2, {}))
+      consider(narrow->circuit, narrow->ends, narrow->source_indices, peak - 1, true);
+  }
+  // Probe at most three boundaries. In each direction try the nearest
+  // legal cut that changes either working set without reordering gates.
+  auto pressure = original.boundary;
+  for (int pass = 0; pass < 3; pass++) {
+    const auto it = std::max_element(pressure.begin(), pressure.end());
+    if (!(*it > 0)) break;
+    const std::size_t i = it - pressure.begin();
+    *it = 0.;
+    const auto a = best.stages[i - 1].first_op, mid = ends[i - 1], z = ends[i];
+    std::vector<std::uint64_t> left(z - a + 1), right(z - a + 1);
+    for (auto j = a; j < z; ++j) {
+      std::uint64_t mask = 0;
+      for (auto bit : mixing_qubits(current.ops[j]))
+        if (bit >= b) mask |= std::uint64_t{1} << bit;
+      left[j + 1 - a] = left[j - a] | mask;
+      right[j - a] = mask;
+    }
+    for (auto j = z; j > a; --j) right[j - 1 - a] |= right[j - a];
+    for (int dir : {-1, 1}) {
+      for (auto j = mid; dir < 0 ? j > a + 1 : j + 1 < z;) {
+        if (dir < 0)
+          --j;
+        else
+          ++j;
+        const auto l = left[j - a], r = right[j - a];
+        if (b + std::max(__builtin_popcountll(l), __builtin_popcountll(r)) > peak) break;
+        if (l == left[mid - a] && r == right[mid - a]) continue;
+        auto trial_ends = ends;
+        trial_ends[i - 1] = j;
+        consider(current, trial_ends, best.source_indices, peak, false);
+        break;
+      }
+    }
+  }
+  if (selected) {
+    best = std::move(*selected);
+    if (revised) replacement = std::move(revised);
+  }
 }
 
 }  // namespace compqsim::schedule_cost

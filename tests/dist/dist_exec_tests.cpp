@@ -622,7 +622,6 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
     compqsim::runtime::SessionTransportRequest request;
     request.device_id = options.device_id;
     request.device_memory_budget_mb = options.device_memory_budget_mb;
-    request.host_memory_budget_mb = options.host_memory_budget_mb;
     compqsim::runtime::ensure_session_transport(request);
   }
   comm::RcclExchangeConfig config;

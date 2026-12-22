@@ -28,6 +28,7 @@
 #include "runtime/transport_setup.hpp"
 #include "support/block_fixture.hpp"
 #include "support/fault_transport.hpp"
+#include "support/hip_sync_wrap.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
@@ -795,4 +796,96 @@ TEST_CASE("rccl transport queues D2H across small staging tiles byte-exact",
   CHECK(transport2->prepare_staging(std::uint64_t{16} << 10, 0) == 0);
   CHECK(transport2->staging_in_use() == 0);
   mgr.release_payload(dev_handle);
+}
+
+// 异步 gather 回归:小 staging(4KiB)下 Host 多块远端交换须多次 tile 回绕,
+// begin 返回后到 complete 完成的 poll 推进中事件/流同步调用必须为零
+// (仅允许非阻塞 hipEventQuery),且数据逐字节正确。
+TEST_CASE("rccl exchange poll performs no blocking sync across staging wraps",
+          "[rccl][staging][async]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  std::array<std::byte, 128> uid{};
+  if (w.rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
+  {
+    std::vector<std::byte> bytes(uid.begin(), uid.end());
+    comm::broadcast_bytes(bytes, 0);
+    std::copy(bytes.begin(), bytes.end(), uid.begin());
+  }
+  compqsim::bulk::BulkTransportConfig cfg;
+  cfg.rank = w.rank;
+  cfg.size = w.size;
+  cfg.device_id = dev;
+  cfg.arena_capacity = std::uint64_t{64} << 10;
+  cfg.staging_capacity = std::uint64_t{4} << 10;
+  cfg.tile_bytes = cfg.arena_capacity;
+  cfg.unique_id = uid;
+  auto transport2 = compqsim::bulk::create_device_bulk_transport(cfg);
+  comm::RcclExchangeConfig ecfg;
+  ecfg.device_id = dev;
+  comm::RcclBlockExchange exchange(transport2.get(), &g_port, ecfg);
+  std::deque<Block> storage;
+  comm::OutboundBlocks out;
+  out.dst = (w.rank + 1) % w.size;
+  for (int i = 0; i < 8; ++i) {
+    storage.push_back(make_pattern_block(8800 + w.rank * 16 + i, 4096, dev, false));
+    out.blocks.push_back(&storage.back());
+  }
+  auto op = exchange.begin({out});
+  const unsigned long long ev0 = compqsim_test_hip_event_sync_calls;
+  const unsigned long long st0 = compqsim_test_hip_stream_sync_calls;
+  auto received = op.complete();
+  CHECK(compqsim_test_hip_event_sync_calls == ev0);
+  CHECK(compqsim_test_hip_stream_sync_calls == st0);
+  REQUIRE(received.size() == 8);
+  for (const auto& block : received) {
+    CHECK(read_payload(block) == pattern_bytes(block.id, block.meta.payload_len));
+  }
+}
+
+// 异构 staging 查询:各 rank staging 容量不同(4KiB..64KiB)时,RCCL collective
+// 仍按全局 tile_bytes 分块(次数与长度一致),本地 H2D 只影响分片次数。
+TEST_CASE("rccl query primitives tolerate heterogeneous staging capacities",
+          "[rccl][query][staging]") {
+  const World w = world();
+  if (w.size < 2) return;
+  bool capable = false;
+  const int dev = resolve_local_device(w, capable);
+  if (!capable) return;
+  std::array<std::byte, 128> uid{};
+  if (w.rank == 0) uid = compqsim::bulk::generate_rccl_unique_id();
+  {
+    std::vector<std::byte> bytes(uid.begin(), uid.end());
+    comm::broadcast_bytes(bytes, 0);
+    std::copy(bytes.begin(), bytes.end(), uid.begin());
+  }
+  compqsim::bulk::BulkTransportConfig cfg;
+  cfg.rank = w.rank;
+  cfg.size = w.size;
+  cfg.device_id = dev;
+  cfg.arena_capacity = std::uint64_t{64} << 10;
+  cfg.staging_capacity =
+      w.rank == 0 ? (std::uint64_t{64} << 10) : (std::uint64_t{4} << 10);
+  cfg.tile_bytes = cfg.arena_capacity;
+  cfg.unique_id = uid;
+  auto transport2 = compqsim::bulk::create_device_bulk_transport(cfg);
+  constexpr std::uint64_t kBytes = std::uint64_t{256} << 10;
+  REQUIRE(transport2->prepare_staging(cfg.tile_bytes,
+                                      std::numeric_limits<std::uint64_t>::max()) ==
+          (w.rank == 0 ? (std::uint64_t{64} << 10) : (std::uint64_t{4} << 10)));
+  CHECK(transport2->staging_in_use() ==
+        (w.rank == 0 ? (std::uint64_t{64} << 10) : (std::uint64_t{4} << 10)));
+  std::vector<std::byte> buf(kBytes, std::byte{0});
+  if (w.rank == 0) {
+    const auto want = pattern_bytes(4242, kBytes);
+    std::copy(want.begin(), want.end(), buf.begin());
+  }
+  transport2->query_broadcast(0, buf.data(), kBytes);
+  CHECK(buf == pattern_bytes(4242, kBytes));
+  std::vector<std::uint64_t> values(4096, w.rank == 0 ? 7 : 0);
+  transport2->query_allreduce_max_u64(values.data(), values.size());
+  for (const std::uint64_t v : values) CHECK(v == 7);
 }

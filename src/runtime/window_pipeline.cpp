@@ -27,6 +27,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/source_retirement.hpp"
 #include "runtime/runtime_trace.hpp"
+#include "runtime/transport_setup.hpp"
 #include "runtime/window_admission.hpp"
 
 namespace compqsim {
@@ -223,7 +224,9 @@ void publish_outputs(CompressedState& state, const Options& options,
     if (totals) totals->add(block.meta);
     state.publish(std::move(block));  // 发布:替换或安装当前记录
   }
-  // 提交点安全点:持久量复查(本 rank 持有量判定,失败归执行类 Abort)。
+  // 提交点安全点:先在本地确认真实压力并回收(预取在途时回收内部自动
+  // 跳过),再持久量复查(本 rank 持有量判定,失败归执行类 Abort)。
+  runtime::reclaim_host_pressure(options);
   check_host_budget(options, 0, 0);
 }
 
@@ -353,7 +356,10 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     const AdmissionInputs base_admission{current, state, options, bpg, block_bytes,
                                          window_budget, me, 0, controlled, 0, 0,
                                          registry, local_ptr, alias_plan};
-    auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand) {
+    // allow_reclaim 只对正式准入为真:本地回收必须在 admit_window 的既有
+    // MIN/AND 之前完成,任何 rank 本地的重试条件都不得影响集体调用序列。
+    auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand,
+                     bool allow_reclaim) {
       AdmissionInputs inputs = base_admission;
       if (const auto* transport = communication::detail::session_bulk_transport()) {
         inputs.current_staging_bytes = transport->staging_in_use();
@@ -361,17 +367,12 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       inputs.coexistence_bytes = demand.coexistence;
       inputs.pending_payload = demand.pending_payload;
       inputs.pending_meta = demand.pending_meta;
+      inputs.allow_reclaim = allow_reclaim;
       return admit_window(it, decision.schedule, at_cursor, scheduler, inputs,
                           si, trace_path);
     };
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
-      AdmitResult res = admit(at_cursor, WindowDemand{});
-      if (res.window.group_count() == 0 && options.host_memory_budget_mb != 0) {
-        // 集体重试一次:先回收本 rank 历史小尺寸 Host 空闲池再重新准入,
-        // 避免滞留的不可复用小槽触发虚假 UniformConfigError。
-        memory::MemoryManager::instance().reclaim_idle(false);
-        res = admit(at_cursor, WindowDemand{});
-      }
+      AdmitResult res = admit(at_cursor, WindowDemand{}, true);
       if (res.window.group_count() == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -507,7 +508,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           pending_meta = pending_blocks * memory::kBlockMetaOverheadBytes;
         }
         const AdmitResult next_res = admit(
-            next_cursor, WindowDemand{coexistence, pending_payload, pending_meta});
+            next_cursor, WindowDemand{coexistence, pending_payload, pending_meta}, false);
         if (next_res.window.group_count() != 0 && next_res.prefetch_ok) {
           // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
           if (prefetch.state != PrefetchController::State::kIdle)
@@ -737,7 +738,28 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
     // 零集体(诊断通信不进正式路径)。
     return AdmitResult{candidate, true};
   }
-  const LocalAdmission local = local_admission(it, candidate, in);
+  AdmissionInputs inputs = in;
+  if (options.host_memory_budget_mb != 0 &&
+      inputs.current_staging_bytes >
+          memory::MemoryManager::instance().host_usage().occupied_bytes()) {
+    // 会话 staging 必已登记入账:容量超过总占用是账本不变量破坏。
+    std::fprintf(stderr,
+                 "compqsim: window admission staging exceeds host ledger\n");
+    std::fflush(stderr);
+    communication::session_abort(42);
+  }
+  LocalAdmission local = local_admission(it, candidate, inputs);
+  if (inputs.allow_reclaim && local.host_pressure) {
+    // 本地回收必须发生在既有集体之前:回收条件只依赖本 rank 状态,回收
+    // 完成并完整重算后才进入同一次 MIN/AND,各 rank 集体序列恒一致。
+    auto& manager = memory::MemoryManager::instance();
+    bool recompute = manager.reclaim_idle(false) > 0;
+    if (recompute) local = local_admission(it, candidate, inputs);
+    if (local.host_pressure && runtime::release_idle_staging()) {
+      inputs.current_staging_bytes = 0;
+      local = local_admission(it, candidate, inputs);
+    }
+  }
   const auto decided_w = communication::allreduce_min_u64(local.width);
   const bool decided_pf = communication::allreduce_and(local.prefetch_ok);
   if (me == 0) trace_admit(stage_index, cand_size, decided_w, trace_path);

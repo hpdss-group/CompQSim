@@ -442,6 +442,9 @@ if(COMPQSIM_WITH_TESTS)
   add_test(NAME deps_guard
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_deps.sh)
     set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
+  add_test(NAME env_gdr_test
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/env_gdr_test.sh)
+    set_tests_properties(env_gdr_test PROPERTIES LABELS "fast;cpu;guard")
 
   # Test-only loopback transport (no production consumer): kept out of
   # compqsim_comm so shipped libraries carry no test scaffolding.
@@ -627,7 +630,7 @@ if(COMPQSIM_WITH_TESTS)
       ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=300;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
     compqsim_add_dist_driver(compqsim_rccl_fault_driver
       tests/mpi/rccl_fault_driver.cpp)
-    foreach(_fault_ok bad-directory staging-budget uid-failure staging-alloc-fail overlap partial-rebuild-query self-only staging-recovery rebuild-asym)
+    foreach(_fault_ok bad-directory staging-budget uid-failure staging-alloc-fail overlap partial-rebuild-query self-only staging-recovery rebuild-asym h2d-partial hetero-budget hetero-zero)
       add_test(NAME mpi_rccl_${_fault_ok}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_ok})
@@ -635,7 +638,7 @@ if(COMPQSIM_WITH_TESTS)
         LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 120
         SKIP_RETURN_CODE 77 ENVIRONMENT "${_compqsim_mpi_test_env20}")
     endforeach()
-    foreach(_fault_abort async-error async-error-late abandon)
+    foreach(_fault_abort async-error async-error-late abandon abandon-gather-pause)
       add_test(NAME mpi_rccl_${_fault_abort}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
                 $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_abort} --
@@ -650,6 +653,28 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(mpi_rccl_rebuild PROPERTIES
       LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 120
       SKIP_RETURN_CODE 77 ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    add_test(NAME mpi_rccl_single-drain
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_rccl_fault_driver> single-drain)
+    set_tests_properties(mpi_rccl_single-drain PROPERTIES
+      LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 60
+      SKIP_RETURN_CODE 77 ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    add_test(NAME mpi_rccl_single-drain-fail
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 1
+              $<TARGET_FILE:compqsim_rccl_fault_driver> single-drain-fail --
+              "did not abort" "single-rank copy drain failed")
+    set_tests_properties(mpi_rccl_single-drain-fail PROPERTIES
+      LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 60
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    foreach(_fault_release release-fail-reclaim release-fail-reset ledger-fail)
+      add_test(NAME mpi_rccl_${_fault_release}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+                $<TARGET_FILE:compqsim_rccl_fault_driver> ${_fault_release} --
+                "did not abort" "failed")
+      set_tests_properties(mpi_rccl_${_fault_release} PROPERTIES
+        LABELS "premerge;mpi;rccl;fault" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 60
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    endforeach()
     compqsim_add_dist_driver(compqsim_mpi_rc_driver
       tests/mpi/mpi_rc_abort_driver.cpp)
     add_test(NAME mpi_rc_abort
@@ -809,9 +834,13 @@ if(COMPQSIM_WITH_TESTS)
     # RCCL 设备组件(np2 进 premerge,np3/4/8 进 extended;真机 1N×2/3/4/8)。
     add_executable(compqsim_rccl_exchange_tests
       tests/dist/main.cpp
-      tests/dist/rccl_exchange_tests.cpp)
+      tests/dist/rccl_exchange_tests.cpp
+      tests/support/hip_sync_wrap.cpp)
     target_link_libraries(compqsim_rccl_exchange_tests
       PRIVATE compqsim_dist compqsim_hip Catch2::Catch2 compqsim_build_config)
+    # HIP 同步计数包装(poll 内零同步断言):仅本测试可执行文件生效。
+    target_link_options(compqsim_rccl_exchange_tests PRIVATE
+      -Wl,--wrap=hipEventSynchronize -Wl,--wrap=hipStreamSynchronize)
     target_include_directories(compqsim_rccl_exchange_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     foreach(np 1 2)

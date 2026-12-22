@@ -15,13 +15,14 @@
 #include <functional>
 #include <optional>
 
+#include "compqsim/options.hpp"
+
 namespace compqsim {
 namespace runtime {
 
 struct SessionTransportRequest {
   int device_id = -1;                     // 已解析设备(R>1 时须 ≥0)
   std::uint64_t device_memory_budget_mb = 0;  // 0 = 自动
-  std::uint64_t host_memory_budget_mb = 0;    // 0 = 不限(staging 口径)
   std::uint64_t fixed_context_bytes = 0;      // 最小计划估算的固定上下文
   std::uint64_t min_workspace_bytes = 0;      // 最小工作区
   std::uint64_t staging_cap_bytes = std::uint64_t{8} << 20;  // ≤8MiB(计划 C6)
@@ -55,6 +56,18 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
 
 // 显式释放会话 transport(账本注销 + 析构);无安装时 no-op。
 void release_session_transport();
+
+// 释放闲置 pinned staging(无集体调用):无 transport、租约被占用或容量为
+// 零时返回 false 不做任何事;实际释放返回 true。释放失败是 HIP/账本致命
+// 错误,直接作业级终止(本 rank 单独返回会与后续集体调用错位)。
+bool release_idle_staging();
+
+// 安全点 Host 预算压力回收(无集体调用):先回收 Host 空闲池,仍超预算且
+// staging 空闲可释放时才释放 staging;返回实际回收字节数(池 + staging)。
+// 预算为 0(不限)时零动作返回 0。不隐藏在任何纯查询函数内。
+std::uint64_t reclaim_host_pressure(const Options& options,
+                                    std::uint64_t pending_bytes = 0,
+                                    std::uint64_t block_count = 0);
 
 }  // namespace runtime
 }  // namespace compqsim

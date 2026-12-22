@@ -21,7 +21,12 @@ class FaultTransport final : public bulk::DeviceBulkTransport {
       std::numeric_limits<std::uint64_t>::max();  // submissions_ > 该值时 poll 抛错
   std::uint64_t async_error_on_check =
       std::numeric_limits<std::uint64_t>::max();  // 第 N 次 check 起抛错
-  bool fail_staging_alloc = false;                // prepare_staging 抛错
+  bool fail_staging_alloc = false;                // prepare_staging 抛 StagingUnavailable
+  bool fail_staging_release = false;              // release_staging 抛错
+  // 确定性 H2D 部分接受脚本(每笔请求生效):先接受至多该字节数,随后以
+  // h2d_pending_calls 次返回 0 模拟事件未就绪;默认整笔转发 inner。
+  std::uint64_t h2d_accept_limit = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t h2d_pending_calls = 0;
 
   int rank() const override { return inner_->rank(); }
   int size() const override { return inner_->size(); }
@@ -33,16 +38,31 @@ class FaultTransport final : public bulk::DeviceBulkTransport {
   void* recv_arena() override { return inner_->recv_arena(); }
 
   std::uint64_t prepare_staging(std::uint64_t requested, std::uint64_t max_total) override {
-    if (fail_staging_alloc && requested > 0) {
-      throw std::runtime_error("compqsim: rccl staging: injected pinned allocation failure");
-    }
+    if (fail_staging_alloc && requested > 0) throw bulk::StagingUnavailable();
     return inner_->prepare_staging(requested, max_total);
   }
-  void release_staging() override { inner_->release_staging(); }
+  void release_staging() override {
+    if (fail_staging_release) {
+      throw std::runtime_error("compqsim: rccl staging: injected release failure (test seam)");
+    }
+    inner_->release_staging();
+  }
   std::uint64_t staging_in_use() const override { return inner_->staging_in_use(); }
 
-  void copy_h2d(void* dst, const void* src, std::uint64_t bytes) override {
-    inner_->copy_h2d(dst, src, bytes);
+  // 部分接受必须先截断再转发真实拷贝:直接以完整请求调用 inner 再谎报
+  // 部分接受会让上层重复搬运同一前缀。pending 时返回 0 且不触碰 inner。
+  std::uint64_t copy_h2d(void* dst, const void* src, std::uint64_t bytes) override {
+    if (h2d_pending_left_ > 0) {
+      --h2d_pending_left_;
+      return 0;
+    }
+    const std::uint64_t allowed =
+        h2d_accept_limit == std::numeric_limits<std::uint64_t>::max()
+            ? bytes
+            : std::min(bytes, h2d_accept_limit);
+    const std::uint64_t accepted = inner_->copy_h2d(dst, src, allowed);
+    if (allowed < bytes || accepted < allowed) h2d_pending_left_ = h2d_pending_calls;
+    return accepted;
   }
   void copy_d2h(void* dst, const void* src, std::uint64_t bytes) override {
     inner_->copy_d2h(dst, src, bytes);
@@ -115,6 +135,7 @@ class FaultTransport final : public bulk::DeviceBulkTransport {
   std::uint64_t checks_ = 0;
   std::uint64_t delay_left_ = 0;
   bool pending_ = false;
+  std::uint64_t h2d_pending_left_ = 0;
 };
 
 }  // namespace compqsim::test

@@ -171,7 +171,6 @@ struct SimulationResult::Impl {
     runtime::SessionTransportRequest request;
     request.device_id = device_id;
     request.device_memory_budget_mb = options.device_memory_budget_mb;
-    request.host_memory_budget_mb = options.host_memory_budget_mb;
     request.fixed_context_bytes = transport_fixed_context_bytes;
     request.min_workspace_bytes = transport_min_workspace_bytes;
     runtime::ensure_session_transport(request);  // 集体:全体同条件进入
@@ -179,24 +178,11 @@ struct SimulationResult::Impl {
     return communication::detail::session_bulk_transport();
   }
 
-  // 跨结果查询防污染:本次预约(HostLease)已安装后,若闲置 staging
-  // (如前序无预算 run/query 留下)使 occupied 超出本结果预算,先本地释放
-  // (零集体;无预算或未超限时零开销、不扰动既有账本基线),再行预算校验。
-  // 必须在 lease 之后调用:仅在查询入口检查会漏掉"入口未超限、加 lease 后超限"的紧预算场景。
-  void release_idle_staging_if_budgeted() {
-    if (options.host_memory_budget_mb == 0 || state.shard_size() <= 1) return;
-    auto* transport = communication::detail::session_bulk_transport();
-    if (transport == nullptr || transport->exclusive_held()) return;
-    if (transport->staging_in_use() == 0) return;
-    const std::uint64_t occupied =
-        memory::MemoryManager::instance().host_usage().occupied_bytes();
-    if (occupied <= (options.host_memory_budget_mb << 20)) return;
-    transport->release_staging();
-  }
-
-  // 统一查询预算门:lease 安装后先释放超限闲置 staging,再校验预算。
+  // 跨结果查询防污染:本次预约(HostLease)已安装后统一走安全点压力回收
+  // (零集体;无预算或未超限时零动作),再行预算校验。必须在 lease 之后
+  // 调用:仅在查询入口检查会漏掉"入口未超限、加 lease 后超限"的场景。
   void check_query_host_budget() {
-    release_idle_staging_if_budgeted();
+    if (state.shard_size() > 1) runtime::reclaim_host_pressure(options);
     check_host_budget(options, 0, 0);
   }
 
@@ -210,16 +196,22 @@ struct SimulationResult::Impl {
       const std::uint64_t budget = options.host_memory_budget_mb << 20;
       const std::uint64_t occupied =
           memory::MemoryManager::instance().host_usage().occupied_bytes();
-      const std::uint64_t base = occupied > in_use ? occupied - in_use : 0;
-      max_total = budget > base ? budget - base : 0;
+      // 会话 transport 的 staging 必已登记:容量超过总占用是账本不变量
+      // 破坏,按致命错误由查询执行段 abort,不伪装成容量不足。
+      if (in_use > occupied) {
+        throw std::runtime_error(
+            "compqsim: pinned staging exceeds host ledger (invariant violated)");
+      }
+      max_total = bulk::staging_limit(budget, occupied, in_use, 0);
     }
     // 非空传输必须获得非零可用容量;仅检查异常会漏掉 granted==0 的预算拒绝,
-    // 使两端都投成功后在 D2H 阶段才失败(审阅 P1-5)。
+    // 使两端都投成功后在 D2H 阶段才失败(审阅 P1-5)。只有明确的物理 OOM
+    // (StagingUnavailable)与零授予可一致拒绝,其余异常原样上抛致命处理。
     std::uint64_t granted = 0;
     bool ok = true;
     try {
       granted = transport->prepare_staging(std::min(bytes, transport->tile_bytes()), max_total);
-    } catch (...) {
+    } catch (const bulk::StagingUnavailable&) {
       ok = false;
     }
     if (bytes > 0 && granted == 0) ok = false;

@@ -6,6 +6,7 @@
 #include "runtime/transport_setup.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -75,6 +76,42 @@ void vote_error_or_throw(const std::string& local_error, int rank) {
 
 void release_session_transport() {
   communication::detail::reset_session_bulk_transport();
+}
+
+bool release_idle_staging() {
+  auto* transport = communication::detail::session_bulk_transport();
+  if (transport == nullptr || transport->exclusive_held() ||
+      transport->staging_in_use() == 0) {
+    return false;
+  }
+  try {
+    transport->release_staging();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "compqsim: idle staging release failed: %s\n",
+                 e.what() != nullptr ? e.what() : "unknown error");
+    std::fflush(stderr);
+    communication::session_abort(42);
+  }
+  return true;
+}
+
+std::uint64_t reclaim_host_pressure(const Options& options, std::uint64_t pending_bytes,
+                                    std::uint64_t block_count) {
+  if (options.host_memory_budget_mb == 0) return 0;
+  auto& manager = memory::MemoryManager::instance();
+  const std::uint64_t budget = options.host_memory_budget_mb << 20;
+  const std::uint64_t meta = block_count * memory::kBlockMetaOverheadBytes;
+  const auto required = [&] {
+    return manager.host_usage().occupied_bytes() + pending_bytes + meta;
+  };
+  if (required() <= budget) return 0;
+  std::uint64_t reclaimed = manager.reclaim_idle(false);
+  if (required() > budget) {
+    auto* transport = communication::detail::session_bulk_transport();
+    const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
+    if (release_idle_staging()) reclaimed += staging;
+  }
+  return reclaimed;
 }
 
 void verify_device_uniqueness(int device_id, int local_rank) {
@@ -149,14 +186,8 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
       throw UniformConfigError(
           "device memory budget below installed RCCL transport footprint");
     }
-    // 跨 run 恢复:紧预算下释放闲置 staging(本地动作,无集体)。
-    if (request.host_memory_budget_mb != 0 &&
-        !communication::detail::bulk_transport_in_use()) {
-      auto* transport = communication::detail::session_bulk_transport();
-      if (transport != nullptr && transport->staging_in_use() > 0) {
-        transport->release_staging();
-      }
-    }
+    // 预算变化不触发回收:闲置 staging 只在之后的安全预算门确认真实压力
+    // 时经 reclaim_host_pressure 释放,容量足够则跨 run 原样保留。
     return status_of();
   }
   // 重建路径全员进入:旧 transport 在用与否先经集体票决定(任一 rank 在用
@@ -295,17 +326,25 @@ SessionTransportStatus ensure_session_transport_with_uid_gen(
     throw UniformConfigError(
         std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
   }
-  // 登记账本(comm 实测 + 双 arena)并安装(on_reset 绑定本 device_id)。
-  mgr.note_external_device_usage(device_id, kTransportLedgerKey,
-                                 transport->comm_footprint_bytes() + 2 * local_capacity);
-  communication::detail::install_session_bulk_transport(
-      std::move(transport),
-      communication::detail::BulkTransportKey{true, info.size, device_id, physical}, tile,
-      [device_id] {
-        auto& manager = memory::MemoryManager::instance();
-        manager.note_external_device_usage(device_id, kTransportLedgerKey, 0);
-        manager.note_external_host_usage(kStagingHostLedgerKey, 0);
-      });
+  // 成功票已通过:此后的账本登记/安装失败无法再经票协调(全体已离开
+  // 票面),直接作业级终止。on_reset 只注销设备账本;Host staging 账本由
+  // 物理释放回调唯一负责(受控释放先于 reset 完成,见 mpi_session)。
+  try {
+    mgr.note_external_device_usage(device_id, kTransportLedgerKey,
+                                   transport->comm_footprint_bytes() + 2 * local_capacity);
+    communication::detail::install_session_bulk_transport(
+        std::move(transport),
+        communication::detail::BulkTransportKey{true, info.size, device_id, physical}, tile,
+        [device_id] {
+          auto& manager = memory::MemoryManager::instance();
+          manager.note_external_device_usage(device_id, kTransportLedgerKey, 0);
+        });
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "compqsim: transport ledger/install failed: %s\n",
+                 e.what() != nullptr ? e.what() : "unknown error");
+    std::fflush(stderr);
+    communication::session_abort(42);
+  }
   return status_of();
 }
 

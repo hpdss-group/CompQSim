@@ -9,6 +9,7 @@
 
 #include "build_config.hpp"
 #include "compression/envelope_format.hpp"
+#include "core/device_bulk_transport.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/source_retirement.hpp"
 #include "state/orbit_alias_table.hpp"
@@ -546,7 +547,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     if (state.shard_size() > 1 && prefix_staging > 0) {
       // pinned staging 增量:min(8MiB, 前缀 staging 需求) 超出已持有的部分才计入。
       const std::uint64_t need = std::min(std::uint64_t{8} << 20, prefix_staging);
-      if (need > current_staging_bytes) prefix_host += need - current_staging_bytes;
+      prefix_host += bulk::staging_growth(need, current_staging_bytes);
     }
     prefixes.push_back({peak_blocks, rounded_capacity, prefix_host});
   }
@@ -566,6 +567,11 @@ std::uint64_t host_room_bytes(const Options& options) {
 
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
   auto& manager = memory::MemoryManager::instance();
+  if (options.host_memory_budget_mb != 0) {
+    // 已超预算时零新增需求也不能误判为可接受(host_room 饱和为 0)。
+    const std::uint64_t budget = options.host_memory_budget_mb << 20;
+    if (manager.host_usage().occupied_bytes() > budget) return false;
+  }
   std::uint64_t host_room = host_room_bytes(options);
   const std::uint64_t host_peak = cost.host_only;
   if (host_peak > host_room) return false;
@@ -619,6 +625,7 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                       alias_plan);
     w = longest_admissible_prefix(footprints, window_budget);
   }
+  const std::uint64_t transient_width = w;
   if (check_persistent) {
     const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
                                                bpg, capacity_bound, me,
@@ -627,6 +634,8 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                                in.current_staging_bytes);
     while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
   }
+  const bool host_pressure = options.host_memory_budget_mb != 0 && transient_width > 0 &&
+                             w == 0;
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
   // a component-wise reduction. Include current and next transient allocations.
   bool pf = true;
@@ -637,7 +646,7 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                             std::uint64_t{0});
     pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
   }
-  return {w, pf};
+  return {w, pf, host_pressure};
 }
 
 }  // namespace compqsim

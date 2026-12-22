@@ -71,6 +71,10 @@ void require_active(const char* where) {
 // MPI_ERRORS_RETURN,吞掉返回码会静默损坏)。可能单 rank 不对称 →
 // 与既有 poll() fail-fast 先例一致,走作业级中止,不新增集体。
 [[noreturn]] void abort_job(MPI_Comm comm, int code) {
+  // 唯一作业级终止标记:全部 abort 路径汇聚于此,测试以此为统一证据
+  // (根因诊断由各调用方在进入此处前输出)。固定格式,无动态分配。
+  std::fprintf(stderr, "[rank %d] compqsim: MPI_Abort(%d)\n", session().rank, code);
+  std::fflush(stderr);
   // C9:作业级中止先尽力中止在途 RCCL 工作(不经全局回调注册表)。
   if (session().transport) session().transport->abort_in_flight();
   MPI_Abort(comm, code);
@@ -528,9 +532,6 @@ std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value) {
 }
 
 void session_abort(int code) {
-  std::fprintf(stderr, "[rank %d] compqsim: unrecoverable distributed error, MPI_Abort(%d)\n",
-               session().rank, code);
-  std::fflush(stderr);
   abort_job(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, code);
 }
 
@@ -623,8 +624,17 @@ void reset_session_bulk_transport() {
     throw_invalid("reset_session_bulk_transport: transport in use");
   }
   ++st.transport_generation;  // 集体销毁:代次递增使旧结果感知失效
-  // 先释放真实 GPU/pinned 内存(析构内的 staging 回调先清零宿主账本),
-  // 再执行外部清账回调,最后清空键字段。
+  // 受控释放第一步:物理 staging 必须经检查释放成功(析构的 best-effort
+  // 路径只用于异常退场,不得作为重建/finalize 的正常释放手段)。
+  try {
+    st.transport->release_staging();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "compqsim: controlled staging release failed: %s\n",
+                 e.what() != nullptr ? e.what() : "unknown error");
+    std::fflush(stderr);
+    session_abort(42);
+  }
+  // 再销毁 transport 并执行外部清账回调,最后清空键字段。
   st.transport.reset();
   if (st.transport_on_reset) st.transport_on_reset();
   st.transport_on_reset = nullptr;

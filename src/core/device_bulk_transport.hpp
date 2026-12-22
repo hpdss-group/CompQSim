@@ -7,9 +7,12 @@
 //   - 双 arena(send/recv 各 C 字节,单方向容量保证 2C 同时容纳);
 //     单流:copy/submit/scatter/event 全部在同一条 HIP 流上串行。
 //   - pinned staging 所有权:单块缓冲由 prepare_staging 按当次 Host 预算
-//     原子复用/扩容/收缩;copy_h2d bump 填充(写满回绕才同步),copy_d2h
+//     原子复用/扩容/收缩;copy_h2d bump 填充并返回实际接受字节(写满回绕
+//     只记录复用事件并返回部分接受,后续以非阻塞事件查询续传),copy_d2h
 //     仅入队(打包/切片由 transport 内部队列在 record_event/event_ready
 //     时发射),在途 D2H 未排干前禁止变更 staging,H2D 不得覆写在途 D2H。
+//   - release_staging 要求无独占租约;prepare_staging 允许当前操作持有租约,
+//     但二者都要求无在途 D2H。物理释放只有一个实现(free_staging_storage)。
 //   - submit_wave 可返回 ncclInProgress(Submitting 状态):poll_submit()
 //     轮询 ncclCommGetAsyncError 直到接受或真实异步错误(抛错带诊断)。
 //   - 查询原语(query_*)为同步阻塞实现(分块 tile + 流同步),
@@ -20,6 +23,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -33,6 +37,34 @@ struct WaveIo {
   std::uint64_t arena_offset = 0;
   std::uint64_t bytes = 0;
 };
+
+// pinned staging 物理申请明确 OOM(hipHostMalloc 失败):可恢复的容量错误,
+// 由上层经既有协商协议一致拒绝。账本回调失败、其他 HIP 错误、状态不变量
+// 破坏不是此类型,必须按致命错误处理,禁止统一 catch 后降级为容量失败。
+class StagingUnavailable final : public std::exception {
+ public:
+  const char* what() const noexcept override {
+    return "compqsim: rccl staging: pinned staging unavailable";
+  }
+};
+
+// 两种预算口径的共享纯计算:
+// - staging_growth:窗口准入的增量需求(现存容量已计入 occupied 时只收超出部分);
+// - staging_limit:transport 可替换目标总容量(free-before-alloc,现存容量
+//   先退出基数再授予目标容量)。预算 0(不限)由调用方以 max 表示,不进入此处。
+constexpr std::uint64_t staging_growth(std::uint64_t need,
+                                       std::uint64_t current) noexcept {
+  return need > current ? need - current : 0;
+}
+
+constexpr std::uint64_t staging_limit(std::uint64_t budget, std::uint64_t occupied,
+                                      std::uint64_t current,
+                                      std::uint64_t pending) noexcept {
+  const std::uint64_t base = occupied > current ? occupied - current : 0;
+  if (base >= budget) return 0;
+  const std::uint64_t room = budget - base;
+  return pending < room ? room - pending : 0;
+}
 
 struct TransportCounters {
   std::uint64_t waves = 0;        // 已提交 RCCL 波次数
@@ -81,7 +113,10 @@ class DeviceBulkTransport {
   virtual std::uint64_t staging_in_use() const = 0;  // 当前 pinned 占用(宿主口径)
 
   // 异步拷贝(排队到传输流;host 侧缓冲须存活到 event_ready/stream_synchronize)。
-  virtual void copy_h2d(void* dst_device, const void* src_host, std::uint64_t bytes) = 0;
+  // 返回本次实际接受的字节数:全部接受时 == bytes;部分接受时只搬运了返回
+  // 的前缀;非空请求返回 0 仅当存在可由上层轮询推进的真实在途复用事件。
+  [[nodiscard]] virtual std::uint64_t copy_h2d(void* dst_device, const void* src_host,
+                                                std::uint64_t bytes) = 0;
   // 仅入队到内部 D2H 队列(O(1));实际 tile 打包/切片在 record_event /
   // event_ready / stream_synchronize 时发射,完成事件后回填 Host 落点。
   virtual void copy_d2h(void* dst_host, const void* src_device, std::uint64_t bytes) = 0;

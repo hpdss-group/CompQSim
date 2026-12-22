@@ -293,7 +293,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     runtime::SessionTransportRequest request;
     request.device_id = selected_device;
     request.device_memory_budget_mb = options.device_memory_budget_mb;
-    request.host_memory_budget_mb = options.host_memory_budget_mb;
     request.fixed_context_bytes = transport_fixed_context;
     request.min_workspace_bytes = transport_min_workspace;
     runtime::ensure_session_transport(request);
@@ -333,9 +332,43 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           : std::numeric_limits<std::uint64_t>::max();
       const std::uint64_t host_used = manager.host_usage().occupied_bytes();
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
-      const ContextMemoryEstimate estimate = estimate_context_memory(
+      ContextMemoryEstimate estimate = estimate_context_memory(
           options, execution_plan, snapshot,
           runtime_switches.norm_audit && options.codec == "native");
+      if (options.host_memory_budget_mb != 0 &&
+          estimate.device_bytes <= snapshot.device_room_bytes &&
+          estimate.host_bytes <= snapshot.host_room_bytes) {
+        // 首选上下文是否被闲置 staging 挤窄:与"释放后"余量对照估算,
+        // 只有估算确实变大时才真实释放并采用新余量。
+        const auto* transport = communication::detail::session_bulk_transport();
+        const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;
+        if (staging > 0 && transport != nullptr && !transport->exclusive_held()) {
+          ContextMemorySnapshot relaxed = snapshot;
+          const std::uint64_t base = host_used > staging ? host_used - staging : 0;
+          relaxed.host_room_bytes = host_budget > base ? host_budget - base : 0;
+          const ContextMemoryEstimate relaxed_estimate = estimate_context_memory(
+              options, execution_plan, relaxed,
+              runtime_switches.norm_audit && options.codec == "native");
+          if ((relaxed_estimate.host_bytes > estimate.host_bytes ||
+               relaxed_estimate.device_bytes > estimate.device_bytes) &&
+              relaxed_estimate.device_bytes <= relaxed.device_room_bytes &&
+              relaxed_estimate.host_bytes <= relaxed.host_room_bytes &&
+              runtime::release_idle_staging()) {
+            snapshot = relaxed;
+            estimate = relaxed_estimate;
+          }
+        }
+      } else if (options.host_memory_budget_mb != 0 &&
+                 estimate.host_bytes > snapshot.host_room_bytes) {
+        // 当前余量连最小上下文都放不下:以待分配需求为压力口径回收再重估。
+        if (runtime::reclaim_host_pressure(options, estimate.host_bytes) > 0) {
+          const std::uint64_t used_now = manager.host_usage().occupied_bytes();
+          snapshot.host_room_bytes = host_budget > used_now ? host_budget - used_now : 0;
+          estimate = estimate_context_memory(options, execution_plan, snapshot,
+                                             runtime_switches.norm_audit &&
+                                                 options.codec == "native");
+        }
+      }
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(
@@ -467,7 +500,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
     memory::MemoryManager::instance().reset_host_transient_peak();
     CompressedState state(execution_plan.layout, info.rank, R, run_id);
-    initialize_state(state, effective, *context);
+    // 初始化按实际待分配需求在预算门触发回收(见 runtime.hpp 注入契约):
+    // 非 Raw 零块与 Device 落点不按全 Raw 容量预估,避免过度释放 staging。
+    const HostPressureReclaim reclaim_fn = runtime::reclaim_host_pressure;
+    initialize_state(state, effective, *context, &reclaim_fn);
+    runtime::reclaim_host_pressure(effective);
     check_host_budget(effective, 0, 0);
 
     // 唯一生产交换:RCCL 波次经会话 transport(size==1 无 transport)。

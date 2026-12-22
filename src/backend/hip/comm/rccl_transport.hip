@@ -3,7 +3,8 @@
 // 按当次预算原子复用/扩容/收缩)+ 非阻塞 comm 初始化(blocking=0,InProgress
 // 轮询 GetAsyncError)+ 波次 Group 提交(可回 InProgress 经 poll_submit 接受)。
 // D2H 在内部队列打包/切片到单个 staging tile(record_event/event_ready 时发射);
-// H2D bump 填充同一 tile(写满回绕才同步)。查询原语经 arena 首个 tile 分块同步执行。
+// H2D bump 填充同一 tile 并按实际接受字节返回(写满回绕只记录复用事件)。
+// 查询原语经 arena 首个 tile 分块同步执行(本地分片循环复用 copy_h2d)。
 #include <hip/hip_runtime.h>
 #include <rccl/rccl.h>
 
@@ -132,26 +133,22 @@ class RcclTransport final : public DeviceBulkTransport {
         staging_capacity_ >= want) {
       return want;
     }
-    if (staging_host_ != nullptr) {
-      checked(hipStreamSynchronize(stream_), "hipStreamSynchronize(prepare_staging)");
-      (void)hipFreeHost(staging_host_);
-      staging_host_ = nullptr;
-      staging_capacity_ = 0;
-      tile_write_off_ = 0;
-      if (cfg_.on_staging_changed) cfg_.on_staging_changed(0);
-    }
+    if (staging_host_ != nullptr) free_staging_storage();
     if (want == 0) return 0;
     void* new_host = nullptr;
     const hipError_t herr = hipHostMalloc(&new_host, static_cast<std::size_t>(want),
                                           hipHostMallocDefault);
-    if (herr != hipSuccess) {
+    if (herr == hipErrorOutOfMemory) throw StagingUnavailable();
+    if (herr != hipSuccess || new_host == nullptr) {
+      comm_unhealthy_ = true;
       throw std::runtime_error(std::string("compqsim: rccl staging hipHostMalloc failed: ") +
                                hipGetErrorString(herr));
     }
     staging_host_ = new_host;
     staging_capacity_ = want;
     tile_write_off_ = 0;
-    if (cfg_.on_staging_changed) cfg_.on_staging_changed(want);
+    h2d_reuse_pending_ = false;
+    notify_staging_changed(want);
     return want;
   }
 
@@ -161,35 +158,38 @@ class RcclTransport final : public DeviceBulkTransport {
       throw std::invalid_argument("compqsim: rccl release_staging while in use/in flight");
     }
     if (staging_host_ == nullptr) return;
-    checked(hipStreamSynchronize(stream_), "hipStreamSynchronize(release_staging)");
-    (void)hipFreeHost(staging_host_);
-    staging_host_ = nullptr;
-    staging_capacity_ = 0;
-    tile_write_off_ = 0;
-    if (cfg_.on_staging_changed) cfg_.on_staging_changed(0);
+    free_staging_storage();
   }
   std::uint64_t staging_in_use() const override { return staging_capacity_; }
 
-  void copy_h2d(void* dst_device, const void* src_host, std::uint64_t bytes) override {
+  std::uint64_t copy_h2d(void* dst_device, const void* src_host,
+                         std::uint64_t bytes) override {
     bind_device();
-    if (bytes == 0) return;
+    if (bytes == 0) return 0;
+    if (h2d_reuse_pending_) {
+      const hipError_t err = hipEventQuery(staging_event_);
+      if (err == hipErrorNotReady) return 0;
+      checked(err, "hipEventQuery(H2D tile reuse)");
+      h2d_reuse_pending_ = false;
+      tile_write_off_ = 0;
+    }
     if (!pending_d2h_.empty() || !active_d2h_.empty()) {
       throw std::runtime_error("compqsim: rccl copy_h2d while D2H queued/in flight");
     }
     auto* pinned = static_cast<std::byte*>(staging_host_);
-    if (pinned == nullptr || staging_capacity_ == 0) {
-      throw std::runtime_error("compqsim: rccl copy_h2d: pinned staging unavailable (budget)");
-    }
+    if (pinned == nullptr || staging_capacity_ == 0) throw StagingUnavailable();
     const std::uint64_t cap = staging_capacity_;
     const auto* src = static_cast<const std::byte*>(src_host);
     auto* dst = static_cast<std::byte*>(dst_device);
-    for (std::uint64_t done = 0; done < bytes;) {
+    std::uint64_t done = 0;
+    while (done < bytes) {
       if (tile_write_off_ == cap) {
-        // 写满回绕:等本 tile 的 H2D 读完成后才能从头复用(同流有序的 D2H
-        // 写入不存在——在途 D2H 已在上方拒绝)。
+        // 写满回绕且后续仍有本请求字节:只记录一次复用事件并返回部分接受,
+        // 调用方在事件就绪后以相同源/目标偏移重试剩余字节。若请求恰在 tile
+        // 边界结束(随后直接提交 RCCL),循环在到达此处前已退出,不记录等待。
         checked(hipEventRecord(staging_event_, stream_), "hipEventRecord(H2D tile)");
-        checked(hipEventSynchronize(staging_event_), "hipEventSynchronize(H2D tile reuse)");
-        tile_write_off_ = 0;
+        h2d_reuse_pending_ = true;
+        return done;
       }
       const std::uint64_t n = std::min(cap - tile_write_off_, bytes - done);
       std::memcpy(pinned + tile_write_off_, src + done, static_cast<std::size_t>(n));
@@ -199,6 +199,7 @@ class RcclTransport final : public DeviceBulkTransport {
       tile_write_off_ += n;
       done += n;
     }
+    return done;
   }
 
   void copy_d2h(void* dst_host, const void* src_device, std::uint64_t bytes) override {
@@ -343,6 +344,7 @@ class RcclTransport final : public DeviceBulkTransport {
     const hipError_t err = hipEventQuery(event_);
     if (err == hipSuccess) {
       tile_write_off_ = 0;
+      h2d_reuse_pending_ = false;
       return true;
     }
     if (err == hipErrorNotReady) return false;
@@ -359,6 +361,7 @@ class RcclTransport final : public DeviceBulkTransport {
     }
     checked(hipStreamSynchronize(stream_), "hipStreamSynchronize");
     tile_write_off_ = 0;
+    h2d_reuse_pending_ = false;
   }
 
   void query_broadcast(int root, void* host_buf, std::uint64_t bytes) override {
@@ -368,7 +371,7 @@ class RcclTransport final : public DeviceBulkTransport {
     auto* buf = static_cast<std::byte*>(host_buf);
     for (std::uint64_t off = 0; off < bytes; off += tile) {
       const std::uint64_t chunk = std::min(tile, bytes - off);
-      if (cfg_.rank == root) copy_h2d(send_arena_, buf + off, chunk);
+      if (cfg_.rank == root) copy_h2d_sync(send_arena_, buf + off, chunk);
       wait_comm_op(ncclBcast(send_arena_, static_cast<std::size_t>(chunk), ncclUint8, root,
                              comm_, stream_),
                    "ncclBcast");
@@ -390,7 +393,7 @@ class RcclTransport final : public DeviceBulkTransport {
     for (std::size_t off = 0; off < count; off += elems_per_tile) {
       const std::size_t chunk = std::min(elems_per_tile, count - off);
       const std::uint64_t bytes = chunk * sizeof(std::uint64_t);
-      copy_h2d(send_arena_, host_values + off, bytes);
+      copy_h2d_sync(send_arena_, host_values + off, bytes);
       wait_comm_op(ncclAllReduce(send_arena_, send_arena_, chunk, ncclUint64, ncclMax, comm_,
                                  stream_),
                    "ncclAllReduce(max,u64)");
@@ -419,6 +422,67 @@ class RcclTransport final : public DeviceBulkTransport {
     void* dst_host = nullptr;
     std::uint64_t bytes = 0;
   };
+
+  void notify_staging_changed(std::uint64_t total) {
+    if (!cfg_.on_staging_changed) return;
+    try {
+      cfg_.on_staging_changed(total);
+    } catch (const std::exception& e) {
+      // 物理 staging 已变化而账本未登记:致命错误,不得降级为容量失败。
+      comm_unhealthy_ = true;
+      throw std::runtime_error(std::string("compqsim: rccl staging ledger callback failed: ") +
+                               e.what());
+    } catch (...) {
+      comm_unhealthy_ = true;
+      throw std::runtime_error("compqsim: rccl staging ledger callback failed");
+    }
+  }
+
+  // 唯一物理释放原语:仅当 hipFreeHost 成功才清空指针/容量/偏移;不做
+  // 账本回调(调用方按语义处理)。析构 best-effort 与显式检查释放共用此原语。
+  hipError_t try_free_staging_storage() noexcept {
+    if (staging_host_ == nullptr) return hipSuccess;
+    const hipError_t err = hipFreeHost(staging_host_);
+    if (err == hipSuccess) {
+      staging_host_ = nullptr;
+      staging_capacity_ = 0;
+      tile_write_off_ = 0;
+      h2d_reuse_pending_ = false;
+    }
+    return err;
+  }
+
+  // 显式释放:同步流后经原语释放,成功后才更新账本;同步/free 失败保留
+  // 全部状态并抛致命错误,禁止伪装成已释放。
+  void free_staging_storage() {
+    checked(hipStreamSynchronize(stream_), "hipStreamSynchronize(free_staging)");
+    const hipError_t err = try_free_staging_storage();
+    if (err != hipSuccess) {
+      comm_unhealthy_ = true;
+      throw std::runtime_error(std::string("compqsim: rccl staging hipFreeHost failed: ") +
+                               hipGetErrorString(err));
+    }
+    notify_staging_changed(0);
+  }
+
+  // 查询路径同步 H2D:复用部分接受实现,以显式事件同步排干每次回绕;
+  // collective 分块长度仍由调用方按全局 tile_bytes 给出,本地只影响分片次数。
+  void copy_h2d_sync(void* dst_device, const void* src_host, std::uint64_t bytes) {
+    const auto* src = static_cast<const std::byte*>(src_host);
+    auto* dst = static_cast<std::byte*>(dst_device);
+    std::uint64_t done = 0;
+    while (done < bytes) {
+      const std::uint64_t accepted = copy_h2d(dst + done, src + done, bytes - done);
+      done += accepted;
+      if (done >= bytes) break;
+      if (accepted == 0) {
+        if (!h2d_reuse_pending_) throw StagingUnavailable();
+        checked(hipEventSynchronize(staging_event_), "hipEventSynchronize(H2D tile reuse)");
+        h2d_reuse_pending_ = false;
+        tile_write_off_ = 0;
+      }
+    }
+  }
 
   void bind_device() { checked(hipSetDevice(cfg_.device_id), "hipSetDevice"); }
 
@@ -497,6 +561,11 @@ class RcclTransport final : public DeviceBulkTransport {
         pending_d2h_off_ = 0;
       }
     }
+    // 交接不变量:H2D 复用等待必须已在 gather 结束时消费(refill 恰满且
+    // 直接提交 RCCL 时未记录),D2H 记录同一事件前不得存在未消费的 H2D 等待。
+    if (h2d_reuse_pending_) {
+      throw std::runtime_error("compqsim: rccl D2H tile while H2D reuse pending");
+    }
     checked(hipEventRecord(staging_event_, stream_), "hipEventRecord(D2H tile)");
     tile_write_off_ = 0;
   }
@@ -516,18 +585,17 @@ class RcclTransport final : public DeviceBulkTransport {
   }
 
   void release_resources() noexcept {
-    if (staging_host_ != nullptr) {
-      (void)hipFreeHost(staging_host_);
-      staging_host_ = nullptr;
-      if (cfg_.on_staging_changed) {
-        try {
-          cfg_.on_staging_changed(0);
-        } catch (...) {
-        }
+    // best-effort 析构:与显式释放共用物理原语;仅释放成功才回调账本清零。
+    if (staging_host_ != nullptr &&
+        try_free_staging_storage() == hipSuccess && cfg_.on_staging_changed) {
+      try {
+        cfg_.on_staging_changed(0);
+      } catch (...) {
       }
     }
     staging_capacity_ = 0;
     tile_write_off_ = 0;
+    h2d_reuse_pending_ = false;
     pending_d2h_.clear();
     active_d2h_.clear();
     pending_d2h_off_ = 0;
@@ -552,6 +620,7 @@ class RcclTransport final : public DeviceBulkTransport {
   bool comm_unhealthy_ = false;   // 任一异步/HIP 错误后置位,析构走 Abort
   bool exclusive_held_ = false;
   std::uint64_t tile_write_off_ = 0;  // H2D 在 staging tile 内的 bump 偏移
+  bool h2d_reuse_pending_ = false;    // 已记录 staging_event_ 且尚未查询完成
   std::deque<D2hPiece> pending_d2h_;
   std::vector<D2hPiece> active_d2h_;
   std::uint64_t pending_d2h_off_ = 0;  // pending 队首已发射的段内偏移

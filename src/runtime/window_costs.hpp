@@ -186,6 +186,9 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
 struct LocalAdmission {
   std::uint64_t width = 0;
   bool prefetch_ok = true;
+  // 持久 Host 预算是零宽度的决定因素(transient 已放行、persistent 全拒):
+  // 驱动据此在既有集体之前执行本地回收;其余零宽度原因不触发回收。
+  bool host_pressure = false;
 };
 
 // 准入计算的共享输入包(阶段内恒定与逐准入需求统一):local_admission
@@ -207,6 +210,8 @@ struct AdmissionInputs {
   const StageAliasPlan* alias_plan = nullptr;
   // 会话 transport 当前 pinned staging 占用(准入时由 pipeline 填入;默认 0)。
   std::uint64_t current_staging_bytes = 0;
+  // 正式准入允许本地回收后重算(回收在既有集体之前完成);预取试探为 false。
+  bool allow_reclaim = false;
 };
 
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,

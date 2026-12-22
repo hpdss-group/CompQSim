@@ -103,6 +103,15 @@ void validate_plan_for_execute(const ExecutionPlan& plan, const StateLayout& sta
       plan.config.alias_mode > AliasMode::kFull) {
     throw_invalid("plan carries an invalid resolved PlanConfig");
   }
+  if (!plan.source_indices.empty()) {
+    if (plan.stages.empty() || plan.source_indices.size() != plan.stages.back().last_op)
+      throw_invalid("source index mapping does not cover the execution circuit");
+    std::vector<bool> seen(plan.source_indices.size());
+    for (auto index : plan.source_indices) {
+      if (index >= seen.size() || seen[index]) throw_invalid("invalid source index permutation");
+      seen[index] = true;
+    }
+  }
   if (plan.stage_decisions.size() != plan.stages.size())
     throw_invalid("stage_decisions size must match stages");
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {

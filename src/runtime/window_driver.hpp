@@ -53,7 +53,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                          const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr,
                          std::complex<double>* common_phase = nullptr,
                          StageCaptureFn stage_capture = nullptr,
-                         void* stage_capture_user = nullptr);
+                         void* stage_capture_user = nullptr,
+                         bool freshly_initialized = false);
 
 // Window admission result: the collectively admitted common window plus
 // whether the next window's input exchange may coexist with current compute.

@@ -99,6 +99,9 @@ struct ExecutionPlan {
   // One decision per stage, aligned with `stages` (required; plan() always
   // fills it. Hand-built plans must call build_stage_decisions themselves).
   std::vector<StageScheduleDecision> stage_decisions;
+  // Only for reordered plans. Maps a StageOp's execution-circuit index
+  // to its position in the simplified circuit before scheduling.
+  std::vector<std::size_t> source_indices;
 };
 
 // Shared by the first-run cost model and the context allocator. The first

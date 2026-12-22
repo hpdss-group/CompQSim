@@ -522,7 +522,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler, runtime_switches,
         orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase, stage_capture,
-        stage_capture_user);
+        stage_capture_user, /*freshly_initialized=*/true);
 
     RunStats merged = context->stats();
     merged.group_qubit_limit = execution_plan.config.group_qubits;

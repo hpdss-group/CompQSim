@@ -17,6 +17,7 @@
 #include "compression/envelope_format.hpp"
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"
+#include "runtime/stage_route.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
@@ -68,6 +69,7 @@ struct StageRunContext {
   const std::vector<std::pair<BlockId, BlockId>>* alias_table = nullptr;
   const StageAliasPlan* alias_plan = nullptr;
   const char* trace_path = nullptr;
+  const StageRoute* route = nullptr;
 };
 
 // 单 stage 窗口流水线:准入/输入交换/组计算/Alias 决议/发布/撤销。

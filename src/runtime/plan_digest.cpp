@@ -50,6 +50,9 @@ std::uint64_t input_fingerprint(const Circuit& circuit, const Options& options,
   h.f64(circuit.global_phase);
   h.u64(circuit.ops.size());
   for (const GateOp& op : circuit.ops) digest_op(h, op);
+  // Dependency-safe scheduling treats each barrier as a global order fence.
+  h.u64(circuit.barriers.size());
+  for (const auto& barrier : circuit.barriers) h.u64(barrier.before_op_index);
   h.u64(env_digest);
   // 影响规划的原始 options(0 默认值照常参与:不同声明 → 不同指纹)。
   h.u64(static_cast<std::uint64_t>(options.block_qubits));
@@ -73,6 +76,8 @@ std::uint64_t plan_structure_fingerprint(const ExecutionPlan& plan) {
   h.u64(plan.stage_decisions.size());
   for (const StageScheduleDecision& decision : plan.stage_decisions)
     digest_decision(h, decision);
+  h.u64(plan.source_indices.size());
+  for (auto index : plan.source_indices) h.u64(index);
   h.u64(plan.stages.size());
   for (const Stage& stage : plan.stages) {
     h.u64(stage.first_op);

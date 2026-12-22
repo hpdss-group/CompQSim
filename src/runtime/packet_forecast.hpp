@@ -5,6 +5,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "compression/error_control.hpp"
 #include "compression/native_template_wire.hpp"
@@ -19,6 +20,41 @@ struct Shape {
   bool real;
   bool constant = false;
   double log_mean = 0., log_variance = 0.;
+};
+
+// A computational-basis coordinate is a parity of the free variables
+// of the predicted support. Offsets change identities, not cardinality.
+struct SupportImage {
+  using Bits = std::uint64_t;
+  std::array<Bits, kMaxQubits> rows{};
+
+  Bits project(Bits mask) const {
+    Bits result = 0;
+    for (; mask; mask &= mask - 1) result ^= rows[__builtin_ctzll(mask)];
+    return result;
+  }
+
+  struct Basis {
+    std::array<Bits, 64> pivots{};
+    bool add(Bits row) {
+      while (row) {
+        auto& pivot = pivots[__builtin_ctzll(row)];
+        if (!pivot) {
+          pivot = row;
+          return true;
+        }
+        row ^= pivot;
+      }
+      return false;
+    }
+  };
+
+  unsigned dimensions(const std::vector<Bits>& masks) const {
+    Basis basis;
+    unsigned result = 0;
+    for (auto mask : masks) result += basis.add(project(mask));
+    return result;
+  }
 };
 
 // Columns are independent Pauli constraints on the ideal prefix, initially
@@ -117,6 +153,33 @@ class Support {
         if (g.params[0] != 0.) restrict_to_kernel(x_[a] ^ z_[a]);
         break;
     }
+  }
+
+  // Keep only diagonal constraints. Each dependent row of Z supplies
+  // one translation of the support. Transpose these translations once
+  // so that all candidate rank and node parities can share this result.
+  SupportImage image() const {
+    auto diagonal = *this;
+    for (unsigned q = 0; q < n_; ++q) diagonal.restrict_to_kernel(diagonal.x_[q]);
+    SupportImage result;
+    std::array<Bits, kMaxQubits> pivots{}, paths{};
+    for (unsigned q = 0; q < n_; ++q) {
+      auto row = diagonal.z_[q];
+      Bits path = Bits{1} << q;
+      while (row) {
+        const auto i = __builtin_ctzll(row);
+        if (!pivots[i]) {
+          pivots[i] = row;
+          paths[i] = path;
+          break;
+        }
+        row ^= pivots[i];
+        path ^= paths[i];
+      }
+      if (row) continue;
+      for (; path; path &= path - 1) result.rows[__builtin_ctzll(path)] |= Bits{1} << q;
+    }
+    return result;
   }
 
   // Number of varying coordinates after projecting out the selected bits.

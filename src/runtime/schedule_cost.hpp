@@ -208,6 +208,18 @@ inline std::uint64_t drop_high_bits(std::uint64_t x, unsigned count) noexcept {
   return x;
 }
 
+// Each row describes a parity of block-address bits. For an address to
+// stay put all row differences must vanish together. Swapping two slots,
+// for example, adds just one independent constraint, not two.
+inline unsigned difference_rank(const std::vector<std::uint64_t>& a,
+                                const std::vector<std::uint64_t>& b,
+                                std::size_t n) noexcept {
+  SupportImage::Basis basis;
+  unsigned rank = 0;
+  for (std::size_t i = 0; i < n; ++i) rank += basis.add(a[i] ^ b[i]);
+  return rank;
+}
+
 }  // namespace detail
 
 MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
@@ -223,7 +235,7 @@ MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
 
 // Placement-aware moved fractions between two stage schedules: when both
 // stages carry provable power-of-two rank-slot expressions (placement_bits
-// included), the fraction is exact (1 - 2^-d over differing slots, split
+// included), the fraction is exact (1 - 2^-d over independent changes, split
 // into node/local parts for homogeneous multi-node topologies); otherwise
 // it falls back to the analytic mask-based moved_fractions above.
 MovedFractions moved_fractions_for_schedules(
@@ -342,6 +354,9 @@ struct TrafficCache {
 Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
               const Options& options, unsigned ranks, TrafficCache& quotes,
               bool execution_price = false);
+
+double refine_candidate(const Circuit& circuit, ExecutionPlan& p, const NativePlanLimits& limits,
+                        const Options& options, unsigned ranks);
 
 // Check a selected layout without feeding handoff risk into the cut search.
 bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,

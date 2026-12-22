@@ -1,6 +1,7 @@
 #include "runtime/window_driver.hpp"
 #include "runtime/window_driver_internal.hpp"
 #include "runtime/window_costs.hpp"
+#include "runtime/window_admission.hpp"
 #include "state/orbit_alias_table.hpp"
 
 #include <algorithm>
@@ -335,7 +336,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const compression::RuntimeSwitches& switches,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
-                                       void* stage_capture_user) {
+                                      void* stage_capture_user, bool freshly_initialized) {
   validate_plan_for_execute(plan, state.layout(), options);
   // 运行时开关由 simulate 启动时从单一 env 捕获派生并透传:trace 路径在
   // 整个执行期间固定,各事件不再逐次 getenv(进程外修改 env 不影响在途
@@ -374,6 +375,28 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   // above requires one per stage; plan() binds the session topology there).
   const std::vector<pauli_orbit::StageScheduleDecision>& stage_decisions =
       plan.stage_decisions;
+
+  // Schedules are immutable across quality retries. Compile their coordinate
+  // changes once, without predicting packet lengths or allocating per-block
+  // maps. Eligibility depends only on common plan/options, never local data.
+  std::vector<std::optional<StageRoute>> routes;
+  if (R > 1 && native_codec &&
+      !admission_participates(options.window_host_budget_mb, options.host_memory_budget_mb,
+                              kContractChecks)) {
+    routes.resize(plan.stages.size());
+    for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+      if (i == 0 ? !freshly_initialized : stage_decisions[i - 1].trial_active) continue;
+      BlockGroupIterator target(plan.layout, plan.stages[i].inner);
+      if (i == 0) {
+        routes[i] = StageRoute::compile(current, target);
+      } else {
+        auto source = stage_decisions[i - 1].schedule;
+        source.shift = scheduler.policy() == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
+        routes[i] = StageRoute::compile(
+            StageDistribution(plan.layout, plan.stages[i - 1].inner, source), target);
+      }
+    }
+  }
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
@@ -423,7 +446,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // entries gate source retirement through SourceRetirement.
     std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
     StageAliasPlan alias_plan;
-    const bool alias_metadata_routed = mode != StageMode::kRaw && R > 1;
+    // An eligible input came from initialization or an alias-free stage.
+    // Use the old collective for every potentially dynamic owner relation.
+    const auto* route = !routes.empty() && routes[si] ? &*routes[si] : nullptr;
+    const bool alias_metadata_routed = !route && mode != StageMode::kRaw && R > 1;
     if (alias_metadata_routed) {
       const auto alias_table = build_alias_table(state, current, next_distribution);
       alias_plan = build_stage_alias_plan(alias_table, current, next_distribution, it,
@@ -491,7 +517,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                             scheduler, si, mode, plan.config.workspace, decision, nullptr,
                             alias_metadata_routed ? &alias_table_refs : nullptr,
                             alias_metadata_routed ? &alias_plan : nullptr,
-                            trace_path};
+                            trace_path, route};
     const auto packet_totals = run_window_pipeline(it, run_ctx);
 
     if constexpr (kContractChecks) {

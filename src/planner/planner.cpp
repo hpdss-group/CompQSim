@@ -332,7 +332,8 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
 
 ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
                    const PlanCost& objective, unsigned automatic_cap,
-                   const std::shared_ptr<const ClusterTopology>& topology) {
+                   const std::shared_ptr<const ClusterTopology>& topology,
+                   const std::vector<std::size_t>& explicit_ends) {
   if (ranks < 1) throw_invalid("plan ranks must be >= 1, got " + std::to_string(ranks));
   auto cfg = resolve_plan_config(options, circuit.num_qubits);
   const auto b = cfg.block_qubits;
@@ -378,7 +379,19 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
   // 封段后按最终 Inner 统一局部化——不得在扫描中途局部化,因为后续加入
   // 更小的 Inner 位会移动已有局部位号。
   auto& stages = out.stages;
-  if (objective) {
+  if (!explicit_ends.empty()) {
+    if (objective || explicit_ends.back() != circuit.ops.size())
+      throw_invalid("incomplete or ambiguous stage partition");
+    std::size_t begin = 0;
+    for (auto end : explicit_ends) {
+      if (end <= begin || end > circuit.ops.size()) throw_invalid("invalid stage boundary");
+      std::uint64_t mask = 0;
+      for (auto i = begin; i < end; ++i) mask |= inner_mask(circuit.ops[i], b);
+      if (b + bit_count(mask) > g) throw_invalid("stage exceeds working set width");
+      stages.push_back(materialize(circuit, b, {begin, end, mask}));
+      begin = end;
+    }
+  } else if (objective) {
     // A streamed plan may spend one extra pass on better balance.
     // A plan fitting in one pass also competes with sparse splits.
     double best = 0.;
@@ -390,7 +403,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
       const bool split = min_passes == 1;
       const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
       if (min_passes && !split && spans.size() > min_passes + 1) break;
-      ExecutionPlan probe{cfg, out.layout, {}, {}};
+      ExecutionPlan probe{cfg, out.layout, {}, {}, {}};
       unsigned peak = b;
       for (const auto& span : spans) {
         probe.stages.push_back(materialize(circuit, b, span));

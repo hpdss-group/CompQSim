@@ -211,16 +211,10 @@ MovedFractions moved_fractions_for_schedules(
       topology->homogeneous() && detail::is_power_of_two_u32(
                                        static_cast<unsigned>(topology->node_count)))
     node_slots = detail::floor_log2_u32(static_cast<unsigned>(topology->node_count));
-  unsigned d_node = 0, d_local = 0;
-  for (std::size_t j = 0; j < a.size(); ++j) {
-    if (a[j] == b[j]) continue;
-    if (j < node_slots)
-      ++d_node;
-    else
-      ++d_local;
-  }
+  const unsigned d_node = detail::difference_rank(a, b, node_slots);
+  const unsigned d_total = detail::difference_rank(a, b, a.size());
   const double inter = moved_from_differing(d_node);
-  const double total = moved_from_differing(d_node + d_local);
+  const double total = moved_from_differing(d_total);
   return {std::max(0., total - inter), inter};
 }
 

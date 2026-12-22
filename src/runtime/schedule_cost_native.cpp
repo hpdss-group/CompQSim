@@ -1,4 +1,6 @@
 #include "runtime/schedule_cost.hpp"
+#include "runtime/placement_search.hpp"
+#include "runtime/window_forecast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +19,8 @@ namespace compqsim::schedule_cost {
 enum class Quote { Search, Execution, FinalHandoff };
 
 static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
-                     const Options& options, unsigned ranks, TrafficCache& quotes, Quote use) {
+                     const Options& options, unsigned ranks, TrafficCache& quotes, Quote use,
+                     std::vector<PlacementLoad>* placement = nullptr) {
   const auto masks = quotes.stage_masks(circuit, p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
@@ -117,11 +120,20 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const bool cross_group = decision.schedule.pair;
     const auto flip = cross_group ? masks[i].flip & outer : 0;
     double active = groups;
+    PlacementLoad load;
+    load.active_groups = all_groups;
     Support stage_support(p.layout.num_qubits);
     if (!raw) {
       const auto hidden = inner | ((std::uint64_t{1} << b) - 1);
       stage_support = quotes.support_at(circuit, s.first_op);
-      active = std::ceil(std::ldexp(1., stage_support.projected_bits(hidden)) * share);
+      load.active_groups = std::ldexp(1., stage_support.projected_bits(hidden));
+      active = std::ceil(load.active_groups * share);
+      // During detailed scoring use the affine image of the actual rank
+      // coordinates. Equal group counts do not imply equal useful work.
+      if (placement || (use != Quote::Search && ranks > 1 && active < groups)) {
+        load.image = stage_support.image();
+        active = busiest_rank(decision.schedule, load, owner_bits(p, i, decision.schedule));
+      }
       if (s.last_op - s.first_op <= (s.last_op % TrafficCache::kSupportStride)) {
         for (auto j = s.first_op; j < s.last_op; ++j) stage_support.apply(circuit.ops[j]);
       } else {
@@ -171,6 +183,17 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     if (groups > 1.) tail = std::max(tail, batches * store);
     const bool contiguous = !raw && !paired && !real && !sparse && !constant &&
                             shape.block_bits == p.layout.num_qubits - b;
+    if (placement) {
+      load.group_work = (reload_passes + store) * batches + gate + 2.;
+      load.input_units = ((previous_payload[0] + previous_payload[1]) * .5 + headers) /
+                         ranks / kUnitBytes;
+      load.work = {0., reload_passes * batches, gate, store * batches};
+      load.workspace_priced = !raw && !options.host_memory_budget_mb &&
+                              !options.window_host_budget_mb;
+      load.headers = headers / kUnitBytes;
+      for (unsigned k = 0; k < 2; ++k) load.payload[k] = previous_payload[k] / kUnitBytes;
+      placement->push_back(load);
+    }
     double serial = 0.;
     for (unsigned m = 0; m < count; ++m) {
       auto& path = paths[m];
@@ -183,6 +206,7 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       // below via moved_fractions_for_schedules.
       const double work = active / run * pipeline_cost(
           run, reload_passes * batches, gate, store * batches, path.direct && moved_total == 0.);
+      if (placement) placement->back().aggregate[m] = work;
       path.cost.work += groups + 2. * active + groups * batches + work;
       if (m == 0) serial = work;
       else if (use == Quote::FinalHandoff)
@@ -205,6 +229,8 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
                                                   packet.temporary);
         path.cost.movement[k] += spill / kUnitBytes;
         path.cost.exchange[k] += exchange / kUnitBytes;
+        if (placement)
+          placement->back().aggregate[m] += .5 * kTransferPassesPerUnit * exchange / kUnitBytes;
         path.cost.remote[k] += moved.inter * (previous_payload[k] + headers) / ranks / kUnitBytes;
         if (m && !k) path.direct = contiguous && path.pool[k].on_host == 0.;
       }
@@ -233,6 +259,34 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
               const Options& options, unsigned ranks, TrafficCache& quotes, bool execution_price) {
   return evaluate(circuit, p, limits, options, ranks, quotes,
                   execution_price ? Quote::Execution : Quote::Search);
+}
+
+double refine_candidate(const Circuit& circuit, ExecutionPlan& p, const NativePlanLimits& limits,
+                        const Options& options, unsigned ranks) {
+  std::vector<PlacementLoad> loads;
+  loads.reserve(p.stages.size());
+  TrafficCache quotes;
+  const auto before = evaluate(circuit, p, limits, options, ranks, quotes, Quote::Execution, &loads);
+  if (!std::isfinite(price(before)) || loads.size() != p.stages.size()) return price(before);
+  auto proposed = placement_path(p, loads, limits);
+  const auto original_score = refine_windows(p, loads, limits, before);
+  if (proposed.empty()) return original_score;
+  auto original = p.stage_decisions;
+  for (std::size_t i = 0; i < proposed.size(); ++i)
+    p.stage_decisions[i].schedule = std::move(proposed[i]);
+  loads.clear();
+  const auto after = evaluate(circuit, p, limits, options, ranks, quotes, Quote::Execution, &loads);
+  const auto score = refine_windows(p, loads, limits, after);
+  const bool cheaper = price(after) < .98 * price(before) ||
+                       (score < .98 * original_score && price(after) <= price(before));
+  if (cheaper &&
+      after.movement[1] <= before.movement[1] && after.remote[1] <= before.remote[1]) {
+    p.config.workspace = after.execution_workspace();
+    p.config.codec_batch_cap = after.codec_batch_cap;
+    return score;
+  }
+  p.stage_decisions = std::move(original);
+  return original_score;
 }
 
 bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,

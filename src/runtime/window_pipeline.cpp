@@ -323,7 +323,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           state.layout(), current.iterator().inner(), current.schedule(), it.inner(),
           decision.schedule, state.shard_size(), session_topology_value.get());
   std::optional<StageLocalIndex> local_index;
-  if (state.shard_size() > 1 || controlled) {
+  if (!run.route && (state.shard_size() > 1 || controlled)) {
     local_index.emplace(StageLocalIndex::build(
         it, decision.schedule, state, controlled ? alias_table : nullptr));
   }
@@ -437,6 +437,47 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       return inputs;
     };
 
+    auto input_flow = [&](const WindowSchedule& w) {
+      if (!run.route)
+        return plan_input_flow(it, w, current, state, bpg, me, registry, local_ptr, alias_plan);
+      WindowFlow flow;
+      if (no_wire_traffic) return flow;
+      // The prefix contains at most one group per destination. Each of its
+      // ordinary inputs has a single, layout-defined last reader.
+      for (std::uint64_t i = 0; i < w.group_count(); ++i) {
+        const auto g = w.group_at(i);
+        const int dst = w.executor_at(i);
+        if (dst == me) {
+          run.route->for_sources(g, [&](int src, std::uint64_t count) {
+            if (src == me) return;
+            flow.expected_arrivals += count;
+          });
+        } else {
+          communication::OutboundBlocks out;
+          out.dst = dst;
+          run.route->for_slots(g, me, [&](std::uint64_t slot) {
+            const auto id = it.block_id(g, slot);
+            out.blocks.push_back(&state.read_held(id));
+            flow.sent_ids.push_back(id);
+          });
+          if (!out.blocks.empty()) flow.outbound.push_back(std::move(out));
+        }
+      }
+      return flow;
+    };
+    const auto start_input = [&](WindowFlow& flow) {
+      if (no_wire_traffic) {
+        if constexpr (kContractChecks) {
+          if (!flow.outbound.empty() || flow.expected_arrivals != 0)
+            throw_protocol("residency-proven window unexpectedly has wire traffic");
+        }
+        return communication::ExchangeOperation::completed();
+      }
+      auto op = exchange.begin(std::move(flow.outbound));
+      if constexpr (kProfiling) stats.comm_rounds++;
+      return op;
+    };
+
     std::size_t cached_released = 0;
     while (cursor < group_count) {
       // ---- 准入 + 输入交换(预取命中或现在提交)----
@@ -448,20 +489,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         return transient_footprints(it, w, current, state, bpg, block_bytes, me, registry,
                                     local_ptr, alias_plan);
       };
-      const auto check_no_wire = [&](const WindowFlow& f) {
-        if constexpr (kContractChecks) {
-          if (!f.outbound.empty() || f.expected_arrivals != 0)
-            throw_protocol("residency-proven window unexpectedly has wire traffic");
-        }
-      };
       if (prefetch.adopt_inflight(window, flow, input_op)) {
         // 上一轮已准入并提交的下一窗口:沿原完成点收尾。其瞬态足迹已在
         // 提交时按登记快照算好(见 prepare_window),直接沿用。
         current_footprints = std::move(prefetch.footprints);
       } else {
         window = admit_or_throw(cursor);
-        flow = plan_input_flow(it, window, current, state, bpg, me, registry, local_ptr,
-                               alias_plan);
+        flow = input_flow(window);
         // Price this window's transient footprint against the registry as it
         // was BEFORE this window's first-touch keys are registered;
         // otherwise its own owner transfers would hit the registry and be
@@ -470,13 +504,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           current_footprints = footprints_of(window);
         for (const auto& key : flow.delivered_owner_keys)
           delivered_storage.insert(key);
-        if (no_wire_traffic) {
-          check_no_wire(flow);
-          input_op.emplace(communication::ExchangeOperation::completed());
-        } else {
-          input_op.emplace(exchange.begin(std::move(flow.outbound)));
-          if constexpr (kProfiling) stats.comm_rounds++;
-        }
+        input_op.emplace(start_input(flow));
       }
       WindowInputs inputs;
       std::optional<GroupOperation> group_op;
@@ -514,19 +542,12 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           if (prefetch.state != PrefetchController::State::kIdle)
             throw_protocol("prefetch submit while previous prefetch is not idle");
           prefetch.window = next_res.window;
-          prefetch.flow = plan_input_flow(it, prefetch.window, current, state, bpg, me,
-                                          registry, local_ptr, alias_plan);
+          prefetch.flow = input_flow(prefetch.window);
           if (window_budget != 0 || kContractChecks)
             prefetch.footprints = footprints_of(prefetch.window);
           for (const auto& key : prefetch.flow.delivered_owner_keys)
             delivered_storage.insert(key);
-          if (no_wire_traffic) {
-            check_no_wire(prefetch.flow);
-            prefetch.op.emplace(communication::ExchangeOperation::completed());
-          } else {
-            prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
-            if constexpr (kProfiling) stats.comm_rounds++;
-          }
+          prefetch.op.emplace(start_input(prefetch.flow));
           prefetch.state = PrefetchController::State::kExchangeInFlight;
           // C4/C5:不再提前阻塞 receive;后继接管由编码批次安全点的
           // 提供器有界 poll 驱动(poll()==true ⇒ complete() 纯本地)。
@@ -610,6 +631,14 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       // producer fence and the completed exchange cover all packet readers.
       // SourceRetirement still holds owners needed by later aliases.
       const auto retire_inputs = [&] {
+        if (run.route) {
+          for (auto id : flow.sent_ids) source_retirement->consume(id);
+          if (local_group)
+            run.route->for_slots(*local_group, me, [&](std::uint64_t slot) {
+              source_retirement->consume(it.block_id(*local_group, slot));
+            });
+          return;
+        }
         if (local_ptr != nullptr) {
           // Retire set = held ∪ retire_extra (disjoint, each id once).
           // Consume is order-independent across the two segments:

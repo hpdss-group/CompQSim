@@ -102,6 +102,8 @@ set(COMPQSIM_CORE_SOURCES
   src/planner/plan_validation.cpp
   src/planner/product_prior.cpp
   src/planner/planner.cpp
+  src/planner/layer_schedule.cpp
+  src/planner/stage_beam.cpp
   src/runtime/device_binding.cpp
   src/runtime/plan_digest.cpp
   src/runtime/runtime.cpp
@@ -109,6 +111,9 @@ set(COMPQSIM_CORE_SOURCES
   src/runtime/source_retirement.cpp
   src/runtime/window_costs.cpp
   src/runtime/schedule_cost.cpp
+  src/runtime/placement_search.cpp
+  src/runtime/window_forecast.cpp
+  src/runtime/stage_route.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
   list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp
@@ -475,6 +480,10 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/product_prior_tests.cpp
+    tests/unit/layer_schedule_tests.cpp
+    tests/unit/beam_tests.cpp
+    tests/unit/stage_route_tests.cpp
+    tests/unit/window_forecast_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
     tests/unit/source_retirement_tests.cpp

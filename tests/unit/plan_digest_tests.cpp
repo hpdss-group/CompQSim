@@ -61,6 +61,25 @@ TEST_CASE("fnv1a hashes integers in little-endian byte order", "[plan][digest]")
   CHECK(neg_zero.state == pos_zero.state);
 }
 
+TEST_CASE("Ranks must agree on ordering fences and the chosen gate permutation",
+          "[plan][digest][planner]") {
+  auto circuit = CircuitBuilder(24).h(0).h(1).h(2).build();
+  const Options options;
+  const auto digest = [&] { return compqsim::input_fingerprint(circuit, options, 0, false); };
+  const auto original = digest();
+  circuit.barriers.push_back({1, {0, 1, 2}});
+  const auto first = digest();
+  CHECK(first != original);
+  circuit.barriers.front().before_op_index = 2;
+  CHECK(digest() != first);
+
+  auto p = compqsim::plan(circuit, options, 2);
+  p.source_indices = {0, 1, 2};
+  const auto identity = compqsim::plan_structure_fingerprint(p);
+  p.source_indices = {1, 0, 2};
+  CHECK(compqsim::plan_structure_fingerprint(p) != identity);
+}
+
 TEST_CASE("Ranks must agree on the selected workspace policy", "[plan][digest][planner]") {
   const auto circuit = CircuitBuilder(24).h(0).build();
   const Options options;

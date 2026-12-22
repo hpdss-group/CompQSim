@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/options.hpp"
@@ -34,11 +35,14 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 // fits every gate's mixing width; otherwise the smallest gate-feasible width
 // is used. An explicit Options::group_qubits is never modified.
 // Callers may supply a rank-invariant cost and a shared automatic width cap.
+// An explicit partition uses exclusive end positions and the very same
+// capacity, localization, placement and validation as a searched partition.
 // Barrier references are assigned only after choosing the final partition.
 using PlanCost = std::function<double(const ExecutionPlan&)>;
 ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
                    const PlanCost& objective = {}, unsigned automatic_cap = 0,
-                   const std::shared_ptr<const ClusterTopology>& topology = nullptr);
+                   const std::shared_ptr<const ClusterTopology>& topology = nullptr,
+                   const std::vector<std::size_t>& explicit_ends = {});
 
 // 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
 // (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与

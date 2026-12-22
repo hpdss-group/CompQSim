@@ -767,6 +767,70 @@ TEST_CASE("Unaffordable cuts do not prune admissible multi-stage plans", "[plann
 }
 
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Repacking at the rank limit restores orbit pairs after a layer rewrite",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  constexpr int ranks = 8;
+  CircuitBuilder cb(27);
+  for (unsigned layer = 0; layer < 3; ++layer) {
+    for (unsigned q = 0; q < 27; ++q) {
+      if (layer == 0) {
+        cb.h(q);
+      } else {
+        cb.rx(.31, q);
+      }
+      if (q >= 4) cb.cnot(q - 4, q).rz(.2, q).cnot(q - 4, q);
+    }
+  }
+  for (unsigned q = 0; q < 27; ++q) cb.rx(.44, q);
+  const auto c = cb.build();
+  Options o;
+  o.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+  compqsim::NativePlanLimits limits{60ull << 30, 32, 16};
+  using compqsim::ClusterTopology;
+  limits.topology = std::make_shared<ClusterTopology>(
+      ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
+  std::optional<Circuit> rewritten;
+  auto before = select_native_layout(c, o, ranks, limits, rewritten);
+  consider_layers(c, o, ranks, limits, before, rewritten);
+  REQUIRE(rewritten.has_value());
+  REQUIRE(compqsim::workspace_shape(before).qubits == 24);
+  REQUIRE(before.config.alias_mode == compqsim::AliasMode::kOff);
+
+  SECTION("Automatic search can pair groups without starving any rank") {
+    std::optional<Circuit> replacement;
+    auto after = select_native(c, o, ranks, limits, replacement);
+    REQUIRE(replacement.has_value());
+    validate_plan_against_circuit(*replacement, after);
+    CHECK(compqsim::workspace_shape(after).qubits == 23);
+    CHECK(after.stages.size() <= before.stages.size() + 1);
+    CHECK(after.config.alias_mode == compqsim::AliasMode::kFull);
+    unsigned paired = 0;
+    for (const auto& d : after.stage_decisions) {
+      if (!d.schedule.pair) continue;
+      ++paired;
+      CHECK(d.trial_active);
+      CHECK(d.schedule.pairs() >= ranks);
+    }
+    CHECK(paired > 0);
+    TrafficCache base, trial;
+    const auto prev = estimate(*rewritten, before, limits, o, ranks, base, true);
+    const auto next = estimate(*replacement, after, limits, o, ranks, trial, true);
+    CHECK(next.remote[0] + 1. <= prev.remote[0]);
+    CHECK(next.remote[1] <= prev.remote[1]);
+  }
+  SECTION("Explicit width disables the same repack opportunity") {
+    auto keep = before;
+    o.group_qubits = 24;
+    consider_pairable_width(c, o, ranks, limits, keep, rewritten);
+    CHECK(compqsim::workspace_shape(keep).qubits == 24);
+    CHECK(keep.config.alias_mode == before.config.alias_mode);
+    CHECK(keep.source_indices == before.source_indices);
+    REQUIRE(rewritten.has_value());
+    validate_plan_against_circuit(*rewritten, keep);
+  }
+}
+
 TEST_CASE("Final native cut only uses a second bank for sustained overlap",
           "[planner][workspace-choice]") {
   using compqsim::WorkspaceMode;

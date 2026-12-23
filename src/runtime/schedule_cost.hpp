@@ -238,21 +238,40 @@ struct TrafficKey {
   }
 };
 
+// 绑定单一不可变 Circuit 实例的分析期缓存:
+// - 寿命严格限定在所绑定 Circuit 的不可变分析期内,禁止默认构造、临时电路绑定、拷贝或移动;
+// - 同一电路的不同切分复用 mask_checkpoints / support_checkpoints 与 quotes;
+// - 电路化简或重排后必须为新电路构造独立的 TrafficCache。
 struct TrafficCache {
   static constexpr std::size_t kMaskStride = 64;
   static constexpr std::size_t kSupportStride = 32;
 
+  explicit TrafficCache(const Circuit& circuit) noexcept : circuit_(&circuit) {}
+  TrafficCache(const Circuit&&) = delete;
+  TrafficCache(const TrafficCache&) = delete;
+  TrafficCache& operator=(const TrafficCache&) = delete;
+  TrafficCache(TrafficCache&&) = delete;
+  TrafficCache& operator=(TrafficCache&&) = delete;
+
   mutable std::map<TrafficKey, double> quotes;
-  mutable const GateOp* ops_ptr = nullptr;
-  mutable std::size_t op_count = 0;
-  mutable std::size_t num_qubits = 0;
   mutable std::vector<pauli_orbit::Mask> mask_checkpoints;
   mutable std::vector<Support> support_checkpoints;
 
+  const Circuit& bound_circuit() const noexcept { return *circuit_; }
+  bool bound_to(const Circuit& circuit) const noexcept { return circuit_ == &circuit; }
+
+  void assert_bound(const Circuit& circuit) const {
+    if (circuit_ != &circuit) {
+      throw std::logic_error(
+          "TrafficCache used with a Circuit different from the one it is bound to");
+    }
+  }
+
   void ensure_masks(const Circuit& circuit) const {
-    if (same_trace(circuit) && !mask_checkpoints.empty()) return;
-    if (!same_trace(circuit)) reset_trace(circuit);
-    mask_checkpoints.clear();
+    assert_bound(circuit);
+    if (!mask_checkpoints.empty()) return;
+    const std::size_t op_count = circuit.ops.size();
+    const std::size_t num_qubits = circuit.num_qubits;
     mask_checkpoints.reserve(op_count / kMaskStride + 1);
     const std::uint64_t all_bits = num_qubits == 64 ? ~std::uint64_t{0}
                                                     : (std::uint64_t{1} << num_qubits) - 1;
@@ -266,9 +285,10 @@ struct TrafficCache {
   }
 
   void ensure_supports(const Circuit& circuit) const {
-    if (same_trace(circuit) && !support_checkpoints.empty()) return;
-    if (!same_trace(circuit)) reset_trace(circuit);
-    support_checkpoints.clear();
+    assert_bound(circuit);
+    if (!support_checkpoints.empty()) return;
+    const std::size_t op_count = circuit.ops.size();
+    const std::size_t num_qubits = circuit.num_qubits;
     support_checkpoints.reserve(op_count / kSupportStride + 1);
     Support support(static_cast<unsigned>(num_qubits));
     support_checkpoints.push_back(support);
@@ -300,7 +320,8 @@ struct TrafficCache {
   }
 
   std::vector<pauli_orbit::Mask> stage_masks(const Circuit& circuit,
-                                             const ExecutionPlan& plan) {
+                                             const ExecutionPlan& plan) const {
+    assert_bound(circuit);
     if (!circuit.num_qubits || circuit.num_qubits > kMaxQubits ||
         circuit.num_qubits != plan.layout.num_qubits)
       throw std::invalid_argument(
@@ -319,19 +340,7 @@ struct TrafficCache {
   }
 
  private:
-  bool same_trace(const Circuit& circuit) const noexcept {
-    return ops_ptr == circuit.ops.data() && op_count == circuit.ops.size() &&
-           num_qubits == circuit.num_qubits;
-  }
-
-  void reset_trace(const Circuit& circuit) const {
-    quotes.clear();
-    mask_checkpoints.clear();
-    support_checkpoints.clear();
-    ops_ptr = circuit.ops.data();
-    op_count = circuit.ops.size();
-    num_qubits = circuit.num_qubits;
-  }
+  const Circuit* circuit_;
 };
 // The single pricing path: every caller prices the plan it will actually
 // execute (workspace/bank admission included), so search and final

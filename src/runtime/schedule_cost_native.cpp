@@ -23,6 +23,7 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
                      const Options& options, unsigned ranks, TrafficCache& quotes, Quote use,
                      std::vector<PlacementLoad>* placement = nullptr) {
 
+  quotes.assert_bound(circuit);
   const auto masks = quotes.stage_masks(circuit, p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
@@ -267,7 +268,7 @@ double refine_candidate(const Circuit& circuit, ExecutionPlan& p, const NativePl
                         const Options& options, unsigned ranks) {
   std::vector<PlacementLoad> loads;
   loads.reserve(p.stages.size());
-  TrafficCache quotes;
+  TrafficCache quotes(circuit);
   const auto before = evaluate(circuit, p, limits, options, ranks, quotes, Quote::Execution, &loads);
   if (!std::isfinite(price(before)) || loads.size() != p.stages.size()) return price(before);
   auto proposed = placement_path(p, loads, limits);
@@ -294,7 +295,7 @@ double refine_candidate(const Circuit& circuit, ExecutionPlan& p, const NativePl
 bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
                             const NativePlanLimits& limits, const Options& options,
                             unsigned ranks) {
-  TrafficCache quotes;
+  TrafficCache quotes(circuit);
   return evaluate(circuit, plan, limits, options, ranks, quotes,
                   Quote::FinalHandoff).execution_workspace() == WorkspaceMode::kPipeline;
 }
@@ -302,6 +303,7 @@ bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
 ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& base,
                                        const NativePlanLimits& limits, const Options& options,
                                        unsigned ranks, TrafficCache& quotes) {
+  quotes.assert_bound(circuit);
   if (base.stages.empty()) return base;
   const bool lossy = options.codec == "native" && options.fidelity_error_budget > 0.0;
   const auto select_off = [&] {
@@ -355,7 +357,7 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
 
 ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits) {
-  TrafficCache quotes;
+  TrafficCache quotes(circuit);
   const auto score = [&](const ExecutionPlan& p) {
     return p.stages.empty()
                ? 0.
@@ -443,7 +445,7 @@ void consider_wide_blocks(const Circuit& active, const Options& options, int ran
   if (ranks > 1 && !std::isfinite(refine_candidate(active, trial, wide, probe, ranks))) return;
   if (scratch_units(trial) > scratch_units(best)) return;
 
-  TrafficCache current_cache, trial_cache;
+  TrafficCache current_cache(active), trial_cache(active);
   const auto before = estimate(active, best, limits, options, ranks, current_cache, true);
   const auto after = estimate(active, trial, wide, probe, ranks, trial_cache, true);
   if (!std::isfinite(price(before)) || !std::isfinite(price(after)) ||
@@ -467,7 +469,7 @@ struct TouchScore {
 TouchScore touch_score(const Circuit& circuit, const ExecutionPlan& p,
                        const NativePlanLimits& limits, const Options& options, unsigned ranks) {
   TouchScore result;
-  TrafficCache cache;
+  TrafficCache cache(circuit);
   std::vector<PlacementLoad> loads;
   result.cost = evaluate(circuit, p, limits, options, ranks, cache, Quote::Execution, &loads);
   result.score = price_with_scratch(result.cost, p);

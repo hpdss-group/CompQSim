@@ -99,10 +99,10 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
                                    std::optional<Circuit>& replacement) {
   auto best = select(circuit, options, ranks, limits);
   if (!automatic_layout(options) || best.stages.empty()) return best;
-  TrafficCache circuit_cache;
+  TrafficCache circuit_cache(circuit);
   const auto quote = [&](const Circuit& c, const ExecutionPlan& p) {
     if (&c == &circuit) return estimate(c, p, limits, options, ranks, circuit_cache, true);
-    TrafficCache alt_cache;
+    TrafficCache alt_cache(c);
     return estimate(c, p, limits, options, ranks, alt_cache, true);
   };
   // A full state may fit and still lose to streaming: peak scratch is
@@ -164,7 +164,7 @@ inline std::optional<PricedPlan> price_order(const Circuit& circuit, const Optio
                                              int ranks, const NativePlanLimits& limits,
                                              unsigned width, const std::vector<std::size_t>& ends) {
   auto trial = plan(circuit, options, ranks, {}, width, limits.topology, ends);
-  TrafficCache cache;
+  TrafficCache cache(circuit);
   trial = select_alias_mode(circuit, trial, limits, options, ranks, cache);
   const auto cost = estimate(circuit, trial, limits, options, ranks, cache, true);
   if (!std::isfinite(price(cost))) return std::nullopt;
@@ -199,7 +199,7 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
   std::vector<Candidate> finalists;
   const bool detail = ranks > 1 && schedule_cost::detail::is_power_of_two_u32(ranks);
   const auto& original = replacement ? *replacement : circuit;
-  TrafficCache base_quotes;
+  TrafficCache base_quotes(original);
   const auto baseline_cost = estimate(original, best, limits, options, ranks, base_quotes, true);
   const double baseline = price_with_scratch(baseline_cost, best);
   const std::size_t capacity = detail ? 3 : 1;
@@ -343,7 +343,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   const unsigned b = best.layout.block_qubits;
   if (peak <= b + 1 || peak + detail::ceil_log2_u32(ranks) != circuit.num_qubits) return;
   const auto& current = replacement ? *replacement : circuit;
-  TrafficCache quotes;
+  TrafficCache quotes(current);
   const auto masks = quotes.stage_masks(current, best);
   bool blocked = false;
   for (std::size_t i = 0; i < best.stages.size(); ++i) {
@@ -362,7 +362,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   if (!std::isfinite(price(prev)) || prev.remote[0] <= 1.) return;
   auto& c = order->circuit;
   auto trial = plan(c, options, ranks, {}, peak - 1, limits.topology, order->ends);
-  TrafficCache cache;
+  TrafficCache cache(c);
   trial.config.alias_mode = AliasMode::kFull;
   trial.stage_decisions = pauli_orbit::build_stage_decisions(
       trial, cache.stage_masks(c, trial), ranks, ExecutorPolicy::kRoundRobin,
@@ -430,7 +430,7 @@ inline void consider_balanced_cut(const Circuit& circuit, const Options& options
   const auto& current = replacement ? *replacement : circuit;
   if (16. * active_state_passes(current, best) <= best.stages.size()) return;
 
-  TrafficCache cache;
+  TrafficCache cache(current);
   const auto base = estimate(current, best, limits, options, ranks, cache, true);
   const double baseline = price_with_scratch(base, best);
   double minimum = baseline;
@@ -447,7 +447,7 @@ inline void consider_balanced_cut(const Circuit& circuit, const Options& options
     auto& next = priced->cost;
     if (ranks > 1) {
       if (!std::isfinite(refine_candidate(c, p, limits, options, ranks))) continue;
-      TrafficCache quotes;
+      TrafficCache quotes(c);
       next = estimate(c, p, limits, options, ranks, quotes, true);
     }
     const auto value = price_with_scratch(next, p);

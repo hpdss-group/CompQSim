@@ -805,7 +805,7 @@ TEST_CASE("Repacking at the rank limit restores orbit pairs after a layer rewrit
       CHECK(d.schedule.pairs() >= ranks);
     }
     CHECK(paired > 0);
-    TrafficCache base, trial;
+    TrafficCache base(*rewritten), trial(*replacement);
     const auto prev = estimate(*rewritten, before, limits, o, ranks, base, true);
     const auto next = estimate(*replacement, after, limits, o, ranks, trial, true);
     CHECK(next.remote[0] + 1. <= prev.remote[0]);
@@ -917,7 +917,7 @@ TEST_CASE("Tight scratch and exact persistence use one shared scheduling decisio
   CHECK(forced.config.workspace == compqsim::WorkspaceMode::kSingle);
   o.fidelity_error_budget = 1e-14;
   const auto p = plan(circuit, o, 1);
-  compqsim::schedule_cost::TrafficCache quotes;
+  compqsim::schedule_cost::TrafficCache quotes(circuit);
   const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
   const auto cost = compqsim::schedule_cost::estimate(circuit, p, {bank, 0}, o, 1, quotes);
   CHECK(cost.workspace == compqsim::WorkspaceMode::kSingle);
@@ -969,7 +969,7 @@ TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active g
   for (unsigned ranks : {1u, 2u, 3u}) {
     const auto p = plan(circuit, options, ranks);
     const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
-    compqsim::schedule_cost::TrafficCache quotes;
+    compqsim::schedule_cost::TrafficCache quotes(circuit);
     const auto estimate = [&](std::uint64_t room) {
       return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes);
     };
@@ -1310,7 +1310,7 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
   CHECK(p.stages[1].last_op == 633);
   CHECK(p.stages[2].inner == std::vector<std::uint32_t>({4}));
 
-  TrafficCache quotes;
+  TrafficCache quotes(circuit);
   const auto cached_masks = quotes.stage_masks(circuit, p);
   const auto reference_masks = compqsim::pauli_orbit::stage_masks(circuit, p);
   REQUIRE(cached_masks.size() == reference_masks.size());
@@ -1370,9 +1370,9 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
   const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
   const auto shared_a = estimate(circuit, p, limits, estimate_options, 1, quotes);
   const auto shared_b = estimate(circuit, plan_b, limits, estimate_options, 1, quotes);
-  TrafficCache fresh_a_quotes;
+  TrafficCache fresh_a_quotes(circuit);
   const auto fresh_a = estimate(circuit, p, limits, estimate_options, 1, fresh_a_quotes);
-  TrafficCache fresh_b_quotes;
+  TrafficCache fresh_b_quotes(circuit);
   const auto fresh_b = estimate(circuit, plan_b, limits, estimate_options, 1, fresh_b_quotes);
 
   const auto check_same = [](const Cost& actual, const Cost& expected) {
@@ -1565,10 +1565,10 @@ TEST_CASE("hierarchical topology charges less exchange when the top node bit is 
     return p;
   };
 
-  compqsim::schedule_cost::TrafficCache quotes_invariant;
+  compqsim::schedule_cost::TrafficCache quotes_invariant(circuit);
   const auto invariant = compqsim::schedule_cost::estimate(
       circuit, make_plan({3}), limits, options, 8, quotes_invariant);
-  compqsim::schedule_cost::TrafficCache quotes_migrating;
+  compqsim::schedule_cost::TrafficCache quotes_migrating(circuit);
   const auto migrating = compqsim::schedule_cost::estimate(
       circuit, make_plan({7}), limits, options, 8, quotes_migrating);
 
@@ -1891,7 +1891,7 @@ TEST_CASE("first-touch planning narrows the last stage of a paired ring",
   CHECK(best.stages.back().inner.size() < base.stages.back().inner.size());
   CHECK(best.source_indices == base.source_indices);
   CHECK(compqsim::test::circuits_exactly_equal(*prior, *revised));
-  TrafficCache prev_cache, next_cache;
+  TrafficCache prev_cache(*prior), next_cache(*revised);
   const auto prev = estimate(*prior, base, limits, opts, ranks, prev_cache, true);
   const auto now = estimate(*revised, best, limits, opts, ranks, next_cache, true);
   CHECK(now.remote[1] <= prev.remote[1]);
@@ -2022,7 +2022,7 @@ TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
   CHECK(peak_width(auto_2n) < peak_width(forced_2n));
   CHECK(auto_2n.stages.size() > forced_2n.stages.size());
   {
-    TrafficCache q_cur, q_alt;
+    TrafficCache q_cur(circuit), q_alt(circuit);
     const auto cur_cost = estimate(circuit, forced_2n, limits_2n, opts, 16, q_cur);
     const auto alt_cost = estimate(circuit, auto_2n, limits_2n, opts, 16, q_alt);
     CHECK(price(alt_cost) < price(cur_cost));
@@ -2034,7 +2034,7 @@ TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
   const auto auto_1n = select(circuit, opts, 16, limits_1n);
   REQUIRE_FALSE(auto_1n.stages.empty());
   {
-    TrafficCache q_f1, q_a1;
+    TrafficCache q_f1(circuit), q_a1(circuit);
     const auto f1_cost = estimate(circuit, forced_1n, limits_1n, opts, 16, q_f1);
     const auto a1_cost = estimate(circuit, auto_1n, limits_1n, opts, 16, q_a1);
     CHECK(price(a1_cost) <= price(f1_cost) + 1e-6);
@@ -2246,4 +2246,81 @@ TEST_CASE("Balanced cuts must earn their extra stage without shifting work to th
   next = base;
   next.gate_passes = 1.;
   CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
+}
+
+TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild",
+          "[planner][traffic-cache-lifecycle]") {
+  using namespace compqsim::schedule_cost;
+  static_assert(!std::is_default_constructible_v<TrafficCache>);
+  static_assert(!std::is_constructible_v<TrafficCache, compqsim::Circuit&&>);
+  static_assert(!std::is_copy_constructible_v<TrafficCache>);
+  static_assert(!std::is_copy_assignable_v<TrafficCache>);
+  static_assert(!std::is_move_constructible_v<TrafficCache>);
+  static_assert(!std::is_move_assignable_v<TrafficCache>);
+
+  compqsim::CircuitBuilder b1(8);
+  for (std::uint32_t q = 0; q < 8; ++q) b1.h(q);
+  for (int r = 0; r < 12; ++r) {
+    for (std::uint32_t q = 0; q + 1 < 8; ++q) b1.cnot(q, q + 1);
+    b1.rx(0.25, static_cast<std::uint32_t>(r % 8));
+  }
+  const compqsim::Circuit c1 = b1.build();
+  const compqsim::Circuit c2 = c1;  // 独立实例(即使门序列等价也不允许跨实例混用)
+
+  compqsim::Options opt;
+  opt.block_qubits = 4;
+  opt.group_qubits = 6;
+  const auto p_a = compqsim::plan(c1, opt, 2);
+  opt.group_qubits = 5;
+  const auto p_b = compqsim::plan(c1, opt, 2);
+
+  // 同一不可变电路的不同切分复用 mask_checkpoints / support_checkpoints。
+  TrafficCache cache(c1);
+  CHECK(cache.bound_to(c1));
+  CHECK_FALSE(cache.bound_to(c2));
+  const auto masks_a = cache.stage_masks(c1, p_a);
+  const auto sup_mid = cache.support_at(c1, c1.ops.size() / 2);
+  const std::size_t mask_cps = cache.mask_checkpoints.size();
+  const std::size_t sup_cps = cache.support_checkpoints.size();
+  REQUIRE(mask_cps > 1);
+  REQUIRE(sup_cps > 1);
+  const auto* mask_data = cache.mask_checkpoints.data();
+  const auto* sup_data = cache.support_checkpoints.data();
+
+  const auto masks_b = cache.stage_masks(c1, p_b);
+  (void)cache.support_at(c1, c1.ops.size());
+  CHECK(cache.mask_checkpoints.size() == mask_cps);
+  CHECK(cache.support_checkpoints.size() == sup_cps);
+  CHECK(cache.mask_checkpoints.data() == mask_data);
+  CHECK(cache.support_checkpoints.data() == sup_data);
+
+  // 跨电路实例混用必须快速失败(禁止静默 reset 掩盖生命周期错误)。
+  CHECK_THROWS_AS(cache.stage_masks(c2, p_a), std::logic_error);
+  CHECK_THROWS_AS(cache.mask_at(c2, 0), std::logic_error);
+  CHECK_THROWS_AS(cache.support_at(c2, 0), std::logic_error);
+
+  // 对新电路实例重建独立缓存后结果完全一致。
+  TrafficCache rebuilt(c2);
+  const auto rebuilt_masks_a = rebuilt.stage_masks(c2, p_a);
+  const auto rebuilt_masks_b = rebuilt.stage_masks(c2, p_b);
+  REQUIRE(rebuilt_masks_a.size() == masks_a.size());
+  REQUIRE(rebuilt_masks_b.size() == masks_b.size());
+  for (std::size_t i = 0; i < masks_a.size(); ++i) {
+    CHECK(rebuilt_masks_a[i].known == masks_a[i].known);
+    CHECK(rebuilt_masks_a[i].flip == masks_a[i].flip);
+    CHECK(rebuilt_masks_a[i].parity == masks_a[i].parity);
+    CHECK(rebuilt_masks_a[i].phase == masks_a[i].phase);
+  }
+  CHECK(rebuilt.support_at(c2, c2.ops.size() / 2).projected_bits(0) == sup_mid.projected_bits(0));
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+  const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
+  const auto cost_a = estimate(c1, p_a, limits, opt, 2, cache);
+  const auto cost_b = estimate(c1, p_b, limits, opt, 2, cache);
+  CHECK_THROWS_AS(estimate(c2, p_a, limits, opt, 2, cache), std::logic_error);
+  const auto rebuilt_a = estimate(c2, p_a, limits, opt, 2, rebuilt);
+  const auto rebuilt_b = estimate(c2, p_b, limits, opt, 2, rebuilt);
+  CHECK(price(rebuilt_a) == price(cost_a));
+  CHECK(price(rebuilt_b) == price(cost_b));
+#endif
 }

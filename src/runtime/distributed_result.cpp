@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "backend/execution_context.hpp"
+#include "backend/query_context.hpp"
 #include "backend/reload_block.hpp"
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"

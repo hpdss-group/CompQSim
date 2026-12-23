@@ -224,11 +224,6 @@ std::unique_ptr<ExecutionContext> create_execution_context(
     const compression::RuntimeSwitches& runtime_switches,
     std::size_t rank_count = 1);
 
-// 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
-// Runtime 的资源)。链接期选择语义同上。
-std::unique_ptr<QueryContext> create_query_context(const Options& options,
-                                                        const StateLayout& layout);
-
 // Deterministic context-memory estimate for explicit budgets. Used by startup
 // validation and by the context allocator (single profile implementation).
 struct ContextMemoryEstimate {

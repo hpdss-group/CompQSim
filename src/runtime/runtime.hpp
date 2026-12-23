@@ -9,12 +9,12 @@
 #include <cstdint>
 #include <functional>
 
-#include "backend/execution_context.hpp"
 #include "compqsim/options.hpp"
 #include "state/compressed_state.hpp"
 
 namespace compqsim {
 
+class ExecutionContext;
 class StageDistribution;
 
 // Use one policy for initialization, stage output and zero-only retirement.

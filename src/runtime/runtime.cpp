@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/execution_context.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/host_lease.hpp"

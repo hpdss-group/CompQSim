@@ -106,4 +106,42 @@ if [[ -n "$old_hits" ]]; then
   echo "$old_hits" >&2
   exit 1
 fi
+# 查询侧依赖隔离守卫(Task 1):distributed_result.cpp 不得直接或间接依赖
+# backend/execution_context.hpp、planner/ 或 compression/quality/。
+if ! python3 - "$root" <<'PYEOF'
+import os, re, sys
+
+src_root = os.path.join(sys.argv[1], "src")
+inc_root = os.path.join(sys.argv[1], "include")
+entry = os.path.join(src_root, "runtime", "distributed_result.cpp")
+visited = set()
+stack = [entry]
+forbidden = []
+
+while stack:
+    cur = stack.pop()
+    if cur in visited:
+        continue
+    visited.add(cur)
+    rel = os.path.relpath(cur, src_root) if cur.startswith(src_root) else os.path.relpath(cur, sys.argv[1])
+    if rel == "backend/execution_context.hpp" or rel.startswith("planner/") or rel.startswith("compression/quality/"):
+        forbidden.append(rel)
+    text = open(cur, errors="ignore").read()
+    for inc in re.findall(r'#include\s*"([^"]+)"', text):
+        for base in (os.path.dirname(cur), src_root, inc_root):
+            cand = os.path.normpath(os.path.join(base, inc))
+            if os.path.isfile(cand):
+                stack.append(cand)
+                break
+
+if forbidden:
+    print("check_deps: FAIL - query TU transitively includes forbidden headers:", file=sys.stderr)
+    for f in sorted(set(forbidden)):
+        print(f"  {f}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+then
+  echo "check_deps: FAIL - query context isolation" >&2
+  exit 1
+fi
 echo "check_deps: OK (HIP/MPI boundaries, standalone compression, module directions, legacy-symbol ban)"

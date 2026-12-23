@@ -6,11 +6,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 
 #include "compression/block_format.hpp"
 
 namespace compqsim {
+
+struct Options;
+struct StateLayout;
 
 struct QueryContext {
   virtual ~QueryContext() = default;
@@ -32,5 +36,10 @@ struct QueryContext {
   }
   virtual void synchronize() = 0;
 };
+
+// 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
+// Runtime 的资源)。链接期选择语义同 create_execution_context。
+std::unique_ptr<QueryContext> create_query_context(const Options& options,
+                                                   const StateLayout& layout);
 
 }  // namespace compqsim

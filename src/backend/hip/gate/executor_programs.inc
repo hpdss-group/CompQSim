@@ -567,7 +567,7 @@ std::uint64_t apply_gates_impl(ComplexView amps, std::size_t dim, const Prepared
       const auto pure = next_rotation - i;
       bool keep_phase_suffix = false;
       if (next_rotation < count && pure < PhaseProgram::lookahead && phase_rotation(gates[next_rotation].type)) {
-        PhaseProgram program{};
+        PhaseProgram program;
         const auto length = prepare_phase_prefix(gates + i, count - i, program);
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);

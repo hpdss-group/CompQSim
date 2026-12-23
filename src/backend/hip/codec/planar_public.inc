@@ -137,6 +137,15 @@ void PlanarCodec::discard_budget_packet() {
   p.budget_actual={};
 }
 
+void PlanarCodec::reset_for_run() {
+  auto& p = *impl_;
+  p.current_prepared = nullptr;
+  p.next_prepared = 0;
+  p.prepared_count = 0;
+  p.check_budget_output = false;
+  p.budget_actual = {};
+}
+
 PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
     std::optional<compression::unified_window::Moments>* final_moments) {
   if (final_moments) final_moments->reset();
@@ -152,7 +161,7 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
     PreparedBlock*& pointer;
     ~ResetPrepared() { pointer = nullptr; }
   } reset{p.current_prepared};
-  p.require_device();
+  if (index == 0) p.require_device();
   auto result = p.finish_prepared(block);
 
   {

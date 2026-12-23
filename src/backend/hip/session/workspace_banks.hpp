@@ -5,7 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+#include <vector>
 
 #include <hip/hip_runtime.h>
 
@@ -13,14 +16,94 @@
 
 namespace compqsim {
 
+class WorkspaceBankPool {
+ public:
+  struct Entry {
+    void* ptr = nullptr;
+    std::uint64_t bytes = 0;
+  };
+
+  static WorkspaceBankPool& instance() {
+    static WorkspaceBankPool pool;
+    return pool;
+  }
+
+  void* acquire(int device_id, std::uint64_t bytes) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto& vec = slots_[device_id];
+      for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (it->bytes == bytes) {
+          void* ptr = it->ptr;
+          vec.erase(it);
+          return ptr;
+        }
+      }
+      // Mismatched geometry: release stale cached workspaces on this device before hipMalloc.
+      for (auto& e : vec) {
+        if (e.ptr) static_cast<void>(hipFree(e.ptr));
+      }
+      vec.clear();
+    }
+    void* ptr = nullptr;
+    hip_check(hipMalloc(&ptr, bytes), "hipMalloc(workspace)");
+    return ptr;
+  }
+
+  void release(int device_id, void* ptr, std::uint64_t bytes) noexcept {
+    if (!ptr) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& vec = slots_[device_id];
+    if (vec.size() < 2) {
+      vec.push_back({ptr, bytes});
+      return;
+    }
+    static_cast<void>(hipFree(ptr));
+  }
+
+  std::uint64_t cached_bytes(int device_id) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(device_id);
+    if (it == slots_.end()) return 0;
+    std::uint64_t sum = 0;
+    for (const auto& e : it->second) sum += e.bytes;
+    return sum;
+  }
+
+  void clear_device(int device_id) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(device_id);
+    if (it == slots_.end()) return;
+    for (auto& e : it->second) {
+      if (e.ptr) static_cast<void>(hipFree(e.ptr));
+    }
+    it->second.clear();
+  }
+
+  ~WorkspaceBankPool() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& kv : slots_) {
+      for (auto& e : kv.second) {
+        if (e.ptr) static_cast<void>(hipFree(e.ptr));
+      }
+    }
+    slots_.clear();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<int, std::vector<Entry>> slots_;
+};
+
 class WorkspaceBanks {
  public:
-  WorkspaceBanks(hipStream_t producer, std::uint64_t bytes, bool second)
-      : producer_(producer), bytes_(bytes) {
+  WorkspaceBanks(hipStream_t producer, std::uint64_t bytes, bool second, int device_id = -1)
+      : producer_(producer), bytes_(bytes), device_id_(device_id) {
     try {
-      hip_check(hipMalloc(&banks_[0], bytes), "hipMalloc(workspace)");
+      if (device_id_ < 0) hip_check(hipGetDevice(&device_id_), "query workspace device");
+      banks_[0] = WorkspaceBankPool::instance().acquire(device_id_, bytes);
       if (second) {
-        hip_check(hipMalloc(&banks_[1], bytes), "allocate second group workspace");
+        banks_[1] = WorkspaceBankPool::instance().acquire(device_id_, bytes);
         hip_check(hipStreamCreateWithFlags(&gate_stream_, hipStreamNonBlocking),
                   "create group gate stream");
         for (unsigned bank = 0; bank < 2; ++bank) {
@@ -108,8 +191,19 @@ class WorkspaceBanks {
       throw std::logic_error("compqsim: group workspace cannot be folded");
     hip_check(hipStreamSynchronize(producer_), "drain workspace consumers");
     if (gate_stream_) hip_check(hipStreamSynchronize(gate_stream_), "drain workspace gates");
-    hip_check(hipFree(banks_[1]), "free unused group workspace");
+    WorkspaceBankPool::instance().release(device_id_, banks_[1], bytes_);
     banks_[1] = nullptr;
+  }
+
+  void reset_for_run(bool second_bank) {
+    hip_check(hipStreamSynchronize(producer_), "reset workspace producer");
+    if (gate_stream_) hip_check(hipStreamSynchronize(gate_stream_), "reset workspace gates");
+    if (second_bank && !banks_[1] && bytes_) {
+      banks_[1] = WorkspaceBankPool::instance().acquire(device_id_, bytes_);
+    }
+    pending_[0] = pending_[1] = false;
+    submission_active_ = false;
+    bank_ = 0;
   }
 
   void* current() const noexcept {
@@ -124,8 +218,8 @@ class WorkspaceBanks {
  private:
   void release() noexcept {
     if (gate_stream_) static_cast<void>(hipStreamSynchronize(gate_stream_));
-    if (banks_[0]) static_cast<void>(hipFree(banks_[0]));
-    if (banks_[1]) static_cast<void>(hipFree(banks_[1]));
+    if (banks_[0]) WorkspaceBankPool::instance().release(device_id_, banks_[0], bytes_);
+    if (banks_[1]) WorkspaceBankPool::instance().release(device_id_, banks_[1], bytes_);
     for (unsigned bank = 0; bank < 2; ++bank) {
       if (inputs_ready_[bank]) static_cast<void>(hipEventDestroy(inputs_ready_[bank]));
       if (done_[bank]) static_cast<void>(hipEventDestroy(done_[bank]));
@@ -142,6 +236,7 @@ class WorkspaceBanks {
 
   hipStream_t producer_ = nullptr;
   std::uint64_t bytes_ = 0;
+  int device_id_ = -1;
   void* banks_[2] = {nullptr, nullptr};
   hipStream_t gate_stream_ = nullptr;
   hipEvent_t inputs_ready_[2] = {nullptr, nullptr};

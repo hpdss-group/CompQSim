@@ -255,7 +255,7 @@ struct TrafficKey {
 
 struct TrafficCache {
   static constexpr std::size_t kMaskStride = 64;
-  static constexpr std::size_t kSupportStride = 256;
+  static constexpr std::size_t kSupportStride = 32;
 
   mutable std::map<TrafficKey, double> quotes;
   mutable const GateOp* ops_ptr = nullptr;
@@ -288,7 +288,7 @@ struct TrafficCache {
     Support support(static_cast<unsigned>(num_qubits));
     support_checkpoints.push_back(support);
     for (std::size_t i = 0; i < op_count; ++i) {
-      support.apply(circuit.ops[i]);
+      if (!support.saturated()) support.apply(circuit.ops[i]);
       const std::size_t next = i + 1;
       if (next % kSupportStride == 0) support_checkpoints.push_back(support);
     }
@@ -308,7 +308,7 @@ struct TrafficCache {
     ensure_supports(circuit);
     const std::size_t cp = gate / kSupportStride;
     Support sup = support_checkpoints[cp];
-    for (std::size_t i = cp * kSupportStride; i < gate; ++i) {
+    for (std::size_t i = cp * kSupportStride; i < gate && !sup.saturated(); ++i) {
       sup.apply(circuit.ops[i]);
     }
     return sup;

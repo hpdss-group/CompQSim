@@ -14,7 +14,8 @@ struct AxialMix : MixProgram {
 
 inline std::size_t prepare_axial(const PreparedGate* gates, std::size_t count,
                                  AxialMix& p) {
-  p = AxialMix{};  // 全新程序(不依赖调用方清零)
+  p.width = 0;
+  p.targets = 0;
   std::size_t used = 0;
   std::uint64_t partner = 0, offset = 0, reads = 0;
   while (p.width + !!partner < AxialMix::capacity && used + 1 < count) {

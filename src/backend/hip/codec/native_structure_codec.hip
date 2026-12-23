@@ -155,6 +155,21 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
 }
 NativeStructureCodec::~NativeStructureCodec()=default;
 
+void NativeStructureCodec::reset_for_run(std::vector<StageProductPrior> stage_priors) {
+  impl_->templates->priors = std::move(stage_priors);
+  impl_->templates->stage = 0;
+  impl_->templates->offer = {};
+  impl_->prekey_route.reset();
+  impl_->offer = {0., 1., 1., -1.L, 0.L, {}};
+  impl_->encode_source_ = nullptr;
+  impl_->encode_blocks_ = 0;
+  impl_->screen_input_ = {};
+  impl_->scanned_contiguous_aos_ = false;
+  impl_->features_.clear();
+  impl_->scanned_.clear();
+  impl_->real_selected_.clear();
+}
+
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count, unsigned amplitudes,
                                                   bool contiguous_aos) {
   return real_codec::Workspace::device_bytes(count, amplitudes) +

@@ -94,6 +94,7 @@ class PlanarCodec {
   // producing a result; its preview moments join the budget aggregate.
   void skip_prepared(std::size_t index);
   void discard_budget_packet();
+  void reset_for_run();
   // Outputs the final budget-window moments only on its validated last block.
   PlanarEncodeResult encode_prepared(std::size_t index,
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);

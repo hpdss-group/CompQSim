@@ -80,9 +80,11 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
                                    std::optional<Circuit>& replacement) {
   auto best = select(circuit, options, ranks, limits);
   if (!automatic_layout(options) || best.stages.empty()) return best;
+  TrafficCache circuit_cache;
   const auto quote = [&](const Circuit& c, const ExecutionPlan& p) {
-    TrafficCache cache;
-    return estimate(c, p, limits, options, ranks, cache, true);
+    if (&c == &circuit) return estimate(c, p, limits, options, ranks, circuit_cache, true);
+    TrafficCache alt_cache;
+    return estimate(c, p, limits, options, ranks, alt_cache, true);
   };
   // A full state may fit and still lose to streaming: peak scratch is
   // released once per simulation, regardless of how few passes use it.

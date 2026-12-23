@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -69,6 +70,221 @@ struct DeviceAdmission {
   bool fits(std::uint64_t required) const noexcept { return required <= room; }
 };
 
+class PinnedIntBuffer {
+ public:
+  PinnedIntBuffer() = default;
+  ~PinnedIntBuffer() { reset(); }
+  PinnedIntBuffer(const PinnedIntBuffer&) = delete;
+  PinnedIntBuffer& operator=(const PinnedIntBuffer&) = delete;
+  PinnedIntBuffer(PinnedIntBuffer&& o) noexcept
+      : data_(o.data_), size_(o.size_), cap_(o.cap_) {
+    o.data_ = nullptr;
+    o.size_ = 0;
+    o.cap_ = 0;
+  }
+  PinnedIntBuffer& operator=(PinnedIntBuffer&& o) noexcept {
+    if (this != &o) {
+      reset();
+      data_ = o.data_;
+      size_ = o.size_;
+      cap_ = o.cap_;
+      o.data_ = nullptr;
+      o.size_ = 0;
+      o.cap_ = 0;
+    }
+    return *this;
+  }
+
+  void ensure(std::size_t n) {
+    if (n > cap_) {
+      int* ptr = nullptr;
+      hip_check(hipHostMalloc(&ptr, n * sizeof(int), hipHostMallocDefault),
+                "hipHostMalloc(resident_status)");
+      if (data_) static_cast<void>(hipHostFree(data_));
+      data_ = ptr;
+      cap_ = n;
+    }
+    size_ = n;
+  }
+  void clear() noexcept { size_ = 0; }
+  void reset() noexcept {
+    if (data_) static_cast<void>(hipHostFree(data_));
+    data_ = nullptr;
+    size_ = 0;
+    cap_ = 0;
+  }
+  int* data() noexcept { return data_; }
+  const int* data() const noexcept { return data_; }
+  int& operator[](std::size_t i) noexcept { return data_[i]; }
+  int operator[](std::size_t i) const noexcept { return data_[i]; }
+  std::size_t size() const noexcept { return size_; }
+  std::size_t capacity() const noexcept { return size_; }
+
+ private:
+  int* data_ = nullptr;
+  std::size_t size_ = 0;
+  std::size_t cap_ = 0;
+};
+
+struct ContextResourceKey {
+  int device_id = -1;
+  WorkspaceLayout layout = WorkspaceLayout::kAoS;
+  std::uint64_t ws_bytes = 0;
+  bool second_bank = false;
+  bool lossy = false;
+  compression::Representation representation = compression::Representation::kRaw;
+  std::uint64_t block_amplitudes = 0;
+  std::size_t batch_width = 0;
+  bool dither_key_replay = false;
+  std::uint64_t encoded_io_bytes = 0;
+  std::size_t structure_capacity = 0;
+  std::uint64_t staging_slot_bytes = 0;
+  std::uint64_t alias_reload_bytes = 0;
+  bool norm_audit = false;
+
+  bool operator==(const ContextResourceKey& o) const noexcept {
+    return device_id == o.device_id && layout == o.layout && ws_bytes == o.ws_bytes &&
+           second_bank == o.second_bank && lossy == o.lossy &&
+           representation == o.representation && block_amplitudes == o.block_amplitudes &&
+           batch_width == o.batch_width && dither_key_replay == o.dither_key_replay &&
+           encoded_io_bytes == o.encoded_io_bytes &&
+           structure_capacity == o.structure_capacity &&
+           staging_slot_bytes == o.staging_slot_bytes &&
+           alias_reload_bytes == o.alias_reload_bytes && norm_audit == o.norm_audit;
+  }
+};
+
+struct CachedContextResources {
+  ContextResourceKey key{};
+  std::uint64_t device_bytes = 0;
+  hipStream_t stream = nullptr;
+  std::unique_ptr<WorkspaceBanks> banks;
+  CodecSession codecs;
+  std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec;
+  std::unique_ptr<PinnedStaging> staging;
+  backend::hip::DeviceBuffer orbit_reload_items;
+  backend::hip::DeviceBuffer audit_result;
+  PinnedIntBuffer resident_status;
+
+  void release() noexcept {
+    if (key.device_id >= 0) static_cast<void>(hipSetDevice(key.device_id));
+    staging.reset();
+    audit_result.reset();
+    orbit_reload_items.reset();
+    structure_codec.reset();
+    codecs.release();
+    banks.reset();
+    resident_status.reset();
+    if (stream) {
+      static_cast<void>(hipStreamDestroy(stream));
+      stream = nullptr;
+    }
+    device_bytes = 0;
+  }
+  ~CachedContextResources() { release(); }
+  CachedContextResources() = default;
+  CachedContextResources(const CachedContextResources&) = delete;
+  CachedContextResources& operator=(const CachedContextResources&) = delete;
+  CachedContextResources(CachedContextResources&& o) noexcept
+      : key(o.key),
+        device_bytes(o.device_bytes),
+        stream(o.stream),
+        banks(std::move(o.banks)),
+        codecs(std::move(o.codecs)),
+        structure_codec(std::move(o.structure_codec)),
+        staging(std::move(o.staging)),
+        orbit_reload_items(std::move(o.orbit_reload_items)),
+        audit_result(std::move(o.audit_result)),
+        resident_status(std::move(o.resident_status)) {
+    o.stream = nullptr;
+    o.device_bytes = 0;
+    o.key.device_id = -1;
+  }
+  CachedContextResources& operator=(CachedContextResources&& o) noexcept {
+    if (this != &o) {
+      release();
+      key = o.key;
+      device_bytes = o.device_bytes;
+      stream = o.stream;
+      banks = std::move(o.banks);
+      codecs = std::move(o.codecs);
+      structure_codec = std::move(o.structure_codec);
+      staging = std::move(o.staging);
+      orbit_reload_items = std::move(o.orbit_reload_items);
+      audit_result = std::move(o.audit_result);
+      resident_status = std::move(o.resident_status);
+      o.stream = nullptr;
+      o.device_bytes = 0;
+      o.key.device_id = -1;
+    }
+    return *this;
+  }
+};
+
+class ContextResourcePool {
+ public:
+  static ContextResourcePool& instance() {
+    static_cast<void>(WorkspaceBankPool::instance());
+    static ContextResourcePool pool;
+    return pool;
+  }
+
+  std::optional<CachedContextResources> acquire(const ContextResourceKey& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(key.device_id);
+    if (it != slots_.end() && it->second.key == key) {
+      auto res = std::move(it->second);
+      slots_.erase(it);
+      return res;
+    }
+    return std::nullopt;
+  }
+
+  void evict(int device_id) noexcept {
+    std::optional<CachedContextResources> dropped;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = slots_.find(device_id);
+      if (it != slots_.end()) {
+        dropped = std::move(it->second);
+        slots_.erase(it);
+      }
+    }
+    if (dropped) dropped->release();
+  }
+
+  void release(CachedContextResources&& res) noexcept {
+    std::optional<CachedContextResources> replaced;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = slots_.find(res.key.device_id);
+      if (it != slots_.end()) {
+        replaced = std::move(it->second);
+        it->second = std::move(res);
+      } else {
+        slots_.emplace(res.key.device_id, std::move(res));
+      }
+    }
+    if (replaced) replaced->release();
+  }
+
+  std::uint64_t cached_bytes(int device_id) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(device_id);
+    return it == slots_.end() ? 0 : it->second.device_bytes;
+  }
+
+  ~ContextResourcePool() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& kv : slots_) kv.second.release();
+    slots_.clear();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<int, CachedContextResources> slots_;
+};
+
 DeviceAdmission device_admission(const Options& options) {
   auto& pool = memory::MemoryManager::instance();
   const auto occupied = pool.device_occupied_bytes(options.device_id);
@@ -78,9 +294,11 @@ DeviceAdmission device_admission(const Options& options) {
       : std::numeric_limits<std::uint64_t>::max();
   std::size_t free = 0, total = 0;
   hip_check(hipMemGetInfo(&free, &total), "query workspace capacity");
+  const auto ws_idle = WorkspaceBankPool::instance().cached_bytes(options.device_id);
+  const auto ctx_idle = ContextResourcePool::instance().cached_bytes(options.device_id);
   const memory::DeviceUsage retained{occupied - idle, budget};
   return {occupied, budget, idle,
-          std::min(retained.room_bytes(), memory::physical_room(free + idle, total))};
+          std::min(retained.room_bytes(), memory::physical_room(free + idle + ws_idle + ctx_idle, total))};
 }
 
 template <WorkspaceLayout Layout>
@@ -118,21 +336,103 @@ class HipExecutionContext : public ExecutionContext {
 std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout,
                                    std::uint64_t prior_mixing) {
   BlockGroupIterator groups(layout, stage.inner);
-  std::complex<double> phase{1., 0.};
-  const PreparedGateGroup prepared(stage, layout.block_qubits, &phase);
-  std::uint64_t selectors = 0;
-  for (const auto& op : stage.ops)
-    for (auto bit : op.select_bits)
-      if (bit != kNoSelectBit && (prior_mixing & (std::uint64_t{1} << bit)))
-        selectors |= std::uint64_t{1} << groups.outer_bit_position(bit);
+  const std::uint32_t ws_qubits =
+      layout.block_qubits + static_cast<std::uint32_t>(stage.inner.size());
 
-  // Each group covers 1/group_count of the state. Average over the distinct
-  // selectors, using four complementary pairs if there are more than eight.
+  // Build structural PreparedGate entries without trigonometric coefficients
+  // (fused_gate_traffic inspects only gate types, qubit indices/masks, and workspace_scale).
+  constexpr std::size_t kLightSkip = static_cast<std::size_t>(-1);
+  struct LightOp {
+    std::uint32_t select_bits[2];
+    std::size_t indices[4] = {static_cast<std::size_t>(-1), static_cast<std::size_t>(-1), static_cast<std::size_t>(-1), static_cast<std::size_t>(-1)};
+  };
+  std::vector<PreparedGate> gates;
+  std::vector<LightOp> ops;
+  gates.reserve(stage.ops.size());
+  bool direct = true;
+  std::uint64_t selectors = 0;
+  for (const auto& op : stage.ops) {
+    if (op.select_bits[0] != kNoSelectBit || op.select_bits[1] != kNoSelectBit) {
+      direct = false;
+      for (auto bit : op.select_bits)
+        if (bit != kNoSelectBit && (prior_mixing & (std::uint64_t{1} << bit)))
+          selectors |= std::uint64_t{1} << groups.outer_bit_position(bit);
+    }
+  }
+  if (!direct) ops.reserve(stage.ops.size());
+
+  auto append_light = [&](const GateOp& src, bool unconditional) {
+    GateType type = src.type;
+    if (type == GateType::U3 && src.params[0] == 0. &&
+        std::isfinite(src.params[1] + src.params[2])) {
+      type = GateType::P;
+    }
+    const double p0 = (src.type == GateType::U3 && type == GateType::P)
+                          ? (src.params[1] + src.params[2])
+                          : src.params[0];
+    if (p0 == 0. && (type == GateType::RX || type == GateType::RY ||
+                     type == GateType::RZ || type == GateType::P)) {
+      return;  // simplified to I, elided by GatePreparer
+    }
+    constexpr unsigned kFirstSparsePhaseBit = 4;
+    if (unconditional && type == GateType::RZ && src.qubits[0] >= kFirstSparsePhaseBit) {
+      type = GateType::P;
+    }
+    if (type == GateType::I) return;
+    PreparedGate g{};
+    g.type = type;
+    g.q0 = src.qubits[0];
+    g.mask0 = std::uint64_t{1} << g.q0;
+    if (src.qubits.size() == 2) {
+      g.q1 = src.qubits[1];
+      g.mask1 = std::uint64_t{1} << g.q1;
+    }
+    gates.push_back(g);
+  };
+
+  for (const auto& op : stage.ops) {
+    const bool unconditional =
+        op.select_bits[0] == kNoSelectBit && op.select_bits[1] == kNoSelectBit;
+    const auto start = gates.size();
+    LightOp prepared{{op.select_bits[0], op.select_bits[1]}};
+    for (unsigned slot = 0; slot < (unconditional ? 1u : 4u); ++slot) {
+      const auto& effect = op.effects[slot];
+      const auto index = gates.size();
+      if (effect.kind == OpEffect::Kind::Gate) {
+        append_light(effect.gate, unconditional);
+      } else if (effect.kind == OpEffect::Kind::Scale &&
+                 effect.scale != std::complex<double>(1., 0.)) {
+        PreparedGate g{};
+        g.type = GateType::I;
+        g.workspace_scale = true;
+        gates.push_back(g);
+      }
+      if (index != gates.size()) prepared.indices[slot] = index;
+    }
+    if (!direct && start != gates.size()) ops.push_back(prepared);
+  }
+
+  if (direct) {
+    if (gates.empty()) return 0;
+    return backend::hip::fused_gate_traffic(gates.data(), gates.size(), ws_qubits) * 8;
+  }
+
+  std::vector<PreparedGate> batch;
+  batch.reserve(ops.size());
   std::uint64_t traffic = 0;
   const auto visit = [&](std::uint64_t group) {
-    prepared.submit(groups, group, [&](const PreparedGate* gates, std::size_t n, unsigned width) {
-      traffic += backend::hip::fused_gate_traffic(gates, n, width);
-    });
+    batch.clear();
+    for (const auto& op : ops) {
+      unsigned slot = 0;
+      if (op.select_bits[0] != kNoSelectBit)
+        slot |= groups.outer_value(group, op.select_bits[0]);
+      if (op.select_bits[1] != kNoSelectBit)
+        slot |= groups.outer_value(group, op.select_bits[1]) << 1;
+      const auto index = op.indices[slot];
+      if (index != kLightSkip) batch.push_back(gates[index]);
+    }
+    if (!batch.empty())
+      traffic += backend::hip::fused_gate_traffic(batch.data(), batch.size(), ws_qubits);
   };
   if (__builtin_popcountll(selectors) <= 3) {
     for (auto set = selectors;; set = (set - 1) & selectors) {

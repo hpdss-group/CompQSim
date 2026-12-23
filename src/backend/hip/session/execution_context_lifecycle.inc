@@ -56,30 +56,60 @@
       require_host_capacity(profile.host_bytes());
       // Reserve the complete footprint before creating any private buffers.
       publish_ledger(resident_bytes, profile.host_bytes());
-      if (norm_audit_) audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
-      hip_check(hipStreamCreateWithFlags(&stream_, second_bank ? hipStreamNonBlocking : hipStreamDefault),
-                "create producer stream");
-      banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
-      if (lossy) {
-        codecs_.ensure_encoded_io(profile.io_bytes);
-        codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
-                            block_amplitudes_, stream_, workspace_layout_, compression::representation_for_options_codec(options_.codec),
-                            batch_width_, dither_key_replay_));
-        verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
-        // A single full-width group can hide lazy queue setup behind its gates.
-        prime_workers_ = width && geometry.workspace.max_groups == 1;
-      }
+      const auto staging_bytes = context_planning::staging_slot_bytes(raw_block_bytes_);
+      const auto rep = lossy ? compression::representation_for_options_codec(options_.codec)
+                             : compression::Representation::kRaw;
+      pool_key_ = ContextResourceKey{
+          options_.device_id, workspace_layout_, ws_bytes_, second_bank, lossy, rep,
+          block_amplitudes_, batch_width_, dither_key_replay_,
+          lossy ? profile.io_bytes : 0, structure_capacity_, staging_bytes,
+          profile.alias_reload_bytes, norm_audit_};
       prior_accounting_bytes_ = profile.prior_host_bytes;
-      if (structure_capacity_)
-        structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
-            structure_capacity_, stream_, stage_priors, runtime_switches.dither_key_replay,
-            static_cast<unsigned>(block_amplitudes_), workspace_layout_,
-            workspace_layout_ == WorkspaceLayout::kAoS);
-      staging_ = std::make_unique<PinnedStaging>(context_planning::staging_slot_bytes(raw_block_bytes_), stream_);
+      if (auto cached = ContextResourcePool::instance().acquire(pool_key_)) {
+        stream_ = cached->stream;
+        cached->stream = nullptr;
+        banks_ = std::move(cached->banks);
+        codecs_ = std::move(cached->codecs);
+        structure_codec_ = std::move(cached->structure_codec);
+        staging_ = std::move(cached->staging);
+        orbit_reload_items_ = std::move(cached->orbit_reload_items);
+        audit_result_ = std::move(cached->audit_result);
+        resident_status_ = std::move(cached->resident_status);
+        resident_status_.clear();
+        banks_->reset_for_run(second_bank);
+        if (lossy) {
+          codecs_.codec()->reset_for_run();
+          verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
+          prime_workers_ = width && geometry.workspace.max_groups == 1;
+        }
+        if (structure_codec_) structure_codec_->reset_for_run(stage_priors);
+      } else {
+        ContextResourcePool::instance().evict(options_.device_id);
+        if (norm_audit_) audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
+        hip_check(hipStreamCreateWithFlags(&stream_, second_bank ? hipStreamNonBlocking : hipStreamDefault),
+                  "create producer stream");
+        banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
+        if (lossy) {
+          codecs_.ensure_encoded_io(profile.io_bytes);
+          codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
+                              block_amplitudes_, stream_, workspace_layout_, rep,
+                              batch_width_, dither_key_replay_));
+          verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
+          // A single full-width group can hide lazy queue setup behind its gates.
+          prime_workers_ = width && geometry.workspace.max_groups == 1;
+        }
+        if (structure_capacity_)
+          structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
+              structure_capacity_, stream_, stage_priors, runtime_switches.dither_key_replay,
+              static_cast<unsigned>(block_amplitudes_), workspace_layout_,
+              workspace_layout_ == WorkspaceLayout::kAoS);
+        staging_ = std::make_unique<PinnedStaging>(staging_bytes, stream_);
+        if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
+      }
       orbit_alias_trial_.reserve(profile.alias_slots, profile.alias_blocks,
                                  static_cast<std::size_t>(block_amplitudes_),
                                  workspace_layout_);
-      if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
+      pool_eligible_ = true;
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())
         throw std::runtime_error("compqsim: context memory estimate does not match allocation");
@@ -515,7 +545,7 @@
     if (count < 2 || (count < available && (require_all || count < batch_width_))) return 0;
     if (resident_status_.size() < count) {
       if (!host_capacity_fits(count * sizeof(int))) return 0;
-      resident_status_ = std::vector<int>(count);
+      resident_status_.ensure(count);
       report_ledger();
     }
     ensure_device_window();

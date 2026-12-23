@@ -25,19 +25,60 @@ std::uint64_t bit_mask(const std::vector<std::uint32_t>& bits) {
 // Diagonal controls can stay outside the working set. All cut strategies
 // use the same mask, and only materialized stages need sorted bit indices.
 std::uint64_t inner_mask(const GateOp& op, unsigned b) {
-  return bit_mask(mixing_qubits(op)) & (~std::uint64_t{0} << b);
+  std::uint64_t m = 0;
+  switch (op.type) {
+    case GateType::H:
+    case GateType::X:
+    case GateType::Y:
+    case GateType::RX:
+    case GateType::RY:
+    case GateType::U3:
+      m = std::uint64_t{1} << op.qubits[0];
+      break;
+    case GateType::CX:
+      m = std::uint64_t{1} << op.qubits[1];
+      break;
+    case GateType::SWAP:
+      m = (std::uint64_t{1} << op.qubits[0]) | (std::uint64_t{1} << op.qubits[1]);
+      break;
+    default:
+      return 0;
+  }
+  return m & (~std::uint64_t{0} << b);
 }
 
 unsigned bit_count(std::uint64_t bits) {
-  return static_cast<unsigned>(std::bitset<64>(bits).count());
+  return static_cast<unsigned>(__builtin_popcountll(bits));
 }
 
-GateOp localize_gate(const GateOp& op, const std::vector<std::uint32_t>& inner,
-                     std::uint32_t block_qubits) {
+struct InnerLookup {
+  std::uint64_t covered_mask = 0;
+  std::array<std::int8_t, 64> local_map{};
+
+  InnerLookup(std::uint64_t inner_bits, const std::vector<std::uint32_t>& inner,
+              std::uint32_t block_qubits) {
+    local_map.fill(-1);
+    covered_mask = (block_qubits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << block_qubits) - 1)) | inner_bits;
+    for (std::uint32_t q = 0; q < block_qubits; ++q) local_map[q] = static_cast<std::int8_t>(q);
+    for (std::size_t idx = 0; idx < inner.size(); ++idx)
+      local_map[inner[idx]] = static_cast<std::int8_t>(block_qubits + idx);
+  }
+
+  bool covered(std::uint32_t q) const noexcept {
+    return (covered_mask >> q) & 1u;
+  }
+
+  std::uint32_t local_bit(std::uint32_t q) const {
+    const int8_t b = local_map[q];
+    if (b < 0) throw_invalid("internal: qubit not covered by working set");
+    return static_cast<std::uint32_t>(b);
+  }
+};
+
+GateOp localize_gate_fast(const GateOp& op, const InnerLookup& lookup) {
   GateOp local = op;
-  local.qubits.clear();
-  for (const std::uint32_t q : op.qubits) {  // 顺序保持 CX {control,target} 角色
-    local.qubits.push_back(ws_local_bit(inner, block_qubits, q));
+  for (std::uint32_t& q : local.qubits) {
+    q = lookup.local_bit(q);
   }
   return local;
 }
@@ -63,72 +104,107 @@ OpEffect scale_effect(std::complex<double> factor) {
 //   - 单比特对角位 Outer:{Scale(bit0), Scale(bit1)}(RZ 两分支不同,
 //     其余 bit0 = 1)。整组一致标量相位是组间相对相位,编码前应用于
 //     振幅,绝不并入 global_phase 丢弃。
-StageOp make_template(const GateOp& op, std::size_t orig_index,
-                      const std::vector<std::uint32_t>& inner,
-                      std::uint32_t block_qubits) {
-  StageOp tmpl;
+void fill_template(const GateOp& op, std::size_t orig_index,
+                   const InnerLookup& lookup, StageOp& tmpl) {
   tmpl.orig_index = orig_index;
+  tmpl.select_bits[0] = kNoSelectBit;
+  tmpl.select_bits[1] = kNoSelectBit;
 
-  const auto covered = [&inner, block_qubits](std::uint32_t q) {
-    return q < block_qubits ||
-           std::find(inner.begin(), inner.end(), q) != inner.end();
-  };
-
-  std::vector<std::uint32_t> select;  // condition 中未被覆盖的高位(升序)
-  for (const std::uint32_t q : condition_qubits(op)) {
-    if (!covered(q)) {
-      select.push_back(q);
+  std::uint32_t select[2];
+  std::size_t select_n = 0;
+  switch (op.type) {
+    case GateType::CX:
+    case GateType::Z:
+    case GateType::S:
+    case GateType::SDG:
+    case GateType::T:
+    case GateType::TDG:
+    case GateType::RZ:
+    case GateType::P: {
+      const std::uint32_t q = op.qubits[0];
+      if (!lookup.covered(q)) select[select_n++] = q;
+      break;
     }
+    case GateType::CZ: {
+      std::uint32_t q0 = op.qubits[0], q1 = op.qubits[1];
+      if (q0 > q1) std::swap(q0, q1);
+      if (!lookup.covered(q0)) select[select_n++] = q0;
+      if (q1 != q0 && !lookup.covered(q1)) select[select_n++] = q1;
+      break;
+    }
+    default:
+      break;
   }
 
-  if (select.empty()) {
-    tmpl.effects[0].kind = OpEffect::Kind::Gate;
-    tmpl.effects[0].gate = localize_gate(op, inner, block_qubits);
-    return tmpl;
+  if (select_n == 0) {
+    auto& e0 = tmpl.effects[0];
+    e0.kind = OpEffect::Kind::Gate;
+    e0.gate.type = op.type;
+    e0.gate.qubits.clear();
+    for (std::uint32_t q : op.qubits) e0.gate.qubits.push_back(lookup.local_bit(q));
+    for (int k = 0; k < 3; ++k) e0.gate.params[k] = op.params[k];
+    tmpl.effects[1].kind = OpEffect::Kind::Skip;
+    tmpl.effects[2].kind = OpEffect::Kind::Skip;
+    tmpl.effects[3].kind = OpEffect::Kind::Skip;
+    return;
   }
 
-  for (std::size_t i = 0; i < select.size(); ++i) {
+  for (std::size_t i = 0; i < select_n; ++i) {
     tmpl.select_bits[i] = select[i];
   }
 
   if (op.type == GateType::CX) {
-    // select 必为 {control}(target 是 mixing 位,恒被覆盖)。
-    if (select.size() != 1 || select[0] != op.qubits[0]) {
+    if (select_n != 1 || select[0] != op.qubits[0]) {
       throw_invalid("internal: CX select must be the outer control bit");
     }
-    GateOp x_op = op;
-    x_op.type = GateType::X;
-    x_op.qubits = {op.qubits[1]};
-    tmpl.effects[0] = skip_effect();
-    tmpl.effects[1].kind = OpEffect::Kind::Gate;
-    tmpl.effects[1].gate = localize_gate(x_op, inner, block_qubits);
-    return tmpl;
+    tmpl.effects[0].kind = OpEffect::Kind::Skip;
+    auto& e1 = tmpl.effects[1];
+    e1.kind = OpEffect::Kind::Gate;
+    e1.gate.type = GateType::X;
+    e1.gate.qubits.clear();
+    e1.gate.qubits.push_back(lookup.local_bit(op.qubits[1]));
+    for (int k = 0; k < 3; ++k) e1.gate.params[k] = op.params[k];
+    tmpl.effects[2].kind = OpEffect::Kind::Skip;
+    tmpl.effects[3].kind = OpEffect::Kind::Skip;
+    return;
   }
   if (op.type == GateType::CZ) {
-    if (select.size() == 1) {
+    if (select_n == 1) {
       const std::uint32_t other =
           select[0] == op.qubits[0] ? op.qubits[1] : op.qubits[0];
-      GateOp z_op = op;
-      z_op.type = GateType::Z;
-      z_op.qubits = {other};
-      tmpl.effects[0] = skip_effect();
-      tmpl.effects[1].kind = OpEffect::Kind::Gate;
-      tmpl.effects[1].gate = localize_gate(z_op, inner, block_qubits);
+      tmpl.effects[0].kind = OpEffect::Kind::Skip;
+      auto& e1 = tmpl.effects[1];
+      e1.kind = OpEffect::Kind::Gate;
+      e1.gate.type = GateType::Z;
+      e1.gate.qubits.clear();
+      e1.gate.qubits.push_back(lookup.local_bit(other));
+      for (int k = 0; k < 3; ++k) e1.gate.params[k] = op.params[k];
+      tmpl.effects[2].kind = OpEffect::Kind::Skip;
+      tmpl.effects[3].kind = OpEffect::Kind::Skip;
     } else {
-      // 双外:仅 (1,1) 乘 -1。
-      tmpl.effects[0] = skip_effect();
-      tmpl.effects[1] = skip_effect();
-      tmpl.effects[2] = skip_effect();
-      tmpl.effects[3] = scale_effect({-1.0, 0.0});
+      tmpl.effects[0].kind = OpEffect::Kind::Skip;
+      tmpl.effects[1].kind = OpEffect::Kind::Skip;
+      tmpl.effects[2].kind = OpEffect::Kind::Skip;
+      tmpl.effects[3].kind = OpEffect::Kind::Scale;
+      tmpl.effects[3].scale = {-1.0, 0.0};
     }
-    return tmpl;
+    return;
   }
-  // 单比特对角门在 Outer 位。
-  if (op.qubits.size() != 1 || select.size() != 1 || select[0] != op.qubits[0]) {
+  if (op.qubits.size() != 1 || select_n != 1 || select[0] != op.qubits[0]) {
     throw_invalid("internal: diagonal select must be the single outer qubit");
   }
-  tmpl.effects[0] = scale_effect(diagonal_factor_lo(op));
-  tmpl.effects[1] = scale_effect(diagonal_factor_hi(op));
+  tmpl.effects[0].kind = OpEffect::Kind::Scale;
+  tmpl.effects[0].scale = diagonal_factor_lo(op);
+  tmpl.effects[1].kind = OpEffect::Kind::Scale;
+  tmpl.effects[1].scale = diagonal_factor_hi(op);
+  tmpl.effects[2].kind = OpEffect::Kind::Skip;
+  tmpl.effects[3].kind = OpEffect::Kind::Skip;
+}
+
+StageOp make_template(const GateOp& op, std::size_t orig_index,
+                      const InnerLookup& lookup) {
+  StageOp tmpl;
+  fill_template(op, orig_index, lookup, tmpl);
   return tmpl;
 }
 
@@ -175,16 +251,27 @@ struct StageSpan {
   std::uint64_t inner;
 };
 
-Stage materialize(const Circuit& circuit, unsigned b, const StageSpan& span) {
-  Stage st;
+void materialize_into(const Circuit& circuit, unsigned b, const StageSpan& span, Stage& st) {
   st.first_op = span.first_op;
   st.last_op = span.last_op;
+  st.inner.clear();
   for (unsigned q = b; q < circuit.num_qubits; ++q)
     if ((span.inner >> q) & 1u) st.inner.push_back(q);
-  st.ops.reserve(st.last_op - st.first_op);
-  for (auto i = st.first_op; i < st.last_op; ++i)
-    if (circuit.ops[i].type != GateType::I)
-      st.ops.push_back(make_template(circuit.ops[i], i, st.inner, b));
+  const InnerLookup lookup(span.inner, st.inner, b);
+  const auto max_ops = st.last_op - st.first_op;
+  if (st.ops.capacity() < max_ops) st.ops.reserve(max_ops);
+  std::size_t out_n = 0;
+  for (auto i = st.first_op; i < st.last_op; ++i) {
+    if (circuit.ops[i].type == GateType::I) continue;
+    if (out_n == st.ops.size()) st.ops.emplace_back();
+    fill_template(circuit.ops[i], i, lookup, st.ops[out_n++]);
+  }
+  st.ops.resize(out_n);
+}
+
+Stage materialize(const Circuit& circuit, unsigned b, const StageSpan& span) {
+  Stage st;
+  materialize_into(circuit, b, span, st);
   return st;
 }
 
@@ -222,13 +309,13 @@ void refine_cuts(const Circuit& circuit, ExecutionPlan& plan, const PlanCost& ob
       if (i + 4 < cut || i > cut + 4) {
         if (lm == prev && rm == suffix[i - begin + 1]) continue;
       }
-      left = materialize(circuit, b, {begin, i, lm});
-      right = materialize(circuit, b, {i, end, rm});
+      materialize_into(circuit, b, {begin, i, lm}, left);
+      materialize_into(circuit, b, {i, end, rm}, right);
       const auto score = objective(plan);
       if (score < current) {
         current = score;
-        a = std::move(left);
-        z = std::move(right);
+        a = left;
+        z = right;
       }
     }
     left = std::move(a);

@@ -118,6 +118,45 @@ inline bool window_prefers_real(const std::vector<pattern::BlockFeatures>& rows,
 // The structure dispatcher shares one ordered screening pass between route
 // selection and the template codec, scanning up to `span` contiguous windows
 // ahead in one launch so follow-on windows reuse host features with zero sync.
+template <class T>
+struct PinnedHost {
+  T* data_ = nullptr;
+  std::size_t size_ = 0;
+
+  PinnedHost() = default;
+  explicit PinnedHost(std::size_t n) : size_(n) {
+    if (n) {
+      pinned::check(hipHostMalloc(reinterpret_cast<void**>(&data_), n * sizeof(T),
+                                  hipHostMallocDefault));
+    }
+  }
+  ~PinnedHost() {
+    if (data_) static_cast<void>(hipHostFree(data_));
+  }
+  PinnedHost(const PinnedHost&) = delete;
+  PinnedHost& operator=(const PinnedHost&) = delete;
+  PinnedHost(PinnedHost&& o) noexcept : data_(o.data_), size_(o.size_) {
+    o.data_ = nullptr;
+    o.size_ = 0;
+  }
+  PinnedHost& operator=(PinnedHost&& o) noexcept {
+    if (this != &o) {
+      if (data_) static_cast<void>(hipHostFree(data_));
+      data_ = o.data_;
+      size_ = o.size_;
+      o.data_ = nullptr;
+      o.size_ = 0;
+    }
+    return *this;
+  }
+  T* data() noexcept { return data_; }
+  const T* data() const noexcept { return data_; }
+  T* begin() noexcept { return data_; }
+  const T* begin() const noexcept { return data_; }
+  std::size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
+};
+
 struct RealPrekeyRoute {
   using Chunk = native_codec::detail::RealRouteChunk;
   static constexpr auto records = native_codec::detail::real_route_records;
@@ -264,7 +303,7 @@ struct RealPrekeyRoute {
   const float2* expected_ = nullptr;
   unsigned next_ = 0, end_ = 0;
   unsigned first_ = 0;
-  std::vector<pattern::BlockFeatures> host_energy;
+  PinnedHost<pattern::BlockFeatures> host_energy;
   pinned::Device<Chunk> quotes;
-  std::vector<Chunk> host_quotes;
+  PinnedHost<Chunk> host_quotes;
 };

@@ -68,7 +68,7 @@ inline std::size_t prepare_phase_prefix(const PreparedGate* gates, std::size_t c
       program.skip_hi |= std::uint32_t{1} << used;
       program.terms[used++] = {0, ComplexF32{coeff_phase_re(g), coeff_phase_im(g)}, {}};
     } else if (used < PhaseProgram::capacity && phase_rotation(g.type)) {
-      const auto row = map.delta[g.q0] ^ g.mask0;
+      const auto row = map.get(g.q0) ^ g.mask0;
       const bool inverted = (row & PermutationProgram::one) != 0;
       const auto lo = phase_low(g), hi = phase_high(g);
       if (g.type != GateType::RZ && g.q0 != 0)

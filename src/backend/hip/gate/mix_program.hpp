@@ -60,7 +60,7 @@ inline void set_rotation(MixProgram::Axis& axis, const PreparedGate& g) {
 inline bool isolated_phase(const PreparedGate* gates, std::size_t n) {
   if (n == 1 || mix_rotation(gates[1].type)) return true;
   if (!xor_gate(gates[1].type)) return false;
-  PhaseProgram suffix{};
+  PhaseProgram suffix;
   return prepare_phase_prefix(gates, n, suffix) == 0;
 }
 

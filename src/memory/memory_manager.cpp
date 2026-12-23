@@ -974,6 +974,15 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
   // Borrowing an idle slot needs no new physical headroom. Two-tier rule:
   // preferred [cap,2cap] always; oversized already-counted slots only when
   // new physical capacity would breach the budget (see borrow_device_slot).
+  if (user_budget_mb == 0) {
+    // Under automatic budgeting, budget = occupied + available >= occupied,
+    // so Tier-1 reuse never violates the budget and skips device_usage/clock.
+    if (auto handle = borrow(MemoryTier::kDevice, capacity, device_id,
+                             match_upper_bound(MemoryTier::kDevice, capacity));
+        !handle.null()) {
+      return handle;
+    }
+  }
   if (auto handle = borrow_device_slot(capacity, device_id,
                                         device_usage(device_id, user_budget_mb));
       !handle.null()) {

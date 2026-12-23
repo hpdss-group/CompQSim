@@ -307,17 +307,44 @@
     if (stream_) static_cast<void>(hipStreamSynchronize(stream_));
     if (banks_ && banks_->second_available())
       static_cast<void>(hipStreamSynchronize(banks_->reload_stream()));
-    staging_.reset();
-    audit_result_.reset();
     orbit_alias_trial_.release();
-    orbit_reload_items_.reset();
-    structure_codec_.reset();
-    codecs_.release();
-    banks_.reset();
-    if (device_start_) static_cast<void>(hipEventDestroy(device_start_));
-    if (device_end_) static_cast<void>(hipEventDestroy(device_end_));
-    if (stream_) static_cast<void>(hipStreamDestroy(stream_));
-    stream_ = nullptr;
+    if (device_start_) {
+      static_cast<void>(hipEventDestroy(device_start_));
+      device_start_ = nullptr;
+    }
+    if (device_end_) {
+      static_cast<void>(hipEventDestroy(device_end_));
+      device_end_ = nullptr;
+    }
+    if (pool_eligible_ && stream_ && banks_ && staging_) {
+      CachedContextResources res;
+      res.key = pool_key_;
+      res.device_bytes = device_bytes();
+      res.stream = stream_;
+      stream_ = nullptr;
+      res.banks = std::move(banks_);
+      res.codecs = std::move(codecs_);
+      res.structure_codec = std::move(structure_codec_);
+      res.staging = std::move(staging_);
+      res.orbit_reload_items = std::move(orbit_reload_items_);
+      res.audit_result = std::move(audit_result_);
+      res.resident_status = std::move(resident_status_);
+      res.resident_status.clear();
+      ContextResourcePool::instance().release(std::move(res));
+    } else {
+      staging_.reset();
+      audit_result_.reset();
+      orbit_reload_items_.reset();
+      structure_codec_.reset();
+      codecs_.release();
+      banks_.reset();
+      resident_status_.reset();
+      if (stream_) {
+        static_cast<void>(hipStreamDestroy(stream_));
+        stream_ = nullptr;
+      }
+    }
+    pool_eligible_ = false;
     if (device_selected_) publish_ledger(0, 0);
   }
 
@@ -352,7 +379,9 @@
     std::vector<const compression::CompressedBlock*> inputs;
     std::size_t issued = 0;
   } refill_;
-  std::vector<int> resident_status_;
+  PinnedIntBuffer resident_status_;
+  ContextResourceKey pool_key_{};
+  bool pool_eligible_ = false;
   std::size_t resident_pending_ = 0;
   bool resident_refilled_ = false;
   unsigned resident_bank_ = 0;

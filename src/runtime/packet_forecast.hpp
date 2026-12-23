@@ -73,7 +73,7 @@ class Support {
   std::array<Bits, kMaxQubits> x_{}, z_{};
   unsigned n_, rank_;
   bool real_ = true;
-  Bits zero_, plus_ = 0;
+  Bits zero_, plus_ = 0, nonzero_bias_ = 0;
   std::array<double, kMaxQubits> bias_{};
 
   void restrict_to_kernel(Bits row) {
@@ -87,13 +87,18 @@ class Support {
   }
 
  public:
-  explicit Support(unsigned n) : n_(n), rank_(n), zero_((Bits{1} << n) - 1) {
+  explicit Support(unsigned n)
+      : n_(n), rank_(n), zero_((Bits{1} << n) - 1), nonzero_bias_((Bits{1} << n) - 1) {
     bias_.fill(1.);
     for (unsigned i = 0; i < n; ++i) z_[i] = Bits{1} << i;
   }
 
+  bool saturated() const noexcept {
+    return rank_ == 0 && !real_ && !zero_ && !plus_ && !nonzero_bias_;
+  }
+
   void apply(const GateOp& g) {
-    if (g.type == GateType::I) return;
+    if (g.type == GateType::I || saturated()) return;
     const auto a = g.qubits[0];
     const auto b = g.qubits.size() > 1 ? g.qubits[1] : a;
     constexpr double pi = 3.14159265358979323846;
@@ -109,7 +114,10 @@ class Support {
     zero_ &= ~u;
     plus_ &= ~u;
     const auto rotate = [&](double angle) {
-      bias_[a] *= std::abs(std::cos(angle));
+      if (nonzero_bias_ & u) {
+        bias_[a] *= std::abs(std::cos(angle));
+        if (bias_[a] == 0.) nonzero_bias_ &= ~u;
+      }
     };
     switch (type) {
       case GateType::I: break;
@@ -120,6 +128,7 @@ class Support {
         if (was_zero) plus_ |= u;
         if (was_plus) zero_ |= u;
         bias_[a] = 0.;
+        nonzero_bias_ &= ~u;
         std::swap(x_[a], z_[a]); break;
       case GateType::CX:
         if (was_zero) zero_ |= u;
@@ -135,6 +144,11 @@ class Support {
         if (plus_ & v) plus_ |= u;
         zero_ = (zero_ & ~v) | (was_zero ? v : 0);
         plus_ = (plus_ & ~v) | (was_plus ? v : 0);
+        {
+          const bool nz_a = (nonzero_bias_ & u) != 0;
+          const bool nz_b = (nonzero_bias_ & v) != 0;
+          nonzero_bias_ = (nonzero_bias_ & ~(u | v)) | (nz_b ? u : 0) | (nz_a ? v : 0);
+        }
         std::swap(bias_[a], bias_[b]);
         std::swap(x_[a], x_[b]); std::swap(z_[a], z_[b]); break;
       case GateType::S: case GateType::SDG: z_[a] ^= x_[a]; real_ = false; break;
@@ -166,6 +180,11 @@ class Support {
   // one translation of the support. Transpose these translations once
   // so that all candidate rank and node parities can share this result.
   SupportImage image() const {
+    if (rank_ == 0) {
+      SupportImage result;
+      for (unsigned q = 0; q < n_; ++q) result.rows[q] = Bits{1} << q;
+      return result;
+    }
     auto diagonal = *this;
     for (unsigned q = 0; q < n_; ++q) diagonal.restrict_to_kernel(diagonal.x_[q]);
     SupportImage result;
@@ -191,6 +210,10 @@ class Support {
 
   // Number of varying coordinates after projecting out the selected bits.
   unsigned projected_bits(Bits hidden, unsigned* total_bits = nullptr) const {
+    if (rank_ == 0) {
+      if (total_bits) *total_bits = n_;
+      return n_ - static_cast<unsigned>(__builtin_popcountll(hidden));
+    }
     // A diagonal constraint is a combination in ker X. Constraints that
     // also vanish on Z_low restrict the block index alone.
     SupportImage::Basis basis;
@@ -209,8 +232,8 @@ class Support {
     // For a binary factor with probabilities (1 +/- bias)/2, the two
     // log2 magnitudes relative to RMS give these moments. Permutations
     // preserve the histogram. Later mixing uses a factorized approximation.
-    for (unsigned i = 0; i < n_; ++i) {
-      const double t = bias_[i];
+    for (Bits m = nonzero_bias_; m; m &= m - 1) {
+      const double t = bias_[__builtin_ctzll(m)];
       if (t == 0. || t >= 1.) continue;
       const double lo = .5 * std::log2(1. - t), hi = .5 * std::log2(1. + t);
       result.log_mean += .5 * (lo + hi);

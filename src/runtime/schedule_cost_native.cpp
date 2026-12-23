@@ -137,7 +137,7 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
         active = busiest_rank(decision.schedule, load, owner_bits(p, i, decision.schedule));
       }
       if (s.last_op - s.first_op <= (s.last_op % TrafficCache::kSupportStride)) {
-        for (auto j = s.first_op; j < s.last_op; ++j) stage_support.apply(circuit.ops[j]);
+        for (auto j = s.first_op; j < s.last_op && !stage_support.saturated(); ++j) stage_support.apply(circuit.ops[j]);
       } else {
         stage_support = quotes.support_at(circuit, s.last_op);
       }

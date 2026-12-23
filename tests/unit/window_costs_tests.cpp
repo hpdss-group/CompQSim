@@ -697,3 +697,47 @@ TEST_CASE("mixed static windows omit only certified targets on every rank",
     CHECK(plain.sent_ids.size() == 48);
   }
 }
+
+TEST_CASE("footprint pricing must precede registering delivered owner keys",
+          "[window-costs][alias][submission-order]") {
+  // Two-rank stage where rank 1 executes a group requiring an alias block
+  // whose owner lives on rank 0. First-touch owner delivery produces a
+  // delivered_owner_keys entry; pricing footprints BEFORE registering that key
+  // must include the owner transfer charge, whereas pricing AFTER registering
+  // silently drops it.
+  const StateLayout layout(6, 2);
+  const StageDistribution current = StageDistribution::initial(layout, 2);
+  const BlockGroupIterator it(layout, {2});
+  const auto schedule = ordinary_stage_schedule(it.group_count(), 2,
+                                                ExecutorPolicy::kRoundRobin);
+  const StageDistribution next(layout, {2}, schedule);
+  // Block 0 (held by rank 0) is the owner of alias block 2 (used by rank 1's
+  // group 1).
+  orbit_alias_table::Record remote_owner;
+  remote_owner.alias = 2;
+  remote_owner.owner = 0;
+  const auto plan = build_stage_alias_plan({remote_owner}, current, next, it, schedule, 1);
+  REQUIRE(plan.alias_metadata.count(2) == 1);
+  REQUIRE_FALSE(plan.owner_events.empty());
+
+  WindowScheduler scheduler(2);
+  const WindowSchedule window = scheduler.schedule(schedule, 0, 2);
+  CompressedState state = make_state(layout, 1, 2, 5, {1, 3});
+  OwnerRegistry registry;
+  const auto flow = plan_input_flow(it, window, current, state, it.blocks_per_group(),
+                                    1, &registry, nullptr, &plan);
+  REQUIRE_FALSE(flow.delivered_owner_keys.empty());
+
+  const auto fp_before_register = transient_footprints(
+      it, window, current, state, it.blocks_per_group(), 100, 1, &registry, nullptr, &plan);
+  for (const auto& key : flow.delivered_owner_keys) registry.insert(key);
+  const auto fp_after_register = transient_footprints(
+      it, window, current, state, it.blocks_per_group(), 100, 1, &registry, nullptr, &plan);
+
+  REQUIRE(fp_before_register.size() == 2);
+  REQUIRE(fp_after_register.size() == 2);
+  // Pre-registration pricing charges the first-touch owner delivery; post-registration
+  // pricing treats it as already resident and drops the charge.
+  CHECK(fp_before_register[1] > fp_after_register[1]);
+  CHECK(fp_before_register[1] - fp_after_register[1] >= memory::MemoryManager::round_capacity(100) + kMaxEnvelopeBytes);
+}

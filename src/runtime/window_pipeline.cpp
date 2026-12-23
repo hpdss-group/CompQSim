@@ -577,6 +577,35 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       return op;
     };
 
+    const auto footprints_of = [&](const WindowSchedule& w) {
+      return transient_footprints(it, w, current, state, bpg, block_bytes, me, registry,
+                                  local_ptr, alias_plan);
+    };
+    struct SubmittedWindow {
+      WindowFlow flow;
+      std::vector<std::uint64_t> footprints;
+      communication::ExchangeOperation op;
+    };
+    // 锁定普通窗口与预取窗口共用的 4 步输入提交顺序:
+    // 1) input_flow(window)
+    // 2) 登记前计算 footprints_of(window)(无预算 Release 快路径跳过)
+    // 3) 登记 flow.delivered_owner_keys 到 delivered_storage
+    // 4) start_input(flow, window)
+    const auto submit_window_input = [&](const WindowSchedule& window) -> SubmittedWindow {
+      WindowFlow flow = input_flow(window);
+      // Price this window's transient footprint against the registry as it
+      // was BEFORE this window's first-touch keys are registered;
+      // otherwise its own owner transfers would hit the registry and be
+      // silently dropped from the coexistence charge.
+      std::vector<std::uint64_t> footprints;
+      if (window_budget != 0 || kContractChecks)
+        footprints = footprints_of(window);
+      for (const auto& key : flow.delivered_owner_keys)
+        delivered_storage.insert(key);
+      auto op = start_input(flow, window);
+      return SubmittedWindow{std::move(flow), std::move(footprints), std::move(op)};
+    };
+
     std::size_t cached_released = 0;
     while (cursor < group_count) {
       // ---- 准入 + 输入交换(预取命中或现在提交)----
@@ -584,26 +613,16 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       WindowFlow flow;
       std::vector<std::uint64_t> current_footprints;
       std::optional<communication::ExchangeOperation> input_op;
-      const auto footprints_of = [&](const WindowSchedule& w) {
-        return transient_footprints(it, w, current, state, bpg, block_bytes, me, registry,
-                                    local_ptr, alias_plan);
-      };
       if (prefetch.adopt_inflight(window, flow, input_op)) {
         // 上一轮已准入并提交的下一窗口:沿原完成点收尾。其瞬态足迹已在
         // 提交时按登记快照算好(见 prepare_window),直接沿用。
         current_footprints = std::move(prefetch.footprints);
       } else {
         window = admit_or_throw(cursor);
-        flow = input_flow(window);
-        // Price this window's transient footprint against the registry as it
-        // was BEFORE this window's first-touch keys are registered;
-        // otherwise its own owner transfers would hit the registry and be
-        // silently dropped from the coexistence charge below.
-        if (window_budget != 0 || kContractChecks)
-          current_footprints = footprints_of(window);
-        for (const auto& key : flow.delivered_owner_keys)
-          delivered_storage.insert(key);
-        input_op.emplace(start_input(flow, window));
+        auto submitted = submit_window_input(window);
+        flow = std::move(submitted.flow);
+        current_footprints = std::move(submitted.footprints);
+        input_op.emplace(std::move(submitted.op));
       }
       WindowInputs inputs;
       std::optional<GroupOperation> group_op;
@@ -641,12 +660,10 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           if (prefetch.state != PrefetchController::State::kIdle)
             throw_protocol("prefetch submit while previous prefetch is not idle");
           prefetch.window = next_res.window;
-          prefetch.flow = input_flow(prefetch.window);
-          if (window_budget != 0 || kContractChecks)
-            prefetch.footprints = footprints_of(prefetch.window);
-          for (const auto& key : prefetch.flow.delivered_owner_keys)
-            delivered_storage.insert(key);
-          prefetch.op.emplace(start_input(prefetch.flow, prefetch.window));
+          auto submitted = submit_window_input(prefetch.window);
+          prefetch.flow = std::move(submitted.flow);
+          prefetch.footprints = std::move(submitted.footprints);
+          prefetch.op.emplace(std::move(submitted.op));
           prefetch.state = PrefetchController::State::kExchangeInFlight;
           // C4/C5:不再提前阻塞 receive;后继接管由编码批次安全点的
           // 提供器有界 poll 驱动(poll()==true ⇒ complete() 纯本地)。

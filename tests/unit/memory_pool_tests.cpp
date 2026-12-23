@@ -16,6 +16,7 @@
 #include "core/buffer_handle.hpp"
 #include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
+#include "memory_manager_test_access.hpp"
 #include "support/block_fixture.hpp"
 
 namespace mem = compqsim::memory;

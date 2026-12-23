@@ -452,22 +452,6 @@ class MemoryManager {
   mutable std::map<int, DeviceFreeSample> device_free_cache_;
 };
 
-// 测试专用访问器:仅限单测调用,避免将测试注入接口暴露在 MemoryManager 公开 API 中。
-struct MemoryManagerTestAccess {
-  static void force_generation(MemoryManager& mgr, const BufferHandle& handle,
-                               std::uint64_t generation) {
-    mgr.debug_force_generation(handle, generation);
-  }
-  static void fail_external_device_ledger_allocation(MemoryManager& mgr, int step) {
-    mgr.debug_fail_external_device_ledger_allocation_for_test(step);
-  }
-  static void install_clock(
-      MemoryManager& mgr,
-      std::function<std::chrono::steady_clock::time_point()> clock) {
-    mgr.install_clock_for_test(std::move(clock));
-  }
-};
-
 // ---- 测试夹具构造与块级只读访问 ----
 
 // 按实际长度分配池缓冲并拷入字节,构造完整编码块。

@@ -26,6 +26,7 @@
 #include "core/buffer_handle.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
+#include "memory_manager_test_access.hpp"
 #include "runtime/memory_payload_port.hpp"
 
 TEST_CASE("Pending payload and block records cannot wrap host usage", "[memory][contract]") {

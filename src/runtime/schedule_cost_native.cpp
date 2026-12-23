@@ -402,16 +402,15 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
   }
   if (best.stages.empty()) return best;
   if (!options.group_qubits && best.config.group_qubits >= streamed) {
-    double minimum = price(baseline);
-    for (unsigned cap = std::max(streamed, best.config.group_qubits) + 1;
+    for (unsigned cap = best.config.group_qubits + 1;
          cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
       auto trial = plan(circuit, options, ranks, {}, cap, limits.topology);
       if (trial.config.group_qubits < cap) break;  // rank parallelism limit
       trial = select_alias_mode(circuit, trial, limits, options, ranks, quotes);
       const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
       const double value = wide_price(cost, baseline);
-      if (value < minimum) {
-        minimum = value;
+      if (value < best_price) {
+        best_price = value;
         trial.config.workspace = cost.execution_workspace();
         trial.config.codec_batch_cap = cost.codec_batch_cap;
         best = std::move(trial);

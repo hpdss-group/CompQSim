@@ -246,7 +246,7 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
     consider_width(upper + 1, b);
 
   // Two equally sized inner sets can cover the high bits at this width.
-  // Price that narrower frontier independently of the fixed-order pass count.
+  // A narrow fixed-order winner can put this cut one bit above peak.
   const unsigned balanced = balanced_width(circuit.num_qubits, b);
   const auto consider_beam = [&](unsigned width) {
     for (auto& order : beam_orders(circuit, b, width, rank_bits, baseline_stages + 1))
@@ -264,7 +264,7 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
       consider(order, width, true);
   }
   consider_beam(peak);
-  if (deep && balanced < peak) consider_beam(balanced);
+  if (deep && balanced != peak && balanced <= upper) consider_beam(balanced);
   if (baseline_stages >= 3) {
     // Preserve a useful prefix when early orbit trials have a different
     // traffic profile from the last interaction layer.

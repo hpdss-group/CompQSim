@@ -1783,6 +1783,36 @@ TEST_CASE("Balanced workspace planning can trade one extra stage for smaller ban
   }
 }
 
+TEST_CASE("Distributed beam search can widen one bit to reach a balanced cut",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  constexpr unsigned n = 34;
+  CircuitBuilder cb(n);
+  std::vector<std::uint32_t> wires;
+  for (unsigned q = 0; q < n; ++q) wires.push_back(q);
+  for (unsigned q = 0; q < n - 1; ++q) cb.h(q);
+  cb.x(n - 1).h(n - 1).barrier(wires);
+  for (unsigned q = 0; q < n; ++q) cb.h(q);
+  cb.x(n - 1);
+  const auto c = cb.build();
+
+  Options options;
+  options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+  compqsim::NativePlanLimits limits{60ull << 30, 3156, 56};
+  limits.topology = std::make_shared<compqsim::ClusterTopology>(
+      compqsim::ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
+  std::optional<Circuit> revised;
+  auto p = select_native_layout(c, options, 8, limits, revised);
+  // The initial peak is one bit below the balanced split of 18 high bits.
+  REQUIRE(compqsim::workspace_shape(p).qubits == 24);
+  REQUIRE(p.stages.size() == 5);
+  consider_layers(c, options, 8, limits, p, revised);
+  CHECK(compqsim::workspace_shape(p).qubits == 25);
+  CHECK(p.stages.size() == 3);
+  validate_plan_for_execute(p, p.layout, options);
+  validate_plan_against_circuit(revised ? *revised : c, p);
+}
+
 TEST_CASE("Distributed layer planning can extend a promising frontier within the rank cap",
           "[planner][workspace-choice]") {
   using namespace compqsim::schedule_cost;

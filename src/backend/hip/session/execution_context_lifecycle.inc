@@ -2,7 +2,7 @@
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
                       const std::vector<StageProductPrior>& stage_priors,
-                      const compression::RuntimeSwitches& runtime_switches,
+                      const RuntimeSwitches& runtime_switches,
                       std::size_t rank_count = 1)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();

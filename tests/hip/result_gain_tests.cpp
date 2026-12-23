@@ -354,7 +354,7 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
   const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
-  auto context = create_execution_context(options, planned, {}, compression::RuntimeSwitches{});
+  auto context = create_execution_context(options, planned, {}, RuntimeSwitches{});
   const auto initial = artificial_values(planned.layout, true);
   auto state = mixed_state(planned.layout, initial, options);
   state.set_reconstruction_gain(1.234567f);

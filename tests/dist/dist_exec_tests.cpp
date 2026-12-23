@@ -612,7 +612,7 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
         count, info.size, compqsim::ExecutorPolicy::kRoundRobin);
   }
 
-  const compqsim::compression::RuntimeSwitches switches{};
+  const compqsim::RuntimeSwitches switches{};
   auto context = compqsim::create_execution_context(options, plan, {}, switches, info.size);
   REQUIRE(context->stage_pipeline_enabled());
   const auto id = comm::allocate_run_id();

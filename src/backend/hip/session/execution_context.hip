@@ -38,7 +38,7 @@
 #include "compression/quality/window_encoder.hpp"
 #include "compression/block_format.hpp"
 #include "compression/native_packet.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "compression/quality/budget_ledger.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
@@ -492,7 +492,7 @@ ContextMemoryEstimate estimate_context_memory(
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<StageProductPrior>& stage_priors,
-    const compression::RuntimeSwitches& runtime_switches, std::size_t rank_count) {
+    const RuntimeSwitches& runtime_switches, std::size_t rank_count) {
   return std::make_unique<HipExecutionContext>(
       options, plan, stage_priors, runtime_switches, rank_count);
 }
@@ -503,7 +503,7 @@ std::unique_ptr<QueryContext> create_query_context(const Options& options,
   plan.layout = layout;
   return std::make_unique<HipExecutionContext>(
       options, plan, std::vector<StageProductPrior>{},
-      compression::RuntimeSwitches{});
+      RuntimeSwitches{});
 }
 
 }  // namespace compqsim

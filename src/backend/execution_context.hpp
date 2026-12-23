@@ -31,7 +31,7 @@
 #include "compression/quality/alias_selection.hpp"
 #include "compression/quality/stage_quality_state.hpp"
 #include "compression/block_format.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "compression/error_control.hpp"
 #include "compression/stage_fidelity.hpp"
 #include "compression/numeric_bound.hpp"
@@ -221,7 +221,7 @@ class ExecutionContext : public QueryContext {
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<StageProductPrior>& stage_priors,
-    const compression::RuntimeSwitches& runtime_switches,
+    const RuntimeSwitches& runtime_switches,
     std::size_t rank_count = 1);
 
 // Deterministic context-memory estimate for explicit budgets. Used by startup

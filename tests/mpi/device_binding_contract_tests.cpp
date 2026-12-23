@@ -33,7 +33,7 @@ std::string device_physical_id(int device_id) {
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options&, const ExecutionPlan&,
     const std::vector<StageProductPrior>&,
-    const compression::RuntimeSwitches&, std::size_t) {
+    const RuntimeSwitches&, std::size_t) {
   ++context_requests;
   throw std::runtime_error("device-binding-test-context-reached");
 }

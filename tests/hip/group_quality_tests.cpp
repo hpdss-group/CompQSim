@@ -49,7 +49,7 @@ ContextAndPlan make_context_and_plan(std::uint64_t host_budget_mb = 0) {
   options.group_qubits = 4;
   const auto circuit = compqsim::CircuitBuilder(5).h(0).cnot(0, 4).build();
   auto planned = compqsim::plan(circuit, options, 1);
-  return {compqsim::create_execution_context(options, planned, {}, compqsim::compression::RuntimeSwitches{}), std::move(planned), options};
+  return {compqsim::create_execution_context(options, planned, {}, compqsim::RuntimeSwitches{}), std::move(planned), options};
 }
 
 std::unique_ptr<compqsim::ExecutionContext> make_context(
@@ -285,7 +285,7 @@ TEST_CASE("nine-nonzero block is rejected at nomination and falls back exact",
   options.fidelity_error_budget = 1e-8;
   const auto planned =
       compqsim::plan(compqsim::CircuitBuilder(16).h(0).build(), options, 1);
-  auto context = compqsim::create_execution_context(options, planned, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, planned, {}, compqsim::RuntimeSwitches{});
   compqsim::compression::ErrorController controller(1e-8, 1,
                                                     compqsim::FidelityStrategy::kTriangle);
   const auto trial = controller.proposal();
@@ -408,7 +408,7 @@ std::unique_ptr<compqsim::ExecutionContext> make_b16_context(
   if (qubits > 16) builder = builder.cnot(0, 16);  // span both blocks: 2-slot workspace
   const auto planned = compqsim::plan(builder.build(), options, 1);
   return compqsim::create_execution_context(options, planned, std::move(hints),
-                                            compqsim::compression::RuntimeSwitches{});
+                                            compqsim::RuntimeSwitches{});
 }
 
 void upload_raw_block(compqsim::ExecutionContext& context, std::uint64_t rank,
@@ -605,7 +605,7 @@ TEST_CASE("selected real falls back to its prepared generic without reprepare",
   auto builder = compqsim::CircuitBuilder(18).h(0).cnot(0, 16).cnot(1, 17);
   const auto planned = compqsim::plan(builder.build(), options, 1);
   auto context = compqsim::create_execution_context(
-      options, planned, {}, compqsim::compression::RuntimeSwitches{});
+      options, planned, {}, compqsim::RuntimeSwitches{});
   auto config = make_b16_config(0.001, 4, 4, n);
   config.offer.direction = 0.1;
   config.affine.direction = 0.05L;
@@ -702,7 +702,7 @@ TEST_CASE("reprepare refreshes generic quotes for already-generic slots",
   auto builder = compqsim::CircuitBuilder(20).h(0).cnot(0, 18).cnot(1, 19);
   const auto planned = compqsim::plan(builder.build(), options, 1);
   auto context = compqsim::create_execution_context(
-      options, planned, {}, compqsim::compression::RuntimeSwitches{});
+      options, planned, {}, compqsim::RuntimeSwitches{});
   compqsim::compression::ErrorController controller(0.001, 1,
                                                     compqsim::FidelityStrategy::kTriangle);
   const auto trial = controller.proposal();

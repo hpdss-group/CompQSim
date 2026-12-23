@@ -23,7 +23,7 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "core/layout.hpp"
 #include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
@@ -323,7 +323,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const Options& options, ExecutionContext& context,
                                       communication::BlockExchange& exchange,
                                       const WindowScheduler& scheduler,
-                                      const compression::RuntimeSwitches& switches,
+                                      const RuntimeSwitches& switches,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
                                       void* stage_capture_user, std::optional<StageDistribution> seed) {

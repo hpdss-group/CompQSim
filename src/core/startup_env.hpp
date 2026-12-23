@@ -1,5 +1,6 @@
 // Startup configuration checks that must agree across every rank before any
-// compression path branches. Pure host code: no MPI, no HIP.
+// execution or compression path branches. Pure host code in core: no MPI, no HIP,
+// and no reverse dependency on higher-level modules.
 #pragma once
 
 #include <cstddef>
@@ -8,13 +9,12 @@
 #include <string>
 #include <vector>
 
-namespace compqsim::compression {
+namespace compqsim {
 
 // Single registry of retired experiment switches (formerly-default paths are
 // now compiled in; setting any of these is a startup error, not a silent
-// no-op). Shared by compression_env validation and the HIP execution
-// context, which enforces the same list at construction. Order is part of
-// the startup digest canonical form: append new retirements at the end.
+// no-op). Order is part of the startup digest canonical form: append new
+// retirements at the end.
 inline constexpr const char* kRetiredEnvVars[] = {
     "COMPQSIM_UNIFIED_CERTIFIED_COMMIT", "COMPQSIM_UNIFIED_CERTIFIED_RETIRE",
     "COMPQSIM_UNIFIED_GUARDED", "COMPQSIM_UNIFIED_AFFINE",
@@ -41,14 +41,12 @@ inline constexpr const char* kRetiredEnvVars[] = {
     "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION", "COMPQSIM_SHADOW_DEBIT",
     "COMPQSIM_PROOF_REAL_RECEIPTS"};
 
-// One effective-compression-configuration table shared by the MPI startup
-// digest and the experiment identity. `in_digest` entries must agree across
-// ranks; `in_identity` entries are pinned in a benchmark run manifest and its
-// per-run records. The two sets intentionally differ: e.g. deterministic key
-// replay changes compression results (identity) but need not agree across
-// ranks, while a per-rank trace path is neither. Retired entries are listed
-// for diagnostics; their presence is a startup failure.
-struct CompressionEnvEntry {
+// One effective-startup-configuration table shared by the MPI startup digest
+// and the experiment identity. `in_digest` entries must agree across ranks;
+// `in_identity` entries are pinned in a benchmark run manifest and its per-run
+// records. Retired entries are listed for diagnostics; their presence is a
+// startup failure.
+struct StartupEnvEntry {
   std::string name;
   std::string value;
   bool retired = false;
@@ -56,36 +54,30 @@ struct CompressionEnvEntry {
   bool in_identity = false;
 };
 
-struct CompressionEnvironmentDescription {
+struct StartupEnvironmentDescription {
   bool ok = true;
   std::string error;
   std::string retired_present;
   std::uint64_t digest = 0;
   std::uint64_t identity_digest = 0;
-  std::vector<CompressionEnvEntry> entries;
+  std::vector<StartupEnvEntry> entries;
 };
 
 // Builds the table above from the current environment, capturing every
 // variable exactly once: digest, identity and the runtime switches derived
 // below all come from this single read. When a retired switch is set,
 // ok=false and digests stay zero.
-CompressionEnvironmentDescription describe_compression_environment();
-
+StartupEnvironmentDescription describe_startup_environment();
 
 // Per-simulate runtime switches the execution path needs, derived from the
-// one captured CompressionEnvironmentDescription (see describe_ above):
+// one captured StartupEnvironmentDescription (see describe_startup_environment):
 // the startup digest, the experiment identity and this snapshot therefore
-// always describe the same environment read. trace_path is rank-local
-// (excluded from the startup digest by design); norm_audit is
-// digest-covered; dither_key_replay changes compression results
-// (identity-covered, digest-local; covers both kReal and kQuantized
-// dither keys — replay makes either path byte-reproducible). The owning string keeps the trace
-// path alive for the whole run; later environment changes do not affect it.
+// always describe the same environment read.
 struct RuntimeSwitches {
   bool norm_audit = false;
   bool dither_key_replay = false;
   std::optional<std::string> trace_path;
 };
-RuntimeSwitches runtime_switches(const CompressionEnvironmentDescription& description);
+RuntimeSwitches runtime_switches(const StartupEnvironmentDescription& description);
 
-}  // namespace compqsim::compression
+}  // namespace compqsim

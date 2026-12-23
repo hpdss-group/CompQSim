@@ -44,7 +44,7 @@
 #include "runtime/plan_digest.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "compression/native_matrix.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/window_admission.hpp"
@@ -223,7 +223,7 @@ std::uint64_t verify_startup_consensus(const Circuit& circuit, const Options& op
 
 std::uint64_t validate_plan_and_budget(
     const Circuit& effective_circuit, const ExecutionPlan& execution_plan,
-    const Options& options, const compression::RuntimeSwitches& runtime_switches,
+    const Options& options, const RuntimeSwitches& runtime_switches,
     int ranks, int selected_device, std::vector<pauli_orbit::Mask>& orbit_masks,
     std::vector<StageProductPrior>& product_priors) {
   const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
@@ -357,17 +357,17 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   const int R = info.size;
 
   // ---- 1 本地校验与设备解析(失败记入错误票,不提前抛)----
-  compression::CompressionEnvironmentDescription env;
-  compression::RuntimeSwitches runtime_switches;
+  StartupEnvironmentDescription env;
+  RuntimeSwitches runtime_switches;
   std::optional<Circuit> simplified_circuit;
   const Circuit* effective_circuit = &circuit;
   std::string startup_error;
   bool adaptive_local = false;
   try {
     validate_circuit(circuit);
-    env = compression::describe_compression_environment();
+    env = describe_startup_environment();
     if (!env.ok) throw UniformConfigError(env.error);
-    runtime_switches = compression::runtime_switches(env);
+    runtime_switches = compqsim::runtime_switches(env);
     static_cast<void>(resolve_plan_config(options, circuit.num_qubits));
     simplified_circuit = simplify_circuit(circuit);
     if (simplified_circuit) effective_circuit = &*simplified_circuit;

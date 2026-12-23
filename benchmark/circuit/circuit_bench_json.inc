@@ -122,7 +122,7 @@ std::string json_section(Fill&& fill) {
 // benchmark driver only transports this JSON (probe before any session, and
 // the same object embedded in every record's config section).
 std::string compression_config_json(
-    const compqsim::compression::CompressionEnvironmentDescription& description) {
+    const compqsim::StartupEnvironmentDescription& description) {
   std::string entries = "[";
   for (std::size_t i = 0; i < description.entries.size(); ++i) {
     const auto& entry = description.entries[i];

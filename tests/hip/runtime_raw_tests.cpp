@@ -75,7 +75,7 @@ struct BlockedRun {
 // 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。
 BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   const ExecutionPlan p = plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
@@ -84,7 +84,7 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   exchange_cfg.device_id = options.device_id;
   comm::RcclBlockExchange exchange(nullptr, &payload_port, exchange_cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
-                                  compqsim::compression::RuntimeSwitches{}); }
+                                  compqsim::RuntimeSwitches{}); }
   return BlockedRun{std::move(state), std::move(context)};
 }
 
@@ -163,7 +163,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   // mixing 高位 {1} 与 {2} 不能同段(b=1,g=2 ⇒ |inner|≤1)→ 必然分段
   //(写回→再物化);t(1) 为对角门不参与分段。不钉确切段数(分裂形状)。
   REQUIRE(p.stages.size() >= 2);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
@@ -182,7 +182,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   exchange_cfg.device_id = options.device_id;
   comm::RcclBlockExchange exchange(nullptr, &payload_port, exchange_cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
-                                  compqsim::compression::RuntimeSwitches{}); }
+                                  compqsim::RuntimeSwitches{}); }
   compqsim::test::require_fp32_amplitudes_close(state_to_vector(state), run_reference(circuit));
 }
 
@@ -206,7 +206,7 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(1).swap(1, 3).build();
   const Options options = compqsim::test::runtime_options(2, 3);
   const ExecutionPlan p = plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
@@ -334,12 +334,12 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   comm::RcclExchangeConfig exchange_cfg;
   exchange_cfg.device_id = options.device_id;
   comm::RcclBlockExchange exchange(nullptr, &payload_port, exchange_cfg);
-  auto context = compqsim::create_execution_context(options, full, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, full, {}, compqsim::RuntimeSwitches{});
   REQUIRE_THROWS_AS(
       [&] {
         const compqsim::WindowScheduler scheduler(state.shard_size());
         compqsim::execute_distributed(sabotaged, state, options, *context, exchange,
-                                      scheduler, compqsim::compression::RuntimeSwitches{});
+                                      scheduler, compqsim::RuntimeSwitches{});
       }(),
       std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
@@ -361,7 +361,7 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   options.device_memory_budget_mb = 8;
 
   const ExecutionPlan p = plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   const auto spills_before = compqsim::memory::MemoryManager::instance().device_spill_count();
   REQUIRE_THROWS_AS(initialize_state(state, options, *context), std::invalid_argument);

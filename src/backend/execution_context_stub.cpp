@@ -11,7 +11,7 @@ namespace compqsim {
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options&, const ExecutionPlan&,
     const std::vector<StageProductPrior>&,
-    const compression::RuntimeSwitches&, std::size_t) {
+    const RuntimeSwitches&, std::size_t) {
   throw std::runtime_error(
       "compqsim: HIP backend not built; production execution requires "
       "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");

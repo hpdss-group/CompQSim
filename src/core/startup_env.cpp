@@ -1,4 +1,4 @@
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -10,7 +10,7 @@
 
 #include "core/fnv1a.hpp"
 
-namespace compqsim::compression {
+namespace compqsim {
 namespace {
 
 using detail::Fnv1a;
@@ -45,10 +45,9 @@ bool identity_excluded(const char* name) {
   return std::string_view(name) == "COMPQSIM_RUNTIME_TRACE";
 }
 
-
 }  // namespace
 
-CompressionEnvironmentDescription describe_compression_environment() {
+StartupEnvironmentDescription describe_startup_environment() {
   // 单次捕获:每个变量只 getenv 一次,条目/退役检查/布尔校验/摘要/身份
   // 共用这一份读数(env 中途变更不会拼出混合快照)。
   struct Captured {
@@ -66,9 +65,9 @@ CompressionEnvironmentDescription describe_compression_environment() {
   for (const char* name : kFlags) capture(name, false);
   for (const char* name : kStringFlags) capture(name, false);
 
-  CompressionEnvironmentDescription result;
+  StartupEnvironmentDescription result;
   for (const Captured& item : captured) {
-    CompressionEnvEntry entry;
+    StartupEnvEntry entry;
     entry.name = item.name;
     entry.value = item.value;
     entry.retired = item.retired;
@@ -109,9 +108,9 @@ CompressionEnvironmentDescription describe_compression_environment() {
   return result;
 }
 
-RuntimeSwitches runtime_switches(const CompressionEnvironmentDescription& description) {
+RuntimeSwitches runtime_switches(const StartupEnvironmentDescription& description) {
   RuntimeSwitches switches;
-  for (const CompressionEnvEntry& entry : description.entries) {
+  for (const StartupEnvEntry& entry : description.entries) {
     if (entry.name == "COMPQSIM_NORM_AUDIT") {
       switches.norm_audit = entry.value == "1";
     } else if (entry.name == "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY") {
@@ -123,5 +122,4 @@ RuntimeSwitches runtime_switches(const CompressionEnvironmentDescription& descri
   return switches;
 }
 
-
-}  // namespace compqsim::compression
+}  // namespace compqsim

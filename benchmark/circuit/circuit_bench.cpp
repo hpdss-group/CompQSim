@@ -10,7 +10,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::string_view(argv[i]) == "--print-compression-config") {
       const auto description =
-          compqsim::compression::describe_compression_environment();
+          compqsim::describe_startup_environment();
       if (!description.ok) {
         std::fprintf(stderr, "circuit_bench: %s\n", description.error.c_str());
         return 2;
@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
   force_backend_link();
   // env 配置在进程启动点一次捕获;全部记录嵌入同一份,不再记录时重读。
   const std::string compression_config =
-      compression_config_json(compqsim::compression::describe_compression_environment());
+      compression_config_json(compqsim::describe_startup_environment());
 
   // ---- 会话初始化(单独计时,不计入 simulate)----
   int& argc_ref = argc;

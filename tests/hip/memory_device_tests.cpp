@@ -388,7 +388,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::Circuit circuit = mixed_circuit(8);
   compqsim::Options options = compqsim::test::runtime_options(3, 5);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
   const compqsim::Stage& stage = p.stages.front();
@@ -412,7 +412,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   const compqsim::Circuit circuit = mixed_circuit(10);
   compqsim::Options options = compqsim::test::runtime_options(4, 6);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
   const compqsim::Stage& stage = p.stages.front();

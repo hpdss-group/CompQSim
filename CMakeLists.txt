@@ -87,7 +87,7 @@ set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
   src/compression/quality/alias_selection.cpp
   src/compression/block_format.cpp
-  src/compression/compression_env.cpp
+  src/core/startup_env.cpp
   src/compression/envelope_format.cpp
   src/core/layout.cpp
   src/core/options.cpp

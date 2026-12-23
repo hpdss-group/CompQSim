@@ -40,6 +40,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
+#include "runtime/window_driver_internal.hpp"
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/index_helpers.hpp"
@@ -1620,3 +1621,172 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
     }
   }
 }
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+namespace {
+
+struct StagePrefetchObserverGuard {
+  compqsim::window_detail::StagePrefetchObserver observer;
+  StagePrefetchObserverGuard() {
+    compqsim::window_detail::set_stage_prefetch_observer_for_test(&observer);
+  }
+  ~StagePrefetchObserverGuard() {
+    compqsim::window_detail::set_stage_prefetch_observer_for_test(nullptr);
+  }
+};
+
+// 构造全局 X^n 对称多层电路,在多阶段配对调度下可触发跨阶段预取。
+Circuit build_x_symmetric_multistage_circuit(int n_qubits, int layers,
+                                             int active_qubits = -1,
+                                             bool break_last_layer_symmetry = false) {
+  if (active_qubits < 0) active_qubits = n_qubits;
+  CircuitBuilder b(n_qubits);
+  for (int q = 0; q < active_qubits; ++q) b.h(q);
+  for (int layer = 0; layer < layers; ++layer) {
+    // 每层选用不同跨距的 RZZ(CX-RZ-CX) 迫使 planner 切分为多个相邻 stage。
+    const int stride = 1 + ((layer * 5 + 3) % (active_qubits - 1));
+    for (int q = 0; q < active_qubits; ++q) {
+      const int target = (q + stride) % active_qubits;
+      if (q < target) {
+        b.cnot(q, target);
+        b.rz(0.25 + 0.05 * layer, target);
+        b.cnot(q, target);
+      }
+    }
+    if (break_last_layer_symmetry && layer + 1 == layers) {
+      for (int q = 0; q < active_qubits; ++q) b.rz(0.37 + 0.02 * q, q);
+    } else {
+      for (int q = 0; q < active_qubits; ++q) b.rx(0.41 + 0.03 * layer, q);
+    }
+  }
+  return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
+          "[dist][multinode][stage-prefetch]") {
+  const World w = world();
+  const auto mesh = compqsim::communication::session_topology();
+#if COMPQSIM_CONTRACT_CHECKS
+  return;
+#endif
+  if (!mesh || mesh->node_count != 2 || !mesh->homogeneous() || w.size < 2) {
+    return;
+  }
+
+  // 选择 n_qubits / group_qubits 使 group_count = 2 * R,落入 [2R, 4R] 预取区间。
+  int log2_r = 0;
+  while ((1 << log2_r) < w.size) ++log2_r;
+  REQUIRE((1 << log2_r) == w.size);
+  const int n_qubits = 18 + (log2_r >= 2 ? 2 : 0);
+  const int group_qubits = n_qubits - (log2_r + 1);
+  const int block_qubits = 10;
+  REQUIRE(block_qubits < group_qubits);
+  REQUIRE((1u << (n_qubits - group_qubits)) == static_cast<unsigned>(2 * w.size));
+
+  auto base_options = [&]() {
+    Options opt;
+    opt.block_qubits = block_qubits;
+    opt.group_qubits = group_qubits;
+    opt.fidelity_error_budget = 1e-3;
+    return opt;
+  };
+
+  auto sum_u64 = [](std::uint64_t v) {
+    compqsim::communication::allreduce_sum_u64_span(&v, 1);
+    return v;
+  };
+  auto min_u64 = [](std::uint64_t v) {
+    return compqsim::communication::allreduce_min_u64(v);
+  };
+  auto max_u64 = [](std::uint64_t v) {
+    return compqsim::communication::allreduce_max_u64(v);
+  };
+
+  // 场景 1 & 场景 5 & 场景 6:
+  // 满足完整条件 + 连续多阶段满足条件 + 已提前发送块不被普通交换重发。
+  const Circuit sym_multi = build_x_symmetric_multistage_circuit(n_qubits, 5);
+  {
+    StagePrefetchObserverGuard guard;
+    const auto opt = base_options();
+    auto res = simulate(sym_multi, opt);
+    const auto& obs = guard.observer;
+
+    const std::uint64_t min_stages = min_u64(obs.stages_started);
+    const std::uint64_t max_stages = max_u64(obs.stages_started);
+    const std::uint64_t total_sent = sum_u64(obs.packets_sent);
+    const std::uint64_t total_recv = sum_u64(obs.packets_received);
+    const std::uint64_t total_consumed = sum_u64(obs.packets_consumed);
+    const std::uint64_t total_dedup = sum_u64(obs.duplicates_suppressed);
+
+    // 场景 1: 所有 rank 一致启动跨阶段预取,实际发送并消费非空载荷。
+    CHECK(min_stages == max_stages);
+    CHECK(min_stages >= 2);  // 场景 5: 连续多阶段满足条件。
+    CHECK(total_sent > 0);
+    CHECK(total_recv == total_sent);
+    CHECK(total_consumed == total_recv);
+    // 场景 6: 已提前发送的块在普通交换中被精确去重,不向同一目标重发。
+    CHECK(total_dedup == total_sent);
+    const double base_norm = res.norm();
+    CHECK(std::abs(base_norm - 1.0) <= 0.05);
+
+    // 场景 2: 任一 rank 设置显式设备预算 -> 全体 rank 关闭跨阶段预取。
+    StagePrefetchObserverGuard budget_guard;
+    Options budget_opt = base_options();
+    if (w.rank == 0) budget_opt.device_memory_budget_mb = 4096;
+    auto budget_res = simulate(sym_multi, budget_opt);
+    CHECK(max_u64(budget_guard.observer.stages_started) == 0);
+    CHECK(sum_u64(budget_guard.observer.packets_sent) == 0);
+    CHECK(sum_u64(budget_guard.observer.packets_received) == 0);
+    CHECK(sum_u64(budget_guard.observer.packets_consumed) == 0);
+    CHECK(sum_u64(budget_guard.observer.duplicates_suppressed) == 0);
+    CHECK(std::abs(budget_res.norm() - base_norm) <= 1e-3);
+  }
+
+  // 场景 3: 后继阶段不满足配对条件 -> 不触发跨阶段预取。
+  {
+    CircuitBuilder b(n_qubits);
+    for (int q = 0; q < n_qubits; ++q) b.h(q);
+    // 前半段仅在低 group_qubits 内局部作用且保持 X^n 对称 -> 单一配对 stage。
+    b.cnot(0, 1);
+    b.rz(0.27, 1);
+    b.cnot(0, 1);
+    // 后半段用 RZ + RY 彻底破坏全部 X/Y/Z Pauli 对称性并跨最高外层比特纠缠 -> 后继 stage 非配对。
+    for (int q = 0; q < n_qubits; ++q) {
+      b.rz(0.37 + 0.02 * q, q);
+      b.ry(0.29 + 0.01 * q, q);
+    }
+    b.cnot(0, n_qubits - 1);
+    b.cnot(1, n_qubits - 2);
+    const Circuit asym_next = b.build();
+    StagePrefetchObserverGuard guard;
+    auto res = simulate(asym_next, base_options());
+    CHECK(max_u64(guard.observer.stages_started) == 0);
+    CHECK(sum_u64(guard.observer.packets_sent) == 0);
+    CHECK(std::abs(res.norm() - 1.0) <= 0.05);
+  }
+
+  // 场景 4: 部分 rank 无可发块(高外层比特恒为 |0>,对应全零块) -> 集体顺序仍一致。
+  {
+    const Circuit partial_zero =
+        build_x_symmetric_multistage_circuit(n_qubits, 4, n_qubits - 1, false);
+    StagePrefetchObserverGuard guard;
+    auto res = simulate(partial_zero, base_options());
+    const auto& obs = guard.observer;
+    const std::uint64_t min_stages = min_u64(obs.stages_started);
+    const std::uint64_t max_stages = max_u64(obs.stages_started);
+    const std::uint64_t total_sent = sum_u64(obs.packets_sent);
+    const std::uint64_t total_recv = sum_u64(obs.packets_received);
+    const std::uint64_t total_consumed = sum_u64(obs.packets_consumed);
+
+    CHECK(min_stages == max_stages);
+    CHECK(min_stages >= 1);
+    CHECK(min_u64(obs.packets_sent) == 0);
+    CHECK(max_u64(obs.packets_sent) > 0);
+    CHECK(total_recv == total_sent);
+    CHECK(total_consumed == total_recv);
+    CHECK(std::abs(res.norm() - 1.0) <= 0.05);
+  }
+}
+#endif

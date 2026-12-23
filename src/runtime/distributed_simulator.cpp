@@ -300,6 +300,24 @@ std::uint64_t validate_plan_and_budget(
   return plan_structure_fingerprint(execution_plan);
 }
 
+void enforce_uniform_startup_ok(const std::string& startup_error, int rank, int ranks,
+                                std::uint64_t first_bad) {
+  constexpr auto none = std::numeric_limits<std::uint64_t>::max();
+  const bool valid = startup_error.empty();
+  if (communication::allreduce_and(valid)) return;
+  if (first_bad >= static_cast<std::uint64_t>(ranks))
+    first_bad = communication::allreduce_min_u64(
+        valid ? none : static_cast<std::uint64_t>(rank));
+  std::vector<std::byte> message;
+  if (!valid)
+    message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
+                   reinterpret_cast<const std::byte*>(startup_error.data()) +
+                       startup_error.size());
+  communication::broadcast_bytes(message, static_cast<int>(first_bad));
+  throw UniformConfigError(std::string(reinterpret_cast<const char*>(message.data()),
+                                       message.size()));
+}
+
 void reduce_run_stats(RunStats& merged, const Options& effective,
                       const ExecutionPlan& execution_plan) {
   merged.group_qubit_limit = execution_plan.config.group_qubits;
@@ -484,19 +502,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       }
     }
 #endif
-    const bool valid = startup_error.empty();
-    if (!communication::allreduce_and(valid)) {
-      if (first_bad >= static_cast<std::uint64_t>(R))
-        first_bad = communication::allreduce_min_u64(valid ? none : rank);
-      std::vector<std::byte> message;
-      if (!valid)
-        message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
-                       reinterpret_cast<const std::byte*>(startup_error.data()) +
-                           startup_error.size());
-      communication::broadcast_bytes(message, static_cast<int>(first_bad));
-      throw UniformConfigError(std::string(reinterpret_cast<const char*>(message.data()),
-                                           message.size()));
-    }
+    enforce_uniform_startup_ok(startup_error, info.rank, R, first_bad);
   }
 
   {

@@ -250,6 +250,8 @@ using PrefetchController =
 
 namespace {
 
+thread_local StagePrefetchObserver* g_stage_prefetch_observer = nullptr;
+
 void remove_empty_peers(std::vector<communication::OutboundBlocks>& peers) {
   peers.erase(std::remove_if(peers.begin(), peers.end(),
                              [](const auto& peer) { return peer.blocks.empty(); }),
@@ -280,7 +282,171 @@ communication::ExchangeOperation prefetch_stage(const BlockGroupIterator& it, St
   });
   remove_empty_peers(out);
   // Empty senders still participate in the same collective.
+  if (auto* obs = g_stage_prefetch_observer) {
+    obs->stages_started++;
+    for (const auto& peer : out) obs->packets_sent += peer.blocks.size();
+  }
   return run.exchange.begin(std::move(out));
+}
+
+// 轻量只读阶段视图:仅供本 TU 内多个独立辅助函数共享只读事实,不承载可变状态。
+struct StageView {
+  const BlockGroupIterator& it;
+  const StageRunContext& run;
+  int me = 0;
+  std::uint64_t bpg = 0;
+  std::uint64_t group_count = 0;
+  const StageLocalIndex* local_ptr = nullptr;
+  const ZeroGroupCoverage* coverage = nullptr;
+  bool bulk_eligible = false;
+};
+
+WindowInputs collect_window_inputs(
+    const StageView& view, std::vector<compression::CompressedBlock> arrived,
+    const WindowFlow& flow, WindowInputs& held_early, ExecutionContext& context,
+    RunStats& stats) {
+  // Rejoin the normal flow before counting arrivals and caching owners.
+  if (!held_early.empty()) {
+    for (const auto& transfer : flow.transfers) {
+      if (transfer.dst != view.me || transfer.local_synthesis) continue;
+      const auto entry = held_early.find(transfer.id);
+      if (entry == held_early.end()) continue;
+      arrived.push_back(std::move(entry->second));
+      held_early.erase(entry);
+      if (auto* obs = g_stage_prefetch_observer) obs->packets_consumed++;
+    }
+  }
+  if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
+    throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
+                   " blocks, expected " + std::to_string(flow.expected_arrivals) +
+                   " for rank " + std::to_string(view.me) + "'s groups");
+  }
+  for (const auto& block : arrived) stats.transfer_payload_bytes += block.meta.payload_len;
+  if constexpr (kContractChecks) {
+    std::set<BlockId> expected_arrival_ids;
+    for (const auto& transfer : flow.transfers) {
+      if (transfer.dst == view.me && !transfer.local_synthesis)
+        expected_arrival_ids.insert(transfer.id);
+    }
+    verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
+  }
+  std::set<BlockId> owner_arrivals(flow.owner_arrival_ids.begin(),
+                                   flow.owner_arrival_ids.end());
+  WindowInputs inputs;
+  inputs.reserve(arrived.size() + flow.synthesized_alias_ids.size());
+  for (auto& block : arrived) {
+    const BlockId id = block.id;
+    if (owner_arrivals.count(id) != 0) {
+      context.store_remote_alias_owner(std::move(block));
+    } else {
+      inputs.insert_or_assign(id, std::move(block));
+    }
+  }
+  for (const BlockId id : flow.synthesized_alias_ids) {
+    const auto found = view.run.alias_plan->alias_metadata.find(id);
+    if (found == view.run.alias_plan->alias_metadata.end())
+      throw_protocol("missing alias metadata for synthesized block " + std::to_string(id));
+    compression::CompressedBlock block;
+    block.id = id;
+    block.meta.representation = compression::Representation::kAlias;
+    block.meta.amplitude_count = static_cast<std::uint32_t>(view.it.layout().block_amplitudes());
+    block.meta.payload_len = 0;
+    block.meta.params = compression::OrbitAliasParams{
+        found->second.owner, found->second.parity, found->second.local_xor,
+        found->second.phase};
+    compression::validate_block_meta(block.meta);
+    inputs.insert_or_assign(id, std::move(block));
+  }
+  return inputs;
+}
+
+// 统一输入退休实现;调用点严格保留两种退休时点:
+// 1) 预启动组提前退休(retire_early, 输出分配前 via before_output);
+// 2) 普通路径发布后退休(publish_outputs 之后)。
+void retire_window_inputs(const StageView& view, const WindowSchedule& window,
+                          const WindowFlow& flow, std::optional<std::uint64_t> local_group,
+                          SourceRetirement& source_retirement) {
+  if (view.run.route) {
+    if (view.coverage)
+      source_retirement.retire_zero_groups(window, *view.run.route, view.bulk_eligible);
+    for (auto id : flow.sent_ids) source_retirement.consume(id);
+    if (local_group && !flow.local_zero)
+      view.run.route->for_ids(view.it, *local_group, view.me,
+                              [&](BlockId id) { source_retirement.consume(id); });
+    return;
+  }
+  if (view.local_ptr != nullptr) {
+    for (const auto* entries : {&view.local_ptr->held, &view.local_ptr->retire_extra}) {
+      view.local_ptr->for_window(
+          *entries, window.visit_begin(), window.visit_end(),
+          [&](std::uint64_t, BlockId id) { source_retirement.consume(id); });
+    }
+    return;
+  }
+  for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+    const auto group = window.group_at(i);
+    for (std::uint64_t slot = 0; slot < view.bpg; ++slot)
+      source_retirement.consume(view.it.block_id(group, slot));
+  }
+}
+
+void offer_next_refill(const StageView& view, std::uint64_t visit,
+                       ExecutionContext& context) {
+  if (visit >= view.group_count || view.run.decision.trial_active ||
+      admission_participates(view.run.options.window_host_budget_mb,
+                             view.run.options.host_memory_budget_mb, kContractChecks) ||
+      !context.can_refill_group(view.bpg))
+    return;
+  const auto later = view.run.scheduler.schedule(
+      view.run.decision.schedule, visit,
+      view.run.scheduler.candidate_count(view.run.decision.schedule, visit));
+  const auto group = later.local_group(view.me);
+  if (!group || (view.coverage && view.coverage->complete(*group))) return;
+  std::vector<const compression::CompressedBlock*> blocks;
+  blocks.reserve(view.bpg);
+  for (std::uint64_t r = 0; r < view.bpg; ++r) {
+    const auto id = view.it.block_id(*group, r);
+    if (view.run.current.holder(id) != view.me) return;
+    const auto& block = view.run.state.read_held(id);
+    if (block.meta.representation != compression::Representation::kZero &&
+        (block.payload.tier != MemoryTier::kDevice ||
+         (block.meta.representation != compression::Representation::kQuantized &&
+          !compression::is_native_structure_path(block.meta.representation))))
+      return;
+    blocks.push_back(&block);
+  }
+  if (!all_zero_inputs(blocks)) context.offer_refill(std::move(blocks));
+}
+
+void finalize_alias_trial_group(const StageView& view, std::uint64_t local_group,
+                                bool executed,
+                                std::vector<compression::CompressedBlock>& outputs,
+                                CompressedState& destination, ExecutionContext& context,
+                                RunStats& stats) {
+  std::vector<const compression::CompressedBlock*> owner_blocks;
+  const bool collect_owners =
+      executed &&
+      (!view.run.decision.schedule.pair || view.run.decision.schedule.is_mate(local_group));
+  if (collect_owners) {
+    owner_blocks.resize(static_cast<std::size_t>(outputs.size()));
+    if (view.run.decision.schedule.pair) {
+      for (std::uint64_t slot = 0; slot < view.bpg; ++slot) {
+        const BlockId owner_id =
+            view.it.block_id(local_group, slot) ^ view.run.decision.block_xor;
+        if (!destination.is_held(owner_id))
+          throw_protocol("alias owner packet is not yet published: " +
+                         std::to_string(owner_id));
+        owner_blocks[static_cast<std::size_t>(slot)] = &destination.read_held(owner_id);
+      }
+    } else {
+      for (std::uint64_t slot = 0; slot < view.bpg; ++slot) {
+        owner_blocks[static_cast<std::size_t>(slot)] =
+            &outputs[static_cast<std::size_t>(slot ^ view.run.decision.slot_xor)];
+      }
+    }
+  }
+  stats.aliases_committed += context.finalize_orbit_alias_group(
+      local_group, outputs, owner_blocks.data());
 }
 
 }  // namespace
@@ -289,6 +455,15 @@ communication::ExchangeOperation prefetch_stage(const BlockGroupIterator& it, St
 // ordered publication and source retirement. Each group is re-certified once
 // from its saved incoming balance; an owner packet that is itself an alias
 // is rejected.
+
+void set_stage_prefetch_observer_for_test(StagePrefetchObserver* observer) noexcept {
+  g_stage_prefetch_observer = observer;
+}
+
+StagePrefetchObserver* stage_prefetch_observer_for_test() noexcept {
+  return g_stage_prefetch_observer;
+}
+
 StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunContext& run) {
   const PreparedGateGroup& prep = run.prep;
   const StageDistribution& current = run.current;
@@ -344,6 +519,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         group_count <= (1u << 20) && group_count >= 8ULL * static_cast<unsigned>(state.shard_size()))
       coverage.emplace(it);
     const bool bulk_eligible = coverage && use_zero_directory(options, state.layout());
+    const StageView stage_view{it, run, me, bpg, group_count, local_ptr,
+                               coverage ? &*coverage : nullptr, bulk_eligible};
     std::optional<SourceRetirement> source_retirement;
     if (controlled)
       source_retirement.emplace(state, current, me, alias_table, coverage ? &*coverage : nullptr);
@@ -420,67 +597,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     };
     auto collect_inputs = [&](std::vector<compression::CompressedBlock> arrived,
                               const WindowFlow& flow) {
-      // Rejoin the normal flow before counting arrivals and caching owners.
-      if (!held_early.empty()) {
-        for (const auto& transfer : flow.transfers) {
-          if (transfer.dst != me || transfer.local_synthesis) continue;
-          const auto entry = held_early.find(transfer.id);
-          if (entry == held_early.end()) continue;
-          arrived.push_back(std::move(entry->second));
-          held_early.erase(entry);
-        }
-      }
-      if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
-        throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
-                       " blocks, expected " + std::to_string(flow.expected_arrivals) +
-                       " for rank " + std::to_string(me) + "'s groups");
-      }
-      for (const auto& block : arrived) stats.transfer_payload_bytes += block.meta.payload_len;
-      if constexpr (kContractChecks) {
-        // Unified (BlockId, dst) plan fixes the exact wire arrival set:
-        // ordinary inputs plus first-touch owner-cache packets; local inputs,
-        // cache hits and locally synthesized kAlias metadata never touch wire.
-        std::set<BlockId> expected_arrival_ids;
-        for (const auto& transfer : flow.transfers) {
-          if (transfer.dst == me && !transfer.local_synthesis)
-            expected_arrival_ids.insert(transfer.id);
-        }
-        verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
-      }
-      std::set<BlockId> owner_arrivals(flow.owner_arrival_ids.begin(),
-                                       flow.owner_arrival_ids.end());
-      WindowInputs inputs;
-      inputs.reserve(arrived.size() + flow.synthesized_alias_ids.size());
-      for (auto& block : arrived) {
-        const BlockId id = block.id;
-        if (owner_arrivals.count(id) != 0) {
-          // Cached copy serves both the alias reload and any ordinary input
-          // in this or later windows; pointers remain stable in the map.
-          context.store_remote_alias_owner(std::move(block));
-        } else {
-          inputs.emplace(id, std::move(block));
-        }
-      }
-      for (const BlockId id : flow.synthesized_alias_ids) {
-        if (!alias_plan) continue;
-        const auto found = alias_plan->alias_metadata.find(id);
-        if (found == alias_plan->alias_metadata.end())
-          throw_protocol("missing routed orbit alias metadata for local synthesis");
-        compression::CompressedBlock block;
-        block.id = id;
-        block.meta.representation = compression::Representation::kAlias;
-        block.meta.format_version = compression::kFormatVersion;
-        block.meta.scalar_type = compression::ScalarType::kFp32;
-        block.meta.amplitude_count =
-            static_cast<std::uint32_t>(it.layout().block_amplitudes());
-        block.meta.payload_len = 0;
-        block.meta.params = compression::OrbitAliasParams{
-            found->second.owner, found->second.parity, found->second.local_xor,
-            found->second.phase};
-        compression::validate_block_meta(block.meta);
-        inputs.insert_or_assign(id, std::move(block));
-      }
-      return inputs;
+      return collect_window_inputs(stage_view, std::move(arrived), flow,
+                                   held_early, context, stats);
     };
 
     auto input_flow = [&](const WindowSchedule& w) {
@@ -510,6 +628,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
             const auto entry = sent_early.find(block->id);
             if (entry == sent_early.end() || entry->second != peer.dst) return false;
             sent_early.erase(entry);
+            if (auto* obs = g_stage_prefetch_observer) obs->duplicates_suppressed++;
             return true;
           };
           blocks.erase(std::remove_if(blocks.begin(), blocks.end(), sent), blocks.end());
@@ -623,34 +742,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
       };
 
-      // A deterministic window can have a fully local input group even in
-      // a distributed stage. Only peek at that rank's held, resident inputs.
-      // The usual exchange, admission and retirement still run in order.
       auto offer_refill = [&](std::uint64_t visit) {
-        if (visit >= group_count || decision.trial_active ||
-            admission_participates(options.window_host_budget_mb,
-                                   options.host_memory_budget_mb, kContractChecks) ||
-            !context.can_refill_group(bpg))
-          return;
-        const auto later = scheduler.schedule(
-            decision.schedule, visit, scheduler.candidate_count(decision.schedule, visit));
-        const auto group = later.local_group(me);
-        // A proven zero group never needs resident inputs for refill.
-        if (!group || (coverage && coverage->complete(*group))) return;
-        std::vector<const compression::CompressedBlock*> blocks;
-        blocks.reserve(bpg);
-        for (std::uint64_t r = 0; r < bpg; ++r) {
-          const auto id = it.block_id(*group, r);
-          if (current.holder(id) != me) return;
-          const auto& block = state.read_held(id);
-          if (block.meta.representation != compression::Representation::kZero &&
-              (block.payload.tier != MemoryTier::kDevice ||
-               (block.meta.representation != compression::Representation::kQuantized &&
-                !compression::is_native_structure_path(block.meta.representation))))
-            return;
-          blocks.push_back(&block);
-        }
-        if (!all_zero_inputs(blocks)) context.offer_refill(std::move(blocks));
+        offer_next_refill(stage_view, visit, context);
       };
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
@@ -707,32 +800,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       // SourceRetirement still holds owners needed by later aliases.
       const bool bulk_zero = flow.local_zero && bulk_eligible;
       const auto retire_inputs = [&] {
-        if (run.route) {
-          // A zero executor may still have sent inputs to active peers.
-          // Every rank also retires its own part of each omitted group.
-          if (coverage) source_retirement->retire_zero_groups(window, *run.route, bulk_eligible);
-          for (auto id : flow.sent_ids) source_retirement->consume(id);
-          if (local_group && !flow.local_zero)
-            run.route->for_ids(it, *local_group, me,
-                               [&](BlockId id) { source_retirement->consume(id); });
-          return;
-        }
-        if (local_ptr != nullptr) {
-          // Retire set = held ∪ retire_extra (disjoint, each id once).
-          // Consume is order-independent across the two segments:
-          // retire_if_done defers an owner with outstanding alias reads
-          // and re-checks when the alias consume lands (either order).
-          for (const auto* entries : {&local_ptr->held, &local_ptr->retire_extra}) {
-            local_ptr->for_window(*entries, window.visit_begin(), window.visit_end(),
-                                  [&](std::uint64_t, BlockId id) { source_retirement->consume(id); });
-          }
-          return;
-        }
-        for (std::uint64_t i = 0; i < window.group_count(); ++i) {
-          const auto group = window.group_at(i);
-          for (std::uint64_t slot = 0; slot < bpg; ++slot)
-            source_retirement->consume(it.block_id(group, slot));
-        }
+        retire_window_inputs(stage_view, window, flow, local_group, *source_retirement);
       };
       const bool retire_early =
           source_retirement && group_op && group_op->gates_prelaunched();
@@ -749,40 +817,14 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           const auto id = block.id;
           if (!run.prefetch->received.emplace(id, std::move(block)).second)
             throw_protocol("duplicate early packet");
+          if (auto* obs = g_stage_prefetch_observer) obs->packets_received++;
         }
         early_op.reset();
       }
       auto outputs = std::move(computed.outputs);
       if (decision.trial_active && local_group) {
-        // 同卡配对/组内统一 Trial 收尾:Owner 包由流水线解析(配对组取已发布
-        // destination、组内取本组输出),上下文解码并实测后整组认证安装。
-        // 上下文报告实际安装的 OrbitAlias 数;Zero 替换不计 Alias 提交。
-        // 全零跳过组未经 observe:owner_blocks 为空,收尾直接返回并复位状态。
-        std::vector<const compression::CompressedBlock*> owner_blocks;
-        const bool collect_owners =
-            computed.executed &&
-            (!decision.schedule.pair || decision.schedule.is_mate(*local_group));
-        if (collect_owners) {
-          owner_blocks.resize(static_cast<std::size_t>(outputs.size()));
-          if (decision.schedule.pair) {
-            for (std::uint64_t slot = 0; slot < bpg; ++slot) {
-              const BlockId owner_id =
-                  it.block_id(*local_group, slot) ^ decision.block_xor;
-              if (!destination.is_held(owner_id))
-                throw_protocol("alias owner packet is not yet published: " +
-                               std::to_string(owner_id));
-              owner_blocks[static_cast<std::size_t>(slot)] =
-                  &destination.read_held(owner_id);
-            }
-          } else {
-            for (std::uint64_t slot = 0; slot < bpg; ++slot) {
-              owner_blocks[static_cast<std::size_t>(slot)] =
-                  &outputs[static_cast<std::size_t>(slot ^ decision.slot_xor)];
-            }
-          }
-        }
-        stats.aliases_committed += context.finalize_orbit_alias_group(
-            *local_group, outputs, owner_blocks.data());
+        finalize_alias_trial_group(stage_view, *local_group, computed.executed,
+                                   outputs, destination, context, stats);
       }
       // 质量绑定由唯一组操作对象收口(begin 在其 advance 内,恰好一次);
       // 全零跳过组从未 begin(group_op 为空),无收口动作。

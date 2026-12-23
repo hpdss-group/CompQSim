@@ -50,6 +50,18 @@ std::vector<orbit_alias_table::Record> build_alias_table(
 
 // Transfers between adjacent paired stages. The next stage can consume
 // packets only after the producer has passed its normal commit checks.
+// 测试专用跨阶段预取观察器(内部符号,不进公开 API,无热路径同步)。
+struct StagePrefetchObserver {
+  std::uint64_t stages_started = 0;
+  std::uint64_t packets_sent = 0;
+  std::uint64_t packets_received = 0;
+  std::uint64_t packets_consumed = 0;
+  std::uint64_t duplicates_suppressed = 0;
+};
+
+void set_stage_prefetch_observer_for_test(StagePrefetchObserver* observer) noexcept;
+StagePrefetchObserver* stage_prefetch_observer_for_test() noexcept;
+
 struct StagePrefetch {
   const ExecutionPlan& plan;
   std::unordered_map<BlockId, int> sent;

@@ -371,6 +371,7 @@
         nullptr,after_submit && pace_encode_);
   }
 
+  bool encode_batch_pending() const override { return encode_window_.pending(); }
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
     const auto bank = banks_->current_bank();

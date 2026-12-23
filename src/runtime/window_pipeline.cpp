@@ -30,6 +30,7 @@
 #include "runtime/runtime_trace.hpp"
 #include "runtime/transport_setup.hpp"
 #include "runtime/window_admission.hpp"
+#include "runtime/prefetch_controller.hpp"
 
 namespace compqsim {
 namespace {
@@ -244,50 +245,8 @@ void publish_outputs(CompressedState& state, const Options& options,
 
 namespace window_detail {
 
-// A received window can belong to a rank with no current work. Its inputs
-// have not necessarily been inspected, so only kZero permits a zero skip.
-// The next iteration adopts the operation exactly once, whether it is
-// still in flight or was completed at the common handoff below.
-struct PrefetchController {
-  enum class State { kIdle, kExchangeInFlight, kReceived, kZero, kGroupPrepared };
-  State state = State::kIdle;
-  WindowSchedule window;               // 下一窗口(已缩)
-  WindowFlow flow;                     // 其输入流(计数/撤销信息)
-  // Transient footprints of the prefetched window, computed at its planning
-  // time (before its delivered-owner keys enter the registry).
-  std::vector<std::uint64_t> footprints;
-  std::optional<communication::ExchangeOperation> op; // 在途交换(空 = 无)
-  std::optional<WindowInputs> ready_inputs;
-  std::optional<GroupOperation> ready_group;
-
-  bool adopt_inflight(WindowSchedule& out_window, WindowFlow& out_flow,
-                      std::optional<communication::ExchangeOperation>& out_op) {
-    if (state == State::kIdle) return false;
-    // 不变式:已提交状态蕴含交换对象存在;空 op 是驱动内部状态
-    // 错误,显式协议错优于解引用空 optional。
-    if (!op) throw_protocol("prefetch submitted without in-flight exchange");
-    out_window = window;
-    out_flow = std::move(flow);
-    out_op.emplace(std::move(*op));
-    op.reset();
-    if (state == State::kExchangeInFlight) state = State::kIdle;
-    // Completed windows keep their inputs until take_ready().
-    return true;
-  }
-  bool take_ready(WindowInputs& out_inputs,
-                  std::optional<GroupOperation>& out_prepared) {
-    if (state == State::kIdle || state == State::kExchangeInFlight) return false;
-    // 不变式:就绪状态蕴含输入已物化(全零组无 ready_group 除外)。
-    if (!ready_inputs)
-      throw_protocol("prefetch ready state without materialized inputs");
-    out_inputs = std::move(*ready_inputs);
-    if (ready_group) out_prepared.emplace(std::move(*ready_group));
-    ready_group.reset();
-    ready_inputs.reset();
-    state = State::kIdle;
-    return true;
-  }
-};
+using PrefetchController =
+    BasicPrefetchController<communication::ExchangeOperation, WindowInputs, GroupOperation>;
 
 namespace {
 
@@ -612,34 +571,32 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       WindowSchedule window;
       WindowFlow flow;
       std::vector<std::uint64_t> current_footprints;
-      std::optional<communication::ExchangeOperation> input_op;
-      if (prefetch.adopt_inflight(window, flow, input_op)) {
-        // 上一轮已准入并提交的下一窗口:沿原完成点收尾。其瞬态足迹已在
-        // 提交时按登记快照算好(见 prepare_window),直接沿用。
-        current_footprints = std::move(prefetch.footprints);
+      WindowInputs inputs;
+      std::optional<GroupOperation> group_op;
+      bool prefetched_zero = false;
+      if (auto adopted = prefetch.adopt()) {
+        // 上一轮已准入并提交的下一窗口:单步原子接管全部所有权并复位预取器。
+        // 其瞬态足迹已在提交时按登记快照算好(见 prepare_window),直接沿用。
+        window = adopted->window;
+        flow = std::move(adopted->flow);
+        current_footprints = std::move(adopted->footprints);
+        prefetched_zero = adopted->prefetched_zero;
+        if (adopted->ready_inputs) {
+          inputs = std::move(*adopted->ready_inputs);
+          if (adopted->ready_group) group_op.emplace(std::move(*adopted->ready_group));
+        } else {
+          inputs = collect_inputs(adopted->in_flight_op->complete(), flow);
+        }
       } else {
         window = admit_or_throw(cursor);
         auto submitted = submit_window_input(window);
         flow = std::move(submitted.flow);
         current_footprints = std::move(submitted.footprints);
-        input_op.emplace(std::move(submitted.op));
-      }
-      WindowInputs inputs;
-      std::optional<GroupOperation> group_op;
-      const bool prefetched_zero = prefetch.state == PrefetchController::State::kZero;
-      if (prefetch.take_ready(inputs, group_op)) {
-        // 已物化输入(ready_group 可空,如全零组)直接取走。
-      } else {
-        inputs = collect_inputs(input_op->complete(), flow);
+        inputs = collect_inputs(submitted.op.complete(), flow);
       }
 
       const auto local_group = window.local_group(me);
       const auto next_cursor = cursor + window.group_count();
-      auto receive_window = [&] {
-        prefetch.ready_inputs.emplace(
-            collect_inputs(prefetch.op->complete(), prefetch.flow));
-        prefetch.state = PrefetchController::State::kReceived;
-      };
       auto prepare_window = [&] {
         if (next_cursor >= group_count) return;
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
@@ -657,19 +614,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
             next_cursor, WindowDemand{coexistence, pending_payload, pending_meta}, false);
         if (next_res.window.group_count() != 0 && next_res.prefetch_ok) {
           // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
-          if (prefetch.state != PrefetchController::State::kIdle)
-            throw_protocol("prefetch submit while previous prefetch is not idle");
-          prefetch.window = next_res.window;
-          auto submitted = submit_window_input(prefetch.window);
-          prefetch.flow = std::move(submitted.flow);
-          prefetch.footprints = std::move(submitted.footprints);
-          prefetch.op.emplace(std::move(submitted.op));
-          prefetch.state = PrefetchController::State::kExchangeInFlight;
+          auto submitted = submit_window_input(next_res.window);
+          prefetch.submit(next_res.window, std::move(submitted.flow),
+                          std::move(submitted.footprints), std::move(submitted.op));
           // C4/C5:不再提前阻塞 receive;后继接管由编码批次安全点的
           // 提供器有界 poll 驱动(poll()==true ⇒ complete() 纯本地)。
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
-
       };
 
       // A deterministic window can have a fully local input group even in
@@ -704,41 +655,39 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
         poll_early();
-        if (!overlap_groups || prefetch.state == PrefetchController::State::kIdle) return nullptr;
-        if (prefetch.state == PrefetchController::State::kGroupPrepared)
-          return &*prefetch.ready_group;
-        if (prefetch.state == PrefetchController::State::kZero) return nullptr;
-        if (prefetch.flow.local_zero) return nullptr;
-        const auto& next = prefetch.window;
+        if (!overlap_groups || prefetch.is_idle()) return nullptr;
+        if (auto* prepared = prefetch.prepared_group()) return prepared;
+        if (prefetch.is_zero()) return nullptr;
+        if (prefetch.flow().local_zero) return nullptr;
+        const auto& next = prefetch.window();
         const auto group = next.local_group(me);
         if (!group) return nullptr;
         const auto g = *group;
 
-        if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
+        if (prefetch.is_in_flight()) {
           // Rank-local speculation must never wait for a peer (C5):
           // 有界 poll 一次;就绪后 complete() 为纯本地组装(计划 C4)。
-          if (!prefetch.op->poll()) return nullptr;
-          receive_window();
+          if (!prefetch.poll_inflight()) return nullptr;
+          prefetch.complete_receive(collect_inputs);
         }
         // Use the shared decoder before the current group starts native
         // compression. Publication stays in the original window order.
-        auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state, context,
+        auto blocks = group_input_blocks(it, g, bpg, prefetch.ready_inputs(), state, context,
                                          &stats.alias_owner_cache_hits);
         if (all_zero_inputs(blocks)) {
-          prefetch.state = PrefetchController::State::kZero;
+          prefetch.mark_zero();
           return nullptr;
         }
-        prefetch.ready_group.emplace(prep, it, g, options, context,
-                                    std::move(blocks), true,
-                                    state.reconstruction_gain(), bank, &state);
-        prefetch.state = PrefetchController::State::kGroupPrepared;
+        auto& prepared = prefetch.prepare_group(prep, it, g, options, context,
+                                                std::move(blocks), true,
+                                                state.reconstruction_gain(), bank, &state);
         offer_refill(next_cursor + next.group_count());
-        return &*prefetch.ready_group;
+        return &prepared;
       };
       auto poll_next = [&] {
         poll_early();
-        if (prefetch.state == PrefetchController::State::kExchangeInFlight) {
-          prefetch.op->poll();
+        if (prefetch.is_in_flight()) {
+          prefetch.poll_inflight();
           if constexpr (kProfiling) stats.async_overlap_polls++;
         }
       };

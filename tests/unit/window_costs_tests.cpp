@@ -16,6 +16,7 @@
 #include "support/block_fixture.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/window_costs.hpp"
+#include "runtime/prefetch_controller.hpp"
 #include "runtime/window_driver.hpp"
 #include "state/orbit_alias_table.hpp"
 #include "runtime/window_scheduler.hpp"
@@ -740,4 +741,158 @@ TEST_CASE("footprint pricing must precede registering delivered owner keys",
   // pricing treats it as already resident and drops the charge.
   CHECK(fp_before_register[1] > fp_after_register[1]);
   CHECK(fp_before_register[1] - fp_after_register[1] >= memory::MemoryManager::round_capacity(100) + kMaxEnvelopeBytes);
+}
+
+TEST_CASE("PrefetchController enforces 5-state transitions and atomic single handoff",
+          "[window-costs][prefetch-state-machine]") {
+  struct FakeExchange {
+    bool ready = false;
+    int poll_calls = 0;
+    int complete_calls = 0;
+    int payload = 42;
+    bool poll() {
+      ++poll_calls;
+      return ready;
+    }
+    int complete() {
+      ++complete_calls;
+      return payload;
+    }
+  };
+  struct FakeInputs {
+    int value = 0;
+  };
+  struct FakeGroup {
+    int id = 0;
+    explicit FakeGroup(int v) : id(v) {}
+  };
+  using Controller =
+      compqsim::window_detail::BasicPrefetchController<FakeExchange, FakeInputs, FakeGroup>;
+  using State = Controller::State;
+
+  const auto make_window = [] {
+    const auto sched = ordinary_stage_schedule(4, 2, ExecutorPolicy::kRoundRobin);
+    return WindowSchedule(sched, 0, 2);
+  };
+  const auto collect = [](int raw, const WindowFlow&) { return FakeInputs{raw + 1}; };
+
+  SECTION("Idle -> ExchangeInFlight -> atomic adopt -> Idle (single handoff)") {
+    Controller ctrl;
+    CHECK(ctrl.is_idle());
+    CHECK_FALSE(ctrl.poll_inflight());
+    CHECK(ctrl.prepared_group() == nullptr);
+    CHECK_FALSE(ctrl.adopt().has_value());
+    CHECK_THROWS(ctrl.window());
+    CHECK_THROWS(ctrl.flow());
+    CHECK_THROWS(ctrl.ready_inputs());
+
+    ctrl.submit(make_window(), WindowFlow{}, {128}, FakeExchange{false, 0, 0, 10});
+    CHECK(ctrl.state() == State::kExchangeInFlight);
+    CHECK_FALSE(ctrl.poll_inflight());
+    CHECK_THROWS(ctrl.ready_inputs());
+
+    auto adopted = ctrl.adopt();
+    REQUIRE(adopted.has_value());
+    CHECK(ctrl.is_idle());
+    CHECK(adopted->in_flight_op.has_value());
+    CHECK_FALSE(adopted->ready_inputs.has_value());
+    CHECK_FALSE(adopted->ready_group.has_value());
+    CHECK_FALSE(adopted->prefetched_zero);
+    CHECK(adopted->footprints == std::vector<std::uint64_t>{128});
+    CHECK(adopted->in_flight_op->complete() == 10);
+    // Second adopt must return nullopt (every input adopted at most once).
+    CHECK_FALSE(ctrl.adopt().has_value());
+  }
+
+  SECTION("Idle -> ExchangeInFlight -> Received -> atomic adopt -> Idle") {
+    Controller ctrl;
+    ctrl.submit(make_window(), WindowFlow{}, {64}, FakeExchange{true, 0, 0, 20});
+    CHECK(ctrl.poll_inflight());
+    ctrl.complete_receive(collect);
+    CHECK(ctrl.state() == State::kReceived);
+    CHECK(ctrl.ready_inputs().value == 21);
+    CHECK_FALSE(ctrl.poll_inflight());
+
+    auto adopted = ctrl.adopt();
+    REQUIRE(adopted.has_value());
+    CHECK(ctrl.is_idle());
+    CHECK_FALSE(adopted->in_flight_op.has_value());
+    REQUIRE(adopted->ready_inputs.has_value());
+    CHECK(adopted->ready_inputs->value == 21);
+    CHECK_FALSE(adopted->ready_group.has_value());
+    CHECK_FALSE(adopted->prefetched_zero);
+  }
+
+  SECTION("Idle -> ExchangeInFlight -> Received -> Zero -> atomic adopt -> Idle") {
+    Controller ctrl;
+    ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{true, 0, 0, 30});
+    ctrl.complete_receive(collect);
+    ctrl.mark_zero();
+    CHECK(ctrl.is_zero());
+
+    auto adopted = ctrl.adopt();
+    REQUIRE(adopted.has_value());
+    CHECK(ctrl.is_idle());
+    CHECK_FALSE(adopted->in_flight_op.has_value());
+    REQUIRE(adopted->ready_inputs.has_value());
+    CHECK(adopted->ready_inputs->value == 31);
+    CHECK_FALSE(adopted->ready_group.has_value());
+    CHECK(adopted->prefetched_zero);
+  }
+
+  SECTION("Idle -> ExchangeInFlight -> Received -> GroupPrepared -> atomic adopt -> Idle") {
+    Controller ctrl;
+    ctrl.submit(make_window(), WindowFlow{}, {256}, FakeExchange{true, 0, 0, 40});
+    ctrl.complete_receive(collect);
+    auto& grp = ctrl.prepare_group(99);
+    CHECK(grp.id == 99);
+    CHECK(ctrl.is_group_prepared());
+    REQUIRE(ctrl.prepared_group() != nullptr);
+    CHECK(ctrl.prepared_group()->id == 99);
+
+    auto adopted = ctrl.adopt();
+    REQUIRE(adopted.has_value());
+    CHECK(ctrl.is_idle());
+    CHECK_FALSE(adopted->in_flight_op.has_value());
+    REQUIRE(adopted->ready_inputs.has_value());
+    CHECK(adopted->ready_inputs->value == 41);
+    REQUIRE(adopted->ready_group.has_value());
+    CHECK(adopted->ready_group->id == 99);
+    CHECK_FALSE(adopted->prefetched_zero);
+  }
+
+  SECTION("Illegal transitions throw protocol errors without masking") {
+    Controller ctrl;
+    CHECK_THROWS(ctrl.complete_receive(collect));
+    CHECK_THROWS(ctrl.mark_zero());
+    CHECK_THROWS(ctrl.prepare_group(1));
+
+    ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{true, 0, 0, 5});
+    // Cannot double-submit, mark_zero, or prepare_group while in flight.
+    CHECK_THROWS(ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{}));
+    CHECK_THROWS(ctrl.mark_zero());
+    CHECK_THROWS(ctrl.prepare_group(1));
+
+    ctrl.complete_receive(collect);
+    // Cannot submit or receive again while received.
+    CHECK_THROWS(ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{}));
+    CHECK_THROWS(ctrl.complete_receive(collect));
+
+    ctrl.mark_zero();
+    // Cannot submit, receive, mark_zero, or prepare_group from kZero.
+    CHECK_THROWS(ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{}));
+    CHECK_THROWS(ctrl.complete_receive(collect));
+    CHECK_THROWS(ctrl.mark_zero());
+    CHECK_THROWS(ctrl.prepare_group(1));
+    REQUIRE(ctrl.adopt().has_value());
+
+    ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{true, 0, 0, 7});
+    ctrl.complete_receive(collect);
+    ctrl.prepare_group(77);
+    // Cannot submit, receive, mark_zero, or prepare_group again from kGroupPrepared.
+    CHECK_THROWS(ctrl.submit(make_window(), WindowFlow{}, {}, FakeExchange{}));
+    CHECK_THROWS(ctrl.complete_receive(collect));
+    CHECK_THROWS(ctrl.mark_zero());
+    CHECK_THROWS(ctrl.prepare_group(88));
+  }
 }

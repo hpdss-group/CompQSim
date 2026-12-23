@@ -115,7 +115,7 @@ bool GroupOperation::advance(SuccessorProvider successor_provider,
     // C5 两阶段:构建(批前安全点;重载须先于本批编码准备提交,否则与
     // prepared 编码重叠)→ 启动门(批内回调;仅切换 bank 提交门,不触编码器)。
     auto build_successor = [&] {
-      if (successor_ || !successor_provider) return;
+      if (successor_ || !successor_provider || context_->encode_batch_pending()) return;
       successor_ = successor_provider();  // 有界:未就绪返回 nullptr
       if (successor_) {
         // 构建已切到后继 bank(构造期选择+重载提交);批准备前恢复本组 bank。

@@ -129,6 +129,8 @@ class ExecutionContext : public QueryContext {
   // host callback runs synchronously after batch submission, before its wait.
   virtual void prepare_group_encode_batch_for_ids(std::uint64_t, std::uint64_t,
       const BlockId*, void (*)(void*) = nullptr, void* = nullptr) {}
+  // 是否存在尚未消费完毕的已准备编码批次(用于界定批前安全点)。
+  virtual bool encode_batch_pending() const { return false; }
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。

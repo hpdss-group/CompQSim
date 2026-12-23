@@ -80,6 +80,8 @@ BlockGroupIterator::BlockGroupIterator(const StateLayout& layout,
   if (static_cast<std::uint64_t>(b) + inner_.size() > kMaxQubits) {
     throw_invalid("working set width b+|inner| must be <= 63");
   }
+  contiguous_ = inner_.empty() || inner_.back() - inner_.front() + 1 == inner_.size();
+  offset_ = inner_.empty() ? 0 : inner_.front() - b;
   blocks_per_group_ = std::uint64_t{1} << inner_.size();
   group_count_ = layout_.num_blocks() / blocks_per_group_;
 }
@@ -92,6 +94,10 @@ BlockId BlockGroupIterator::block_id(std::uint64_t group, std::uint64_t rank) co
   if (rank >= blocks_per_group_) {
     throw_invalid("rank " + std::to_string(rank) + " out of range (blocks_per_group=" +
                   std::to_string(blocks_per_group_) + ")");
+  }
+  if (contiguous_) {
+    const auto low = (BlockId{1} << offset_) - 1;
+    return (group & low) | (rank << offset_) | ((group & ~low) << inner_.size());
   }
   BlockId id = 0;
   std::size_t inner_idx = 0;
@@ -118,6 +124,12 @@ BlockGroupIterator::GroupSlot BlockGroupIterator::locate(BlockId id) const {
   }
   // 与 block_id 同一比特交织的逆向抽取(互逆由单测穷举验证)。
   GroupSlot out;
+  if (contiguous_) {
+    const auto low = (BlockId{1} << offset_) - 1;
+    out.group = (id & low) | ((id >> inner_.size()) & ~low);
+    out.slot = (id >> offset_) & (blocks_per_group_ - 1);
+    return out;
+  }
   std::size_t inner_idx = 0;
   std::size_t outer_idx = 0;
   for (std::uint32_t j = layout_.block_qubits; j < layout_.num_qubits; ++j) {

@@ -174,6 +174,16 @@ struct CompressedBlock {
   void reset() noexcept;
 };
 
+// Only this canonical form may be represented by a presence bit or
+// reconstructed locally without reading the original packet.
+inline bool is_canonical_zero(const CompressedBlock& block, std::uint64_t amplitudes) noexcept {
+  const auto& m = block.meta;
+  return m.representation == Representation::kZero && m.amplitude_count == amplitudes &&
+         m.format_version == kFormatVersion && m.scalar_type == ScalarType::kFp32 &&
+         std::holds_alternative<ZeroParams>(m.params) && !m.payload_len &&
+         block.payload.null() && !block.payload.capacity;
+}
+
 // 有损表示谓词(精确性见 exactness())。
 inline bool is_lossy_representation(Representation representation) noexcept {
   return exactness(representation) == Exactness::kLossy;

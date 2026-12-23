@@ -1,11 +1,11 @@
 #include "runtime/window_driver.hpp"
+#include "runtime/runtime.hpp"
 #include "runtime/window_driver_internal.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_admission.hpp"
 #include "state/orbit_alias_table.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -74,27 +74,17 @@ void verify_stage_distribution(const BlockGroupIterator& it,
 }
 
 
-// ---- Window admission: independent width and prefetch reductions ----
+// ---- Stage quality reduction ----
 
-compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks,
+compression::StageQuality reduce_quality(const StageQualityRecords& blocks, std::uint64_t expected_blocks,
                                          const compression::NumericBound& bound) {
   // Five quality moments, followed by nonfinite and total block counts.
-  std::array<double, 7> sums{};
-  sums[6] = double(blocks.size());
-  for (const auto& b : blocks) {
-    sums[0] += b.moments.n;
-    sums[1] += b.moments.o;
-    sums[2] += b.moments.d_re;
-    sums[3] += b.moments.d_im;
-    sums[4] += b.moments.e;
-    sums[5] += double(b.moments.nonfinite != 0);
-  }
+  auto sums = blocks.local_sums();
   communication::allreduce_sum_f64_span(sums.data(), sums.size());
   if (sums[6] != double(expected_blocks)) throw_protocol("incomplete stage quality summaries");
   const std::complex<double> projection = sums[0] > 0
       ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};
-  double residual = 0.0;
-  for (const auto& b : blocks) residual += compression::corrected_residual(b, projection, bound);
+  double residual = blocks.residual_sum(projection, bound);
   residual = communication::allreduce_sum_f64(residual);
   compression::QualityMoments moments;
   moments.n = sums[0]; moments.o = sums[1];
@@ -246,12 +236,12 @@ void commit_stage(const StageCommitParams& params) {
   {
     // 质量缓冲在本次归约期间与设备读回共存;作用域结束(含异常)即清零
     // 登记。缓存与长期索引仍由结果对象自行登记。
-    auto quality_blocks = context.take_trial_quality();
+    auto quality_blocks = context.take_quality_for_reduction();
     memory::HostLease quality_lease(
         "trial-quality:" + std::to_string(candidate.storage_set()),
-        quality_blocks.capacity() * sizeof(compression::BlockQuality));
+        quality_blocks.host_bytes());
     raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), params.stage_bound);
-    std::vector<compression::BlockQuality>().swap(quality_blocks);
+    quality_blocks = {};
   }
 
   const auto limits = context.certified_stage_limits();
@@ -336,7 +326,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const compression::RuntimeSwitches& switches,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
-                                      void* stage_capture_user, bool freshly_initialized) {
+                                      void* stage_capture_user, std::optional<StageDistribution> seed) {
   validate_plan_for_execute(plan, state.layout(), options);
   // 运行时开关由 simulate 启动时从单一 env 捕获派生并透传:trace 路径在
   // 整个执行期间固定,各事件不再逐次 getenv(进程外修改 env 不影响在途
@@ -360,10 +350,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const std::uint64_t block_bytes = plan.layout.block_bytes();
   RunStats& stats = context.stats();
 
-  // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
+  // 当前分布:首段直接生成或初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
   // Stage 内组不相交 ⇒ 窗口 N+1 的输入源仍是上一 Stage 的分布(未被本
   // Stage 更早窗口触碰),源推导因此静态可靠。
-  StageDistribution current = StageDistribution::initial(plan.layout, R);
+  const bool freshly_initialized = seed.has_value();
+  StageDistribution current = seed ? std::move(*seed) : StageDistribution::initial(plan.layout, R);
 
   // codec 合约由 Options::validate 保证仅 native/raw,故 native 与"受控"恒等;
   // 循环内每 stage 的确切语义由 StageMode 表达,不再层层派生布尔。
@@ -467,6 +458,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     if (mode != StageMode::kRaw) {
       candidate = std::make_unique<CompressedState>(plan.layout, me, R,
                                                     communication::allocate_run_id());
+      if (use_zero_directory(options, plan.layout))
+        candidate->enable_zero_directory();
       std::string reservation_error;
       try {
         if (!stage_bound_error.empty())
@@ -477,6 +470,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         CompressionStageConfig stage_config;
         stage_config.stage = si;
         stage_config.held_blocks = next_distribution.held_count(me);
+        stage_config.reduce_only = true;
         stage_config.blocks_per_group = bpg;
         stage_config.rank_count = R;
         stage_config.schedule = decision.schedule;

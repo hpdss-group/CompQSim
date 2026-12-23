@@ -18,6 +18,7 @@
 #pragma once
 
 #include <complex>
+#include <optional>
 #include <cstddef>
 #include <string>
 
@@ -54,7 +55,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                          std::complex<double>* common_phase = nullptr,
                          StageCaptureFn stage_capture = nullptr,
                          void* stage_capture_user = nullptr,
-                         bool freshly_initialized = false);
+                         std::optional<StageDistribution> seed = std::nullopt);
 
 // Window admission result: the collectively admitted common window plus
 // whether the next window's input exchange may coexist with current compute.

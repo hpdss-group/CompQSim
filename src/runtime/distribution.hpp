@@ -1,7 +1,7 @@
 // StageDistribution:块 → 当前持有 rank 的紧凑函数式分布描述(非目录)。
 //
 // 无固定 Owner 路由的核心:每个逻辑块在任一时刻恰有一个当前持有者;
-// 初始分布 = 轮转(inner 为空、bpg=1 时 holder(b) = b mod R,与历史
+// 初始分布可直接使用首阶段布局，或轮转(inner 为空、bpg=1 时 holder(b) = b mod R,与历史
 // BlockPlacement 同式);Stage s 完成后的分布 = 本 Stage 的组划分 +
 // StageSchedule 的 executor 公式(普通或同卡配对,见 schedule_math)。
 // 描述携带 (layout, inner, StageSchedule) —— 不物化逐块表,不保存历史调度;
@@ -85,6 +85,18 @@ class StageDistribution {
   // rank 应持有的块数(空分片合法):持有组数 × 每组块数。
   std::uint64_t held_count(int rank) const {
     return schedule_.held_groups(rank) * iter_->blocks_per_group();
+  }
+
+  // Inverse of local_ordinal. Both members of a pair share the same rank,
+  // including in the final partial window.
+  std::uint64_t local_group(int rank, std::uint64_t ordinal) const {
+    if (ordinal >= schedule_.held_groups(rank))
+      throw std::out_of_range("stage distribution: group outside local shard");
+    const auto unit = schedule_.pair ? ordinal / 2 : ordinal;
+    const auto visit = unit * schedule_.ranks + schedule_.canonical_slot(rank);
+    const auto index = schedule_.unit_at(visit);
+    if (!schedule_.pair) return index;
+    return schedule_.rep_group(index) ^ ((ordinal & 1) ? schedule_.group_xor : 0);
   }
 
   const StageSchedule& schedule() const noexcept { return schedule_; }

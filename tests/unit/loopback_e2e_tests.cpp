@@ -325,7 +325,7 @@ TEST_CASE("loopback pure self edges bypass waves and arena capacity", "[loopback
   std::vector<comm::ExchangeOperation> ops;
   for (int r = 0; r < 3; ++r) {
     storage[static_cast<std::size_t>(r)] =
-        raw_block(static_cast<std::uint64_t>(100 + r), std::byte{0x10 + r}, 4096);
+        raw_block(static_cast<std::uint64_t>(100 + r), static_cast<std::byte>(0x10 + r), 4096);
     OutboundBlocks ob;
     ob.dst = r;
     ob.blocks.push_back(&storage[static_cast<std::size_t>(r)]);
@@ -336,8 +336,8 @@ TEST_CASE("loopback pure self edges bypass waves and arena capacity", "[loopback
     REQUIRE(got.size() == 1);
     CHECK(got[0].id == static_cast<std::uint64_t>(100 + r));
     CHECK(got[0].meta.payload_len == 4096);
-    CHECK(mem::block_payload_read(got[0])[0] == std::byte{0x10 + r});
-    CHECK(mem::block_payload_read(got[0])[4095] == std::byte{0x10 + r});
+    CHECK(mem::block_payload_read(got[0])[0] == static_cast<std::byte>(0x10 + r));
+    CHECK(mem::block_payload_read(got[0])[4095] == static_cast<std::byte>(0x10 + r));
   }
   CHECK(net.endpoint(0).waves_submitted() == 0);
 }

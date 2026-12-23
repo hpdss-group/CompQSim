@@ -156,3 +156,115 @@ TEST_CASE("32-qubit layout keeps block and global indices exact", "[layout]") {
   CHECK(((wide.num_blocks() - 1) << wide.block_qubits) | 65535 ==
         (std::uint64_t{1} << 30) - 1);
 }
+
+TEST_CASE("group word masks round trip sparse layouts", "[layout]") {
+  auto verify = [&](BlockGroupIterator& it, std::uint64_t g) {
+    REQUIRE(g < it.group_count());
+    REQUIRE(it.blocks_per_group() > 0);
+    REQUIRE(it.blocks_per_group() <= 1024);
+    std::vector<std::uint64_t> decoded;
+    bool first = true;
+    bool ordered = true;
+    bool nonempty = true;
+    bool saw_full = false;
+    std::uint64_t last_word = 0;
+    it.for_each_word(g, [&](std::uint64_t word, std::uint64_t mask) {
+      nonempty = nonempty && mask != 0;
+      ordered = ordered && (first || word > last_word);
+      first = false;
+      last_word = word;
+      saw_full = saw_full || mask == ~std::uint64_t{0};
+      for (unsigned bit = 0; bit < 64; ++bit) {
+        if(mask & (std::uint64_t{1} << bit)) {
+          decoded.push_back((word << 6) + bit);
+        }
+      }
+    });
+    REQUIRE(nonempty);
+    REQUIRE(ordered);
+    REQUIRE(!decoded.empty());
+    REQUIRE(decoded.size() == it.blocks_per_group());
+    for (std::size_t i = 1; i < decoded.size(); ++i) {
+      REQUIRE(decoded[i] > decoded[i - 1]);
+    }
+    for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
+      REQUIRE(decoded[r] == it.block_id(g, r));
+      REQUIRE(it.locate(decoded[r]).slot == r);
+      REQUIRE(it.locate(decoded[r]).group == g);
+    }
+    return saw_full;
+  };
+  auto check_all = [&](BlockGroupIterator& it) {
+    REQUIRE(it.group_count() > 0);
+    for (std::uint64_t g = 0; g < it.group_count(); ++g) {
+      verify(it, g);
+    }
+  };
+  auto check_samples = [&](BlockGroupIterator& it, const std::vector<std::uint64_t> &groups) {
+    for (auto g : groups) {
+      verify(it, g);
+    }
+  };
+  {
+    StateLayout layout(11, 2);
+    BlockGroupIterator it(layout, {2, 4, 7, 9});
+    REQUIRE(it.blocks_per_group() == 16);
+    REQUIRE(it.group_count() == 32);
+    check_all(it);
+  }
+  {
+    StateLayout layout(12, 2);
+    BlockGroupIterator it(layout, {2, 5, 11});
+    REQUIRE(it.blocks_per_group() == 8);
+    REQUIRE(it.group_count() == 128);
+    check_all(it);
+  }
+  {
+    StateLayout layout(9, 3);
+    BlockGroupIterator it(layout, std::vector<std::uint32_t>{});
+    REQUIRE(it.blocks_per_group() == 1);
+    REQUIRE(it.group_count() == 64);
+    check_all(it);
+  }
+  {
+    StateLayout layout(10, 2);
+    BlockGroupIterator it(layout, {2, 3, 4, 5, 6, 7});
+    REQUIRE(it.blocks_per_group() == 64);
+    REQUIRE(it.group_count() == 4);
+    for (std::uint64_t g = 0; g < it.group_count(); ++g) {
+      REQUIRE(verify(it, g));
+    }
+  }
+  {
+    StateLayout layout(11, 2);
+    BlockGroupIterator it(layout, {3, 4, 5, 6, 7, 8});
+    REQUIRE(it.blocks_per_group() == 64);
+    REQUIRE(it.group_count() == 8);
+    check_all(it);
+  }
+  {
+    StateLayout layout(12, 3);
+    BlockGroupIterator it(layout, {10, 11});
+    REQUIRE(it.blocks_per_group() == 4);
+    REQUIRE(it.group_count() == 128);
+    check_all(it);
+  }
+  {
+    StateLayout layout(63, 1);
+    BlockGroupIterator single(layout, std::vector<std::uint32_t>{});
+    REQUIRE(single.blocks_per_group() == 1);
+    REQUIRE(single.group_count() == (std::uint64_t{1} << 62));
+    check_samples(single, {0, 1, 2, std::uint64_t{1} << 61,
+      (std::uint64_t{1} << 62) - 1, ((std::uint64_t{1} << 62) - 1) / 3});
+    BlockGroupIterator interleaved(layout, {1, 62});
+    REQUIRE(interleaved.blocks_per_group() == 4);
+    REQUIRE(interleaved.group_count() == (std::uint64_t{1} << 60));
+    check_samples(interleaved, {0, 1, 2, std::uint64_t{1} << 59,
+      (std::uint64_t{1} << 60) - 1, ((std::uint64_t{1} << 60) - 1) / 3});
+    BlockGroupIterator top(layout, {62});
+    REQUIRE(top.blocks_per_group() == 2);
+    REQUIRE(top.group_count() == (std::uint64_t{1} << 61));
+    check_samples(top, {0, 1, std::uint64_t{1} << 60,
+      (std::uint64_t{1} << 61) - 1});
+  }
+}

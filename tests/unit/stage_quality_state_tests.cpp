@@ -232,3 +232,183 @@ TEST_CASE("stage quality failed group binds leave the state reusable",
   state.clear_group_binding();
   CHECK(state.take().size() == 2);
 }
+
+TEST_CASE("sparse stage quality skips only confirmed complete groups in logical order",
+          "[stage-quality-state]") {
+  constexpr std::size_t width = 64;
+  constexpr std::size_t held = 16 * width;
+  auto cfg = config(held, width, 2, false);
+  cfg.allow_sparse = true;
+  StageQualityState state;
+  state.begin_stage(cfg, [](std::uint64_t) {});
+  const auto empty = state.host_bytes();
+  CHECK(empty < held * sizeof(BlockQuality) / 16);
+  for (unsigned ordinal = 0; ordinal < 16; ++ordinal) {
+    if (ordinal != 1 && ordinal != 5 && ordinal != 15)
+      state.write_zero(2 * ordinal, width);
+  }
+  CHECK(state.host_bytes() == empty);
+  CHECK_THROWS_AS(state.write_zero(0, width), std::logic_error);
+  CHECK_THROWS_AS(state.write_zero(0, 1), std::logic_error);
+  CHECK_THROWS_AS(state.begin_group(0), std::logic_error);
+  CHECK_THROWS_AS(state.take_for_reduction(), std::logic_error);
+
+  // Inject the groups in reverse order, including an alias update after encode.
+  // Logical addition (2^54 - 2^54) + 1 gives 1; arrival order gives 0.
+  for (unsigned ordinal : {15u, 5u, 1u}) {
+    const auto group = ordinal * 2;
+    REQUIRE(state.begin_group(group));
+    for (std::size_t i = 0; i < width; ++i) state.write_bound(i, quality(1., 1., 0.));
+    state.require_finalize_slice(group, width);
+    auto* slice = state.bound_slice_data();
+    REQUIRE(slice != nullptr);
+    slice[0].moments.d_re = ordinal == 15 ? 1. : (ordinal == 5 ? -0x1p54 : 0x1p54);
+    slice[1].residual = static_cast<double>(ordinal);
+    state.clear_group_binding();
+  }
+  const auto bytes = state.host_bytes();
+  CHECK(bytes < held * sizeof(BlockQuality) / 4);
+  auto records = state.take_for_reduction();
+  CHECK(records.size() == held);
+  CHECK(records.host_bytes() == bytes);
+  std::size_t stored = 0;
+  double dot = 0.;
+  records.for_each_stored([&](const BlockQuality& b) {
+    ++stored;
+    dot += b.moments.d_re;
+  });
+  CHECK(stored == 3 * width);
+  CHECK(dot == 1.);
+  double residual = 0.;
+  records.for_each_stored([&](const BlockQuality& b) { residual += b.residual; });
+  CHECK(residual == 21.);
+  auto flat = std::move(records).materialize();
+  REQUIRE(flat.size() == held);
+  CHECK(flat[0].moments.n == 0.);
+  CHECK(flat[width + 1].residual == 1.);
+  CHECK(flat[5 * width + 1].residual == 5.);
+  CHECK(flat[15 * width + 1].residual == 15.);
+}
+
+TEST_CASE("sparse stage quality checks partial writes and preserves exact admission",
+          "[stage-quality-state]") {
+  auto cfg = config(256, 64, 1, false);
+  cfg.allow_sparse = true;
+  StageQualityState state;
+  state.begin_stage(cfg, [](std::uint64_t) {});
+  state.write_zero(2, 63);
+  for (unsigned g : {0u, 1u, 3u}) state.write_zero(g, 64);
+  CHECK_THROWS_AS(state.take_for_reduction(), std::logic_error);
+  REQUIRE(state.begin_group(2));
+  CHECK_THROWS_AS(state.write_bound(0, quality(1., 1., 0.)), std::logic_error);
+  CHECK_THROWS_AS(state.require_finalize_slice(2, 64), std::logic_error);
+  state.write_bound(63, quality(2., 1., 0.));
+  CHECK_THROWS_AS(state.take_for_reduction(), std::logic_error);
+  CHECK(state.bound_moments(62, 2).n == 2.);
+  state.clear_group_binding();
+  const auto dense = state.take();
+  REQUIRE(dense.size() == 256);
+  CHECK(dense[191].moments.n == 2.);
+  CHECK(dense[192].moments.n == 0.);
+
+  state.begin_stage(cfg, [](std::uint64_t) {});
+  for (unsigned g = 0; g < 4; ++g) state.write_zero(g, 64);
+  auto skipped = state.take_for_reduction();
+  CHECK(skipped.size() == 256);
+  skipped.for_each_stored([](const BlockQuality&) { FAIL("all groups were skipped"); });
+  cfg.exact = true;
+  std::uint64_t charged = 0;
+  state.begin_stage(cfg, [&](std::uint64_t bytes) { charged = bytes; });
+  CHECK(charged == 256 * (sizeof(BlockQuality) + 1));
+  CHECK_THROWS_AS(state.write_zero(0, 64), std::logic_error);
+}
+
+TEST_CASE("compact quality retains post-alias order and detects invalid moments",
+          "[stage-quality-state]") {
+  auto build = [](bool invalid) {
+    StageQualityState state;
+    auto conf = config(64 * 12, 64, 1, false);
+    conf.allow_sparse = true;
+    conf.reduce_only = true;
+    state.begin_stage(conf, [](std::uint64_t) {});
+    for (int group = 0; group < 12; ++group) {
+      if (group == 2) {
+        state.write_zero(2, 64);
+        continue;
+      }
+      REQUIRE(state.begin_group(group));
+      for (int slot = 0; slot < 64; ++slot) {
+        auto q = quality(1., 1., 0.);
+        q.moments.d_re = 1.;
+        q.projection = {1., 0.};
+        state.write_bound(slot, q);
+      }
+      if (invalid && group == 0) state.bound_slice_data()[0].moments.o = -1.;
+      state.bound_slice_data()[5].moments.e = 0.25;
+      state.finish_group();
+    }
+    auto result = state.take_for_reduction();
+    return result;
+  };
+  SECTION("normal") {
+    auto result = build(false);
+    REQUIRE(result.size() == 64 * 12);
+    REQUIRE(result.local_sums()[0] == 11 * 64 * 1.);
+    REQUIRE(result.local_sums()[4] == 11 * 0.25);
+    REQUIRE(result.local_sums()[6] == 64 * 12.);
+    REQUIRE(result.residual_sum({1., 0.}, compqsim::compression::numeric_bound(16, 768, 1)) == 0.);
+    REQUIRE(result.host_bytes() < (11 * 64 * 60));
+  }
+  SECTION("invalid moment") {
+    auto result = build(true);
+    REQUIRE(result.local_sums()[0] > 0.);
+    REQUIRE(std::isnan(
+        result.residual_sum({1., 0.}, compqsim::compression::numeric_bound(16, 768, 1))));
+  }
+}
+
+TEST_CASE("sealed prefix plus out-of-order suffix retain FP64 order", "[stage-quality-state]") {
+  StageQualityState state;
+  auto conf = config(64 * 6, 64, 1, false);
+  conf.allow_sparse = true;
+  conf.reduce_only = true;
+  state.begin_stage(conf, [](std::uint64_t) {});
+  for (int group : {0, 3, 2, 1}) {
+    REQUIRE(state.begin_group(group));
+    for (int slot = 0; slot < 64; ++slot) {
+      auto q = quality(1., 1., 0.);
+      state.write_bound(slot, q);
+    }
+    state.bound_slice_data()[0].moments.d_re =
+        group == 0 ? 0x1p54 : group == 1 ? -0x1p54 : group == 3 ? 1. : 0.;
+    state.finish_group();
+  }
+  for (int group = 4; group < 6; ++group) state.write_zero(group, 64);
+  REQUIRE_THROWS_AS(state.begin_group(0), std::logic_error);
+  REQUIRE_THROWS_AS(state.write_zero(0, 64), std::logic_error);
+  auto result = state.take_for_reduction();
+  REQUIRE(result.local_sums()[2] == 1.);
+  REQUIRE(result.local_sums()[6] == 384.);
+  REQUIRE_THROWS_AS(std::move(result).materialize(), std::logic_error);
+}
+
+TEST_CASE("compact quality requires reduction-only, unbounded lossy stages and complete slices",
+          "[stage-quality-state]") {
+  for (int mode = 0; mode < 3; ++mode) {
+    StageQualityState state;
+    auto cfg = config(256, 64, 1, mode == 0);
+    cfg.allow_sparse = mode != 1;
+    cfg.reduce_only = mode != 2;
+    state.begin_stage(cfg, [](std::uint64_t) {});
+    for (unsigned g = 0; g < 4; ++g) {
+      REQUIRE(state.begin_group(g));
+      CHECK_THROWS_AS(state.finish_group(), std::logic_error);
+      REQUIRE(state.bound());
+      for (unsigned j = 0; j < 64; ++j) state.write_bound(j, quality(1., j, 0.));
+      state.finish_group();
+    }
+    const auto values = state.take();
+    REQUIRE(values.size() == 256);
+    CHECK(values.back().moments.o == 63.);
+  }
+}

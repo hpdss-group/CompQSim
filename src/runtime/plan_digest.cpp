@@ -68,6 +68,9 @@ std::uint64_t input_fingerprint(const Circuit& circuit, const Options& options,
 
 std::uint64_t plan_structure_fingerprint(const ExecutionPlan& plan) {
   Fnv1a h;
+  // Include the static window protocol in the existing consensus vote.
+  // Mixed binaries must fail at startup, before they disagree on peers.
+  h.u32(0x52434c32u);
   h.u64(plan.config.block_qubits);
   h.u64(plan.config.group_qubits);
   h.byte(static_cast<std::uint8_t>(plan.config.workspace));

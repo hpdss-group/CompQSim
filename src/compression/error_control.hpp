@@ -5,6 +5,7 @@
 
 #include "compression/numeric_bound.hpp"
 
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,12 @@ struct QualityMoments {
   double e = 0.0;
   std::uint64_t nonfinite = 0;
 };
+
+inline bool valid_quality_moments(const QualityMoments& m) {
+  return m.nonfinite == 0 && std::isfinite(m.n) && m.n >= 0.0 &&
+         std::isfinite(m.o) && m.o >= 0.0 && std::isfinite(m.d_re) &&
+         std::isfinite(m.d_im) && std::isfinite(m.e) && m.e >= 0.0;
+}
 
 struct BlockQuality {
   QualityMoments moments;

@@ -2,11 +2,13 @@
 // 前缀成本。集体决策(MIN/AND)留在 window_driver 的 admit_window。
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <set>
-#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "compqsim/options.hpp"
@@ -14,6 +16,8 @@
 #include "core/layout.hpp"
 #include "core/types.hpp"
 #include "runtime/distribution.hpp"
+#include "runtime/source_retirement.hpp"
+#include "runtime/stage_route.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 #include "state/orbit_alias_table.hpp"
@@ -92,31 +96,83 @@ struct WindowFlow {
   std::vector<BlockId> owner_arrival_ids;   // wire arrivals cached as owners
   std::vector<BlockId> synthesized_alias_ids;  // local metadata synthesis
   std::vector<std::pair<BlockId, int>> delivered_owner_keys;  // first-visit deliveries
+  bool proven_zero = false;  // All ranks may bypass this entire exchange.
+  bool local_zero = false;   // Skip only this executor's group, never its sends to peers.
 };
+
+// A static, alias-free route has one last reader per slot. Filter both
+// endpoints with the same stage-wide proof, including on short windows.
+inline WindowFlow plan_routed_input_flow(
+    const BlockGroupIterator& it, const WindowSchedule& w, const StageRoute& route,
+    const CompressedState& state, int me, const ZeroGroupCoverage* coverage,
+    bool no_wire_traffic) {
+  WindowFlow flow;
+  if (!coverage && no_wire_traffic) return flow;
+  flow.proven_zero = w.group_count() != 0;
+  for (std::uint64_t i = 0; i < w.group_count(); ++i) {
+    const auto g = w.group_at(i);
+    const int dst = w.executor_at(i);
+    if (coverage && coverage->complete(g)) {
+      if (dst == me) flow.local_zero = true;
+      continue;
+    }
+    flow.proven_zero = false;
+    if (no_wire_traffic) continue;
+    if (dst == me) {
+      flow.expected_arrivals += it.blocks_per_group() - route.blocks_from(g, me);
+    } else {
+      communication::OutboundBlocks out;
+      out.dst = dst;
+      route.for_ids(it, g, me, [&](BlockId id) {
+        out.blocks.push_back(&state.read_held(id));
+        flow.sent_ids.push_back(id);
+      });
+      if (!out.blocks.empty()) flow.outbound.push_back(std::move(out));
+    }
+  }
+  return flow;
+}
 
 // Stage 级本地索引(仅含本 rank 持有或须由本 rank 退休的块,O(num_blocks / R)):
 // 按 (visit, slot, id) 升序,支持各窗口 O(local_in_window + bpg) 稀疏查询。
 struct StageLocalIndex {
-  struct Entry {
-    std::uint64_t visit = 0;
-    std::uint64_t slot = 0;
-    BlockId id = 0;
-  };
+  // For a fixed visit, increasing slot bits occupy increasing inner bit
+  // positions. Sorting by (visit,id) thus preserves (visit,slot,id) order.
+  using Wide = std::pair<std::uint64_t, BlockId>;
+  using PackedRows = std::vector<std::uint64_t>;
+  using WideRows = std::vector<Wide>;
+  using Rows = std::variant<PackedRows, WideRows>;
 
-  std::vector<Entry> held;  // 本 rank 当前 state 持有的全部块
-  // alias_table 中本 rank 不持有的 alias_id(按 id 去重后与 held 取差),
-  // 与 held 同序。退休集合 = held ∪ retire_extra,两段不相交、各 id
-  // 恰一次;held 不再整份拷贝进退休集合(Raw 模式下旧实现纯浪费一倍)。
-  std::vector<Entry> retire_extra;
+  Rows held;
+  Rows retire_extra;  // Sorted, unique alias ids not already in held.
 
   static StageLocalIndex build(
       const BlockGroupIterator& it, const StageSchedule& schedule,
       const CompressedState& state,
       const std::vector<std::pair<BlockId, BlockId>>* alias_table = nullptr);
 
-  static std::pair<std::size_t, std::size_t> range(
-      const std::vector<Entry>& entries, std::uint64_t visit_begin,
-      std::uint64_t visit_end) noexcept;
+  template <class F>
+  void for_window(const Rows& rows, std::uint64_t first, std::uint64_t last, F&& emit) const {
+    const auto scan = [&](const auto& entries, auto visit, auto id) {
+      const auto less = [&](const auto& key, std::uint64_t v) { return visit(key) < v; };
+      auto pos = std::lower_bound(entries.begin(), entries.end(), first, less);
+      const auto end = std::lower_bound(pos, entries.end(), last, less);
+      for (; pos != end; ++pos) emit(visit(*pos), id(*pos));
+    };
+    if (const auto* packed = std::get_if<PackedRows>(&rows)) {
+      // Compare decoded visits: shifting the exclusive end can overflow
+      // even when the largest valid packed key fits exactly in 64 bits.
+      scan(*packed, [&](std::uint64_t key) { return key >> id_bits_; },
+           [&](std::uint64_t key) { return key & id_mask_; });
+    } else {
+      scan(std::get<WideRows>(rows), [](const Wide& key) { return key.first; },
+           [](const Wide& key) { return key.second; });
+    }
+  }
+
+ private:
+  unsigned id_bits_ = 0;
+  BlockId id_mask_ = 0;
 };
 
 // 输入交换的发送意图与流量对价(单计数):到达核对以 expected_arrivals

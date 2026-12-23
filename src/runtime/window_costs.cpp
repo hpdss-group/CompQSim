@@ -1,11 +1,13 @@
 #include "runtime/window_costs.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "build_config.hpp"
 #include "compression/envelope_format.hpp"
@@ -37,13 +39,11 @@ void for_each_window_held(const BlockGroupIterator& it, const WindowSchedule& wi
                           const StageDistribution& source, std::uint64_t bpg, int me,
                           const StageLocalIndex* local_index, OnHeld&& on_held) {
   if (local_index != nullptr) {
-    const auto held_range =
-        StageLocalIndex::range(local_index->held, window.visit_begin(), window.visit_end());
-    for (std::size_t k = held_range.first; k < held_range.second; ++k) {
-      const auto& entry = local_index->held[k];
-      const auto i = entry.visit - window.visit_begin();
-      on_held(i, window.executor_at(i), entry.id);
-    }
+    local_index->for_window(local_index->held, window.visit_begin(), window.visit_end(),
+                            [&](std::uint64_t visit, BlockId id) {
+      const auto i = visit - window.visit_begin();
+      on_held(i, window.executor_at(i), id);
+    });
     return;
   }
   for (std::uint64_t i = 0; i < window.group_count(); ++i) {
@@ -86,9 +86,7 @@ struct WindowPlanEntry {
   // as a first-touch owner event, or both (ordinary wins pricing, matching
   // the historical covered-set dedup). Positions are per-provenance minima.
   bool ordinary_outbound = false;
-  bool owner_outbound = false;
   bool ordinary_inbound = false;
-  bool owner_inbound = false;
   std::uint64_t outbound_position = ~std::uint64_t{0};
   std::uint64_t owner_position = ~std::uint64_t{0};
 };
@@ -125,7 +123,7 @@ class WindowTransferPlanner {
     for_each_window_held(it_, window_, source_, bpg_, me_, local_index_,
                          [&](std::uint64_t i, int executor, BlockId id) {
                            if (executor == me_) {
-                             local_input_.insert(id);
+                             if constexpr (kContractChecks) local_input_.insert(id);
                              return;
                            }
                            if (alias_plan_ != nullptr &&
@@ -154,22 +152,15 @@ class WindowTransferPlanner {
                                   local.id = id;
                                   local.held_here = source_.holder(id) == me_;
                                   local.registry_hit = registry_hit(registry_, id, me_);
-                                  if (alias_plan_ && alias_plan_->alias_metadata.count(id) != 0 &&
-                                      source_.holder(id) != me_) {
-                                    local.local_synthesis = true;
-                                    local_blocks_.push_back(local);
-                                    auto& entry = entry_for(id, me_);
-                                    entry.local_synthesis = true;
-                                    synthesized_.insert(id);
-                                    return;
-                                  }
+                                  local.local_synthesis = !local.held_here && alias_plan_ &&
+                                      alias_plan_->alias_metadata.count(id) != 0;
                                   local_blocks_.push_back(local);
-                                  if (source_.holder(id) == me_) {
-                                    local_input_.insert(id);
+                                  if (local.local_synthesis) {
+                                    entry_for(id, me_).local_synthesis = true;
                                     return;
                                   }
-                                  if (registry_hit(registry_, id, me_)) {
-                                    local_input_.insert(id);
+                                  if (local.held_here || local.registry_hit) {
+                                    if constexpr (kContractChecks) local_input_.insert(id);
                                     return;
                                   }
                                   auto& entry = entry_for(id, me_);
@@ -187,14 +178,8 @@ class WindowTransferPlanner {
       auto& entry = entry_for(event.owner, event.dst);
       entry.owner_cache = true;
       entry.owner_position = std::min(entry.owner_position, pos);
-      if (event.source == me_ && event.dst != me_) {
-        entry.outbound = true;
-        entry.owner_outbound = true;
-      }
-      if (event.dst == me_ && event.source != me_) {
-        entry.inbound = true;
-        entry.owner_inbound = true;
-      }
+      if (event.source == me_ && event.dst != me_) entry.outbound = true;
+      if (event.dst == me_ && event.source != me_) entry.inbound = true;
     }
   }
 
@@ -202,7 +187,6 @@ class WindowTransferPlanner {
     return entries_;
   }
   const std::set<BlockId>& local_inputs() const { return local_input_; }
-  const std::set<BlockId>& synthesized() const { return synthesized_; }
   const std::vector<PlannedLocalBlock>& local_blocks() const { return local_blocks_; }
 
  private:
@@ -229,7 +213,6 @@ class WindowTransferPlanner {
   std::vector<PlannedLocalBlock> local_blocks_;
   std::map<std::pair<BlockId, int>, WindowPlanEntry> entries_;
   std::set<BlockId> local_input_;
-  std::set<BlockId> synthesized_;
 };
 
 }  // namespace
@@ -326,57 +309,35 @@ StageLocalIndex StageLocalIndex::build(
     const CompressedState& state,
     const std::vector<std::pair<BlockId, BlockId>>* alias_table) {
   StageLocalIndex idx;
-  state.for_each_held([&](BlockId id, const compression::CompressedBlock&) {
-    const auto loc = it.locate(id);
-    idx.held.push_back(StageLocalIndex::Entry{schedule.visit_index(loc.group), loc.slot, id});
-  });
-  const auto entry_less = [](const StageLocalIndex::Entry& a,
-                             const StageLocalIndex::Entry& b) {
-    if (a.visit != b.visit) return a.visit < b.visit;
-    if (a.slot != b.slot) return a.slot < b.slot;
-    return a.id < b.id;
-  };
-  std::sort(idx.held.begin(), idx.held.end(), entry_less);
-  if (alias_table != nullptr) {
-    std::vector<StageLocalIndex::Entry> cand;
-    cand.reserve(alias_table->size());
-    for (const auto& [alias_id, owner] : *alias_table) {
-      (void)owner;
-      const auto loc = it.locate(alias_id);
-      cand.push_back(
-          StageLocalIndex::Entry{schedule.visit_index(loc.group), loc.slot, alias_id});
-    }
-    std::sort(cand.begin(), cand.end(), entry_less);
-    cand.erase(std::unique(cand.begin(), cand.end(),
-                           [](const StageLocalIndex::Entry& a,
-                              const StageLocalIndex::Entry& b) { return a.id == b.id; }),
-               cand.end());
-    // 与 held 同为 (visit,slot,id) 升序:同 id 必同 locate(同三元组),
-    // 双指针归并滤除已持有项,余下恰为退休集合的 alias-only 部分。
-    const auto entry_eq = [](const StageLocalIndex::Entry& a,
-                             const StageLocalIndex::Entry& b) {
-      return a.visit == b.visit && a.slot == b.slot && a.id == b.id;
+  idx.id_bits_ = static_cast<unsigned>(it.layout().num_qubits - it.layout().block_qubits);
+  idx.id_mask_ = it.layout().num_blocks() - 1;
+  const auto fill = [&](auto& held, auto& extra, auto encode) {
+    const auto key = [&](BlockId id) {
+      return encode(schedule.visit_index(it.locate(id).group), id);
     };
-    std::size_t h = 0;
-    for (const auto& entry : cand) {
-      while (h < idx.held.size() && entry_less(idx.held[h], entry)) ++h;
-      if (h < idx.held.size() && entry_eq(idx.held[h], entry)) continue;
-      idx.retire_extra.push_back(entry);
-    }
+    held.reserve(state.held_count());
+    state.for_each_held([&](BlockId id, const compression::CompressedBlock&) {
+      held.push_back(key(id));
+    });
+    std::sort(held.begin(), held.end());
+    if (!alias_table || alias_table->empty()) return;
+    std::decay_t<decltype(held)> aliases;
+    aliases.reserve(alias_table->size());
+    for (const auto& alias : *alias_table) aliases.push_back(key(alias.first));
+    std::sort(aliases.begin(), aliases.end());
+    const auto end = std::unique(aliases.begin(), aliases.end());
+    std::set_difference(aliases.begin(), end, held.begin(), held.end(),
+                        std::back_inserter(extra));
+  };
+  const auto max_visit = std::numeric_limits<std::uint64_t>::max() >> idx.id_bits_;
+  if (it.group_count() - 1 <= max_visit) {
+    fill(std::get<PackedRows>(idx.held), std::get<PackedRows>(idx.retire_extra),
+         [&](std::uint64_t visit, BlockId id) { return (visit << idx.id_bits_) | id; });
+  } else {
+    fill(idx.held.emplace<WideRows>(), idx.retire_extra.emplace<WideRows>(),
+         [](std::uint64_t visit, BlockId id) { return Wide{visit, id}; });
   }
   return idx;
-}
-
-std::pair<std::size_t, std::size_t> StageLocalIndex::range(
-    const std::vector<Entry>& entries, std::uint64_t visit_begin,
-    std::uint64_t visit_end) noexcept {
-  const auto by_visit = [](const Entry& entry, std::uint64_t visit) {
-    return entry.visit < visit;
-  };
-  const auto begin = std::lower_bound(entries.begin(), entries.end(), visit_begin, by_visit);
-  const auto end = std::lower_bound(entries.begin(), entries.end(), visit_end, by_visit);
-  return {static_cast<std::size_t>(begin - entries.begin()),
-          static_cast<std::size_t>(end - entries.begin())};
 }
 
 // 输入交换的发送意图与流量对价(单计数):
@@ -401,13 +362,12 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
   planner.run();
   std::map<int, communication::OutboundBlocks> by_dst;
   for (const auto& [key, entry] : planner.entries()) {
-    WindowTransfer transfer;
-    transfer.id = entry.id;
-    transfer.dst = entry.dst;
-    transfer.owner_cache = entry.owner_cache;
-    transfer.local_synthesis = entry.local_synthesis;
-    flow.transfers.push_back(transfer);
-    if (entry.local_synthesis) continue;
+    flow.transfers.push_back({entry.id, entry.dst, entry.owner_cache, entry.local_synthesis});
+    if (entry.local_synthesis) {
+      // The (id, dst) map already orders and deduplicates this rank's aliases.
+      flow.synthesized_alias_ids.push_back(entry.id);
+      continue;
+    }
     if (entry.outbound) {
       by_dst[entry.dst].blocks.push_back(&state.read_held(entry.id));
       if (!entry.owner_cache ||
@@ -424,7 +384,6 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
       }
     }
   }
-  for (const BlockId id : planner.synthesized()) flow.synthesized_alias_ids.push_back(id);
   if constexpr (kContractChecks) flow.local_input_ids = planner.local_inputs();
   for (auto& [dst, out] : by_dst) {
     out.dst = dst;
@@ -473,12 +432,12 @@ std::vector<std::uint64_t> transient_footprints(
     };
     if (entry.outbound && entry.ordinary_outbound) {
       at(entry.outbound_position) += envelope_of(state.read_held(entry.id).meta);
-    } else if (entry.outbound && entry.owner_outbound) {
+    } else if (entry.outbound) {
       const auto& block = state.read_held(entry.id);
       at(entry.owner_position) +=
           owner_transfer_charge(block.meta.payload_len, envelope_of(block.meta), false);
     }
-    if (entry.inbound && entry.owner_inbound && !entry.ordinary_inbound) {
+    if (entry.inbound && !entry.ordinary_inbound) {
       at(entry.owner_position) +=
           owner_transfer_charge(capacity_bound, kMaxEnvelopeBytes, true);
     }
@@ -529,7 +488,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
         delta_staging[idx] += block.meta.payload_len;  // Host 出边经 pinned staging H2D
       }
     }
-    if (entry.inbound && entry.owner_inbound && !entry.ordinary_inbound) {
+    if (entry.inbound && !entry.ordinary_inbound) {
       delta_host[static_cast<std::size_t>(entry.owner_position)] += inbound_host_charge;
       delta_staging[static_cast<std::size_t>(entry.owner_position)] += capacity_bound;
     }

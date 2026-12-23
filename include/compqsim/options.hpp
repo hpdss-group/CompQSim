@@ -5,7 +5,7 @@
 //   - device_id:-1 = auto(进入执行/查询上下文前一次性解析:可见设备数
 //     == 1 → 设备 0;否则 local rank;见 runtime/device_binding.hpp);
 //     ≥ 0 = 显式覆盖(校验 < 可见设备数)。默认 -1。
-//   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
+//   - block_qubits:持久分块位宽 b。0 默认 min(n, 16)，Native AoS 全自动规划可为稀疏态选择更宽的块。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ 通常为 min(n, 22)，Native AoS 可按设备容量与执行代价自动选宽。
 //     工作集字节 = 8 * 2^group_qubits。
 //   - codec:默认 native，使用 CompQSim 原生压缩。"raw" 供内部精确

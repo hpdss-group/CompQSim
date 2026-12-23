@@ -114,7 +114,9 @@
       resident_pending_ = refill_.issued = 0;
       refill_.inputs.clear();
     }
+    const auto before = quality_state_.host_bytes();
     if (!quality_state_.begin_group(group)) return;
+    if (quality_state_.host_bytes() != before) report_ledger();
     if (!quality_state_.exact()) {
       try {
         const bool reserve = orbit_alias_trial_.enabled() &&
@@ -131,16 +133,16 @@
 
   void end_group() override {
     if (!quality_state_.bound()) return;
-    quality_state_.require_bound_slice_written(
-        "compqsim: group quality not fully written");
     if (refill_.issued && refill_.issued != resident_pending_)
       throw std::logic_error("compqsim: incomplete refill at group end");
     if (!refill_.issued) refill_.inputs.clear();
-    // Commit only after every validation above has passed.
+    // Compact only the finalized slice, before committing its ledger balance.
+    const auto before = quality_state_.host_bytes();
+    quality_state_.finish_group();
+    if (quality_state_.host_bytes() != before) report_ledger();
     if (budget_ledger_.has_active()) {
       budget_ledger_.commit();
     }
-    quality_state_.clear_group_binding();
   }
 
   void cancel_group() noexcept override {
@@ -220,21 +222,29 @@
       if (!exact) structure_codec_->configure_budget_route_stage(stage.energy_lower_bound, stage.amplitudes);
     }
     quality_state_.begin_stage(
-        {stage.held_blocks, stage.blocks_per_group, stage.rank_count, exact, stage.schedule},
+        {stage.held_blocks, stage.blocks_per_group, stage.rank_count, exact, stage.schedule,
+         !options_.host_memory_budget_mb && !options_.window_host_budget_mb,
+         stage.reduce_only},
         [this](std::uint64_t additional) { require_host_capacity(additional); });
     report_ledger();
   }
 
   void write_zero_quality(std::uint64_t group, std::size_t count) override {
     // 全零组不创建活跃绑定:按组号直接定位切片写入。
+    const auto before = quality_state_.host_bytes();
     quality_state_.write_zero(group, count);
+    if (quality_state_.host_bytes() != before) report_ledger();
   }
 
   std::vector<compression::BlockQuality> take_trial_quality() override {
+    return take_quality_for_reduction().materialize();
+  }
+
+  StageQualityRecords take_quality_for_reduction() override {
     if (banks_->gate_submission_active() || banks_->any_gate_pending())
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     structure_stock_stats_={};
-    auto result = quality_state_.take();
+    auto result = quality_state_.take_for_reduction();
     report_ledger();
     return result;
   }

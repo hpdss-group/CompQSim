@@ -33,6 +33,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
+#include <utility>
 #include <stdexcept>
 #include <vector>
 
@@ -104,6 +106,11 @@ class ExchangeOperation {
   Impl* active_impl() const;  // 移动后/缺省 → 抛 std::invalid_argument
 };
 
+// Borrowed for the synchronous directory exchange only. Transports which
+// don't omit zero headers need no route information.
+struct StaticDirectoryRoute;
+using DirectoryLookup = std::function<void(int src, int dst, StaticDirectoryRoute&)>;
+
 class BlockExchange {
  public:
   virtual ~BlockExchange() = default;
@@ -115,6 +122,11 @@ class BlockExchange {
   // 单槽不变式:上一操作未完成时调用 = 抛错;被放弃操作毒化后的交换器
   // 拒绝新 begin(作业必须走失败路径,不得继续下一轮)。
   virtual ExchangeOperation begin(std::vector<OutboundBlocks> outbound) = 0;
+
+  virtual ExchangeOperation begin_routed(std::vector<OutboundBlocks> outbound,
+                                         const DirectoryLookup&) {
+    return begin(std::move(outbound));
+  }
 
   // profiling:已提交 RCCL 波次数(实现可选,缺省 0)。
   virtual std::uint64_t waves_submitted() const { return 0; }

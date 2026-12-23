@@ -19,6 +19,7 @@
 #include "runtime/window_driver.hpp"
 #include "state/orbit_alias_table.hpp"
 #include "runtime/window_scheduler.hpp"
+#include "runtime/source_retirement.hpp"
 #include "state/compressed_state.hpp"
 
 namespace {
@@ -470,35 +471,55 @@ TEST_CASE("stage local index retire set is held plus alias-only extras",
       {5, 1}, {7, 5}, {3, 9}, {7, 5}};
 
   const auto idx = StageLocalIndex::build(it, sched, state, &alias_table);
-  REQUIRE(idx.held.size() == 3);
-  // 退休集合 = held ∪ {7,3}:尾段恰是 alias-only 差集(去重后 2 项),
-  // 与 held 不交;旧实现整份拷贝 held 进 retire 的浪费已消除。
-  REQUIRE(idx.retire_extra.size() == 2);
-  std::set<BlockId> union_ids;
-  for (const auto& e : idx.held) CHECK(union_ids.insert(e.id).second);
-  for (const auto& e : idx.retire_extra) CHECK(union_ids.insert(e.id).second);
-  CHECK(union_ids == std::set<BlockId>{1, 3, 5, 7, 9});
-  // 两段各自按 (visit,slot,id) 升序:range() 的二分前提成立。
-  const auto sorted = [](const std::vector<StageLocalIndex::Entry>& v) {
-    return std::is_sorted(v.begin(), v.end(),
-                          [](const StageLocalIndex::Entry& a,
-                             const StageLocalIndex::Entry& b) {
-                            if (a.visit != b.visit) return a.visit < b.visit;
-                            if (a.slot != b.slot) return a.slot < b.slot;
-                            return a.id < b.id;
-                          });
+  const auto ids = [&](const StageLocalIndex& index, const StageLocalIndex::Rows& rows) {
+    std::vector<BlockId> out;
+    index.for_window(rows, 0, it.group_count(),
+                     [&](std::uint64_t, BlockId id) { out.push_back(id); });
+    return out;
   };
-  CHECK(sorted(idx.held));
-  CHECK(sorted(idx.retire_extra));
-
-  // 无 alias 表:尾段为空,退休集合退化为 held 本身(不拷贝)。
+  CHECK(ids(idx, idx.held) == std::vector<BlockId>{1, 5, 9});
+  CHECK(ids(idx, idx.retire_extra) == std::vector<BlockId>{3, 7});
   const auto plain = StageLocalIndex::build(it, sched, state);
-  CHECK(plain.held.size() == 3);
-  CHECK(plain.retire_extra.empty());
+  CHECK(ids(plain, plain.held) == ids(idx, idx.held));
+  CHECK(ids(plain, plain.retire_extra).empty());
 
   // Zero-length payload must not throw in owner_transfer_charge.
   CHECK(owner_transfer_charge(0, 7, true) == 43);
   CHECK(owner_transfer_charge(0, 7, false) == 43);
+}
+
+TEST_CASE("stage local index preserves visit order and the exclusive end at full key width",
+          "[window-costs]") {
+  // 33 id bits + 31 visit bits fill uint64_t exactly. With 34 id bits
+  // the last visit must not wrap into an earlier one.
+  for (const unsigned d : {33u, 34u}) {
+    CAPTURE(d);
+    const StateLayout layout(d + 2, 2);
+    const BlockGroupIterator it(layout, {3, 5});  // Slots occupy id bits 1 and 3.
+    const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
+    const auto last = layout.num_blocks() - 1;
+    const auto end = it.group_count();
+    const auto state = make_state(layout, 0, 2, 5, {0, 1, 2, 4, 8, 9, 10, last - 2, last});
+    const std::vector<std::pair<BlockId, BlockId>> aliases{
+        {3, 1}, {last, 1}, {last - 8, 1}, {3, 1}};
+    const auto index = StageLocalIndex::build(it, sched, state, &aliases);
+    CHECK(std::holds_alternative<StageLocalIndex::PackedRows>(index.held) == (d == 33));
+    const auto window = [&](const StageLocalIndex::Rows& rows, std::uint64_t a, std::uint64_t b) {
+      std::vector<BlockId> result;
+      index.for_window(rows, a, b, [&](std::uint64_t visit, BlockId id) {
+        CHECK(visit >= a);
+        CHECK(visit < b);
+        result.push_back(id);
+      });
+      return result;
+    };
+    CHECK(window(index.held, 0, 2) == std::vector<BlockId>{0, 2, 8, 10, 1, 9});
+    CHECK(window(index.held, 2, 3) == std::vector<BlockId>{4});
+    CHECK(window(index.held, 3, end - 1).empty());
+    CHECK(window(index.held, end - 1, end) == std::vector<BlockId>{last - 2, last});
+    CHECK(window(index.held, end, end).empty());
+    CHECK(window(index.retire_extra, 0, end) == std::vector<BlockId>{3, last - 8});
+  }
 }
 
 TEST_CASE("persistent staging delta tracks host outbound payloads, not envelopes",
@@ -545,4 +566,134 @@ TEST_CASE("persistent staging delta is gated to sharded states", "[window-costs]
                                                   nullptr, 0);
   // 同一窗口:分片状态多计两块出边 staging(2x4096),单 rank 状态零计价。
   CHECK(sharded_costs.back().host_only - solo_costs.back().host_only == 2 * kPayload);
+}
+
+TEST_CASE("zero window proof requires complete global coverage", "[window]") {
+  StateLayout layout(6, 2);
+  BlockGroupIterator groups(layout, {2, 3});
+  ZeroGroupCoverage cover(groups);
+
+  auto make_zero = [&](std::uint64_t g, std::uint64_t slot) {
+    cf::CompressedBlock b;
+    b.id = groups.block_id(g, slot);
+    b.meta.representation = cf::Representation::kZero;
+    b.meta.params = cf::ZeroParams{};
+    b.meta.amplitude_count = 4;
+    return b;
+  };
+
+  SECTION("missing one block is incomplete until it is supplied") {
+    for (std::uint64_t slot = 0; slot < 3; ++slot) {
+      cover.observe(make_zero(0, slot));
+    }
+    REQUIRE_FALSE(cover.complete(0));
+    cover.observe(make_zero(0, 3));
+    REQUIRE(cover.complete(0));
+  }
+
+  SECTION("completing one group does not complete another group") {
+    for (std::uint64_t slot = 0; slot < 4; ++slot) {
+      cover.observe(make_zero(0, slot));
+    }
+    REQUIRE(cover.complete(0));
+    REQUIRE_FALSE(cover.complete(1));
+    for (std::uint64_t slot = 0; slot < 3; ++slot) {
+      cover.observe(make_zero(1, slot));
+    }
+    REQUIRE_FALSE(cover.complete(1));
+    cover.observe(make_zero(1, 3));
+    REQUIRE(cover.complete(1));
+  }
+
+  SECTION("empty kAlias payload does not count as zero") {
+    for (std::uint64_t slot = 0; slot < 3; ++slot) {
+      cover.observe(make_zero(1, slot));
+    }
+    cf::CompressedBlock alias = make_zero(1, 3);
+    alias.meta.representation = cf::Representation::kAlias;
+    alias.meta.params = cf::OrbitAliasParams{};
+    cover.observe(alias);
+    REQUIRE_FALSE(cover.complete(1));
+    cover.observe(make_zero(1, 3));
+    REQUIRE(cover.complete(1));
+  }
+
+  SECTION("amplitude_count mismatch does not count as zero") {
+    for (std::uint64_t slot = 0; slot < 3; ++slot) {
+      cover.observe(make_zero(2, slot));
+    }
+    cf::CompressedBlock bad_count = make_zero(2, 3);
+    bad_count.meta.amplitude_count = 3;
+    cover.observe(bad_count);
+    REQUIRE_FALSE(cover.complete(2));
+    cover.observe(make_zero(2, 3));
+    REQUIRE(cover.complete(2));
+  }
+
+  SECTION("duplicate observation beyond four is conservatively incomplete") {
+    for (std::uint64_t slot = 0; slot < 4; ++slot) {
+      cover.observe(make_zero(3, slot));
+    }
+    REQUIRE(cover.complete(3));
+    cover.observe(make_zero(3, 0));
+    REQUIRE_FALSE(cover.complete(3));
+  }
+}
+
+TEST_CASE("mixed static windows omit only certified targets on every rank",
+          "[window-costs][stage_route][mixed-zero]") {
+  const StateLayout layout(12, 2);
+  const auto src = StageDistribution::initial(layout, 4);
+  const BlockGroupIterator it(layout, {2, 3, 4, 5, 6, 7});
+  const auto route = StageRoute::compile(src, it);
+  REQUIRE(route);
+  const auto sched = ordinary_stage_schedule(it.group_count(), 4, ExecutorPolicy::kRoundRobin);
+  const WindowSchedule window(sched, 0, 4);
+  for (int rank = 0; rank < 4; ++rank) {
+    // Every group has 16 slots per source. Only 1 and 3 have complete
+    // coverage. Their executors still have to send to both 0 and 2.
+    ZeroGroupCoverage cover(it);
+    cover.counts()[0] = 63;
+    cover.counts()[1] = cover.counts()[3] = 64;
+    std::set<BlockId> ids;
+    for (BlockId id = rank; id < 256; id += 4) ids.insert(id);
+    auto state = make_state(layout, rank, 4, 32, ids);
+    const auto flow = plan_routed_input_flow(it, window, *route, state, rank, &cover, false);
+    CHECK_FALSE(flow.proven_zero);
+    CHECK(flow.local_zero == (rank % 2 == 1));
+    CHECK(flow.expected_arrivals == (rank % 2 ? 0u : 48u));
+    CHECK(flow.sent_ids.size() == (rank % 2 ? 32u : 16u));
+    CHECK(flow.outbound.size() == (rank % 2 ? 2u : 1u));
+    for (const auto& peer : flow.outbound) {
+      CHECK(peer.dst != rank);
+      CHECK(peer.dst % 2 == 0);
+      CHECK(peer.blocks.size() == 16);
+      for (const auto* block : peer.blocks) {
+        CHECK(block->id % 4 == static_cast<unsigned>(rank));
+        CHECK(block->id / 64 == static_cast<unsigned>(peer.dst));
+      }
+    }
+
+    // A short prefix leaves ranks 2 and 3 without a local group.
+    const auto prefix = plan_routed_input_flow(it, window.prefix(2), *route, state, rank,
+                                               &cover, false);
+    CHECK_FALSE(prefix.proven_zero);
+    CHECK(prefix.local_zero == (rank == 1));
+    CHECK(prefix.expected_arrivals == (rank == 0 ? 48u : 0u));
+    CHECK(prefix.sent_ids.size() == (rank == 0 ? 0u : 16u));
+
+    cover.counts()[0] = cover.counts()[2] = 64;
+    const auto all = plan_routed_input_flow(it, window, *route, state, rank, &cover, false);
+    CHECK(all.proven_zero);
+    CHECK(all.local_zero);
+    CHECK(all.expected_arrivals == 0);
+    CHECK(all.outbound.empty());
+    CHECK(all.sent_ids.empty());
+
+    const auto plain = plan_routed_input_flow(it, window, *route, state, rank, nullptr, false);
+    CHECK_FALSE(plain.proven_zero);
+    CHECK_FALSE(plain.local_zero);
+    CHECK(plain.expected_arrivals == 48);
+    CHECK(plain.sent_ids.size() == 48);
+  }
 }

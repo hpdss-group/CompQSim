@@ -501,6 +501,7 @@ std::vector<ExecutionPlan> plan_candidates(
   // 两遍构建:先扫描确定每个 Stage 的最终 Inner(容量判定的唯一依据),
   // 封段后按最终 Inner 统一局部化——不得在扫描中途局部化,因为后续加入
   // 更小的 Inner 位会移动已有局部位号。
+  std::vector<ExecutionPlan> finalists;
   if (!explicit_ends.empty()) {
     if (objective || explicit_ends.back() != circuit.ops.size())
       throw_invalid("incomplete or ambiguous stage partition");
@@ -515,7 +516,8 @@ std::vector<ExecutionPlan> plan_candidates(
       begin = end;
     }
     finalize_plan(circuit, out, ranks, topology);
-    return {std::move(out)};
+    finalists.push_back(std::move(out));
+    return finalists;
   }
   if (!objective) {
     ExecutionPlan out{cfg, layout, {}, {}};
@@ -523,7 +525,8 @@ std::vector<ExecutionPlan> plan_candidates(
     for (const auto& span : greedy_spans(circuit, b, g))
       out.stages.push_back(materialize(circuit, b, span));
     finalize_plan(circuit, out, ranks, topology);
-    return {std::move(out)};
+    finalists.push_back(std::move(out));
+    return finalists;
   }
 
   struct CoarseCandidate {
@@ -560,12 +563,6 @@ std::vector<ExecutionPlan> plan_candidates(
     cap = peak - 1;
   }
 
-  if (coarse.empty()) {
-    ExecutionPlan out{cfg, layout, {}, {}};
-    finalize_plan(circuit, out, ranks, topology);
-    return {std::move(out)};
-  }
-
   // Defer refine_cuts() to at most max_candidates (within 1.20x of the coarse
   // winner) so narrower cuts that benefit strongly from boundary refinement
   // compete fairly without paying nested plan() / repeated refine_cuts() cost.
@@ -578,7 +575,6 @@ std::vector<ExecutionPlan> plan_candidates(
   const double cutoff = std::isfinite(coarse.front().score)
                             ? coarse.front().score * kRefineRatioCutoff
                             : std::numeric_limits<double>::infinity();
-  std::vector<ExecutionPlan> finalists;
   finalists.reserve(std::min(limit, coarse.size()));
   for (auto& cand : coarse) {
     if (finalists.size() >= limit) break;
@@ -599,7 +595,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
                    const std::vector<std::size_t>& explicit_ends) {
   auto finalists = plan_candidates(circuit, options, ranks, objective, automatic_cap, topology,
                                    /*max_candidates=*/2, explicit_ends);
-  if (finalists.size() == 1 || !objective) return std::move(finalists.front());
+  if (finalists.size() == 1) return std::move(finalists.front());
   std::size_t best_idx = 0;
   double best_score = objective(finalists[0]);
   for (std::size_t i = 1; i < finalists.size(); ++i) {

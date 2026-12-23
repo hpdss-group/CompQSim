@@ -126,6 +126,7 @@ OrderSweepStats run_order_sweep(const StageSchedule& sched, const BlockGroupIter
   OrderSweepStats stats;
   const std::uint64_t groups = it.group_count(), bpg = it.blocks_per_group();
   const WindowScheduler scheduler(ranks);
+  const StageDistribution seed(it.layout(), it.inner(), sched);
   std::vector<std::vector<std::uint64_t>> direct(ranks);
   std::vector<std::uint64_t> next_ordinal(ranks, 0);
   for (int r = 0; r < ranks; ++r) {
@@ -141,6 +142,7 @@ OrderSweepStats run_order_sweep(const StageSchedule& sched, const BlockGroupIter
       const auto g = window.group_at(i);
       const int r = window.executor_at(i);
       CHECK(sched.local_ordinal(g) == next_ordinal[r]);
+      CHECK(seed.local_group(r, next_ordinal[r]) == g);
       for (std::uint64_t k = 0; k < bpg; ++k) {
         const auto id = it.block_id(g, k);
         auto& dest = direct[r].at(static_cast<std::size_t>(

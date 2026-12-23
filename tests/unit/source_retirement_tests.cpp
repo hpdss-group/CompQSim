@@ -15,6 +15,8 @@
 #include "support/block_fixture.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/source_retirement.hpp"
+#include "runtime/stage_route.hpp"
+#include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
 using compqsim::BlockId;
@@ -318,5 +320,206 @@ TEST_CASE("source retirement under paired ranks=3 gates owner on two local alias
     CHECK_THROWS_WITH(retirement.finish_stage(),
                       "source retirement: local block " + std::to_string(spare) +
                           " was never consumed");
+  }
+}
+
+TEST_CASE("single-process zero-group bulk publish and retirement", "[zero-group]") {
+  StateLayout layout(12, 2);
+  compqsim::BlockGroupIterator it(layout, {2, 3, 4, 5, 6, 7});
+
+  auto publish_and_check_group = [&](CompressedState& state, std::uint64_t g) {
+    state.publish_zero_group(it, g);
+    for (std::uint64_t slot = 0; slot < 64; ++slot) {
+      BlockId id = it.block_id(g, slot);
+      REQUIRE(state.is_held(id));
+      const auto& held = state.read_held(id);
+      REQUIRE(held.id == id);
+      REQUIRE(held.meta.representation == cf::Representation::kZero);
+    }
+  };
+  auto publish_all_groups = [&](CompressedState& state) {
+    for (std::uint64_t g = 0; g < 16; ++g) {
+      publish_and_check_group(state, g);
+      REQUIRE(state.held_count() == (g + 1) * 64);
+    }
+  };
+
+  SECTION("a duplicate in a later word invalidates the candidate") {
+    CompressedState candidate(layout);
+    candidate.enable_zero_directory();
+    candidate.publish_zero_group(it, 1);
+    const compqsim::BlockGroupIterator wide(layout, {2, 3, 4, 5, 6, 7, 8});
+    CHECK_THROWS(candidate.publish_zero_group(wide, 0));
+    // Failed stage candidates must be discarded, never reused.
+  }
+
+  SECTION("a deferred group rejects a later individual read") {
+    CompressedState s(layout);
+    s.enable_zero_directory();
+    publish_and_check_group(s, 1);
+    const auto src = StageDistribution::initial(layout, 1);
+    compqsim::ZeroGroupCoverage cover(it);
+    SourceRetirement r(s, src, 0, nullptr, &cover);
+    r.defer_zero_group(1, 64);
+    CHECK_THROWS(r.consume(it.block_id(1, 0)));
+  }
+
+  SECTION("publishes all zero groups and retires them") {
+    CompressedState s(layout);
+    s.enable_zero_directory();
+    publish_all_groups(s);
+    REQUIRE(s.held_count() == 16 * 64);
+
+    auto src = StageDistribution::initial(layout, 1);
+    compqsim::ZeroGroupCoverage cover(it);
+    SourceRetirement r(s, src, 0, nullptr, &cover);
+
+    constexpr int kConsumeGroup = 7;
+    for (std::uint64_t g = 0; g < 16; ++g) {
+      if (g == kConsumeGroup) {
+        for (std::uint64_t slot = 0; slot < 64; ++slot) {
+          r.consume(it.block_id(g, slot));
+        }
+      } else {
+        r.defer_zero_group(g, 64);
+      }
+    }
+    r.finish_stage();
+    REQUIRE(s.held_count() == 0);
+  }
+
+  SECTION("finish_stage rejects a missing group") {
+    CompressedState s(layout);
+    s.enable_zero_directory();
+    publish_all_groups(s);
+
+    auto src = StageDistribution::initial(layout, 1);
+    compqsim::ZeroGroupCoverage cover(it);
+    SourceRetirement r(s, src, 0, nullptr, &cover);
+
+    constexpr int kMissingGroup = 3;
+    for (std::uint64_t g = 0; g < 16; ++g) {
+      if (g != kMissingGroup) {
+        r.defer_zero_group(g, 64);
+      }
+    }
+    CHECK_THROWS_WITH(r.finish_stage(), Catch::Matchers::ContainsSubstring("local block 192 "));
+  }
+
+  SECTION("defer_zero_group rejects re-entry for the same group") {
+    CompressedState s(layout);
+    s.enable_zero_directory();
+    publish_and_check_group(s, 2);
+    REQUIRE(s.held_count() == 64);
+
+    auto src = StageDistribution::initial(layout, 1);
+    compqsim::ZeroGroupCoverage cover(it);
+    SourceRetirement r(s, src, 0, nullptr, &cover);
+
+    r.defer_zero_group(2, 64);
+    CHECK_THROWS(r.defer_zero_group(2, 64));
+  }
+
+  SECTION("individual and whole-group retirements cannot overlap") {
+    CompressedState s(layout);
+    s.enable_zero_directory();
+    publish_and_check_group(s, 1);
+    const auto src = StageDistribution::initial(layout, 1);
+    compqsim::ZeroGroupCoverage cover(it);
+    SourceRetirement r(s, src, 0, nullptr, &cover);
+    r.consume(it.block_id(1, 0));
+    CHECK_THROWS(r.defer_zero_group(1, 63));
+  }
+
+  SECTION("consume rejects a duplicate block") {
+    CompressedState s(layout);
+    s.enable_zero_directory();
+    publish_and_check_group(s, 4);
+    REQUIRE(s.held_count() == 64);
+
+    auto src = StageDistribution::initial(layout, 1);
+    compqsim::ZeroGroupCoverage cover(it);
+    SourceRetirement r(s, src, 0, nullptr, &cover);
+
+    BlockId id = it.block_id(4, 0);
+    r.consume(id);
+    CHECK_THROWS(r.consume(id));
+    // Terminal check: do not use r or s after the throwing call.
+  }
+}
+
+TEST_CASE("zero retirement counts agree with each shard after regrouping",
+          "[runtime][retirement][stage_route]") {
+  const StateLayout layout(12, 2);
+  const auto src = StageDistribution::initial(layout, 4);
+  const compqsim::BlockGroupIterator local(layout, {4, 5, 6, 7, 8, 9});
+  const compqsim::BlockGroupIterator split(layout, {2, 3, 4, 5, 6, 7});
+  for (const auto* target : {&local, &split}) {
+    const auto route = compqsim::StageRoute::compile(src, *target);
+    REQUIRE(route);
+    for (int rank = 0; rank < 4; ++rank) {
+      CompressedState state(layout, rank, 4);
+      state.enable_zero_directory();
+      for (std::uint64_t g = rank; g < local.group_count(); g += 4)
+        state.publish_zero_group(local, g);
+      compqsim::ZeroGroupCoverage coverage(*target);
+      SourceRetirement r(state, src, rank, nullptr, &coverage);
+      for (std::uint64_t g = 0; g < target->group_count(); ++g) {
+        std::uint64_t local_count = 0;
+        route->for_sources(g, [&](int peer, std::uint64_t blocks) {
+          if (rank == peer) local_count += blocks;
+        });
+        CHECK(coverage.counts()[g] == local_count);
+        // All four shards were initialized with canonical zeros.
+        coverage.counts()[g] = target->blocks_per_group();
+        r.defer_zero_group(g, local_count);
+      }
+      r.finish_stage();
+      REQUIRE(state.held_count() == 0);
+    }
+  }
+}
+
+TEST_CASE("mixed window retirement leaves all unproven inputs for their normal readers",
+          "[runtime][retirement][stage_route][mixed-zero]") {
+  using namespace compqsim;
+  const StateLayout layout(12, 2);
+  const auto src = StageDistribution::initial(layout, 4);
+  const BlockGroupIterator it(layout, {2, 3, 4, 5, 6, 7});
+  const auto route = StageRoute::compile(src, it);
+  REQUIRE(route);
+  const auto sched = ordinary_stage_schedule(it.group_count(), 4, ExecutorPolicy::kRoundRobin);
+  for (bool bulk : {false, true}) {
+    for (int rank = 0; rank < 4; ++rank) {
+      CompressedState state(layout, rank, 4);
+      if (bulk) state.enable_zero_directory();
+      for (BlockId id = rank; id < layout.num_blocks(); id += 4) {
+        if (id == 0 || id == 130) {
+          state.publish(memory::make_block(id, raw_meta(4, 32), std::byte{0}, 32));
+        } else {
+          cf::CompressedBlock zero;
+          zero.id = id;
+          zero.meta.representation = cf::Representation::kZero;
+          zero.meta.amplitude_count = 4;
+          zero.meta.params = cf::ZeroParams{};
+          state.publish(std::move(zero));
+        }
+      }
+      ZeroGroupCoverage cover(it);
+      SourceRetirement retirement(state, src, rank, nullptr, &cover);
+      // Simulate the other shards' contributions. One Raw block on a
+      // single rank is enough to prevent every rank skipping the group.
+      for (std::uint64_t g = 0; g < it.group_count(); ++g) {
+        cover.counts()[g] += 48 - (g == 0 && rank != 0) - (g == 2 && rank != 2);
+        REQUIRE(cover.complete(g) == (g != 0 && g != 2));
+      }
+      for (std::uint64_t begin = 0; begin < it.group_count(); begin += 4)
+        retirement.retire_zero_groups(WindowSchedule(sched, begin, 4), *route, bulk);
+      CHECK(state.held_count() == (bulk ? 256u : 32u));
+      for (BlockId id = rank; id < 256; id += 4)
+        if (id / 64 == 0 || id / 64 == 2) retirement.consume(id);
+      retirement.finish_stage();
+      CHECK(state.held_count() == 0);
+    }
   }
 }

@@ -163,3 +163,140 @@ TEST_CASE("representation routing distinguishes payload codecs from batch reload
   CHECK_FALSE(cf::is_encoded_payload_representation(Representation::kZero));
   CHECK(cf::is_batch_reload_representation(Representation::kZero));
 }
+
+TEST_CASE("implicit zeros preserve held state", "[state]") {
+  const StateLayout layout(20, 2);
+  CompressedState state(layout);
+  state.enable_zero_directory();
+  CHECK(state.held_count() == 0);
+  auto publish_zero = [&state](BlockId id) {
+    cf::CompressedBlock b;
+    b.id = id;
+    b.meta.representation = cf::Representation::kZero;
+    b.meta.amplitude_count = 4;
+    b.meta.params = cf::ZeroParams{};
+    state.publish(std::move(b));
+  };
+  const std::vector<BlockId> ids{1024, 0, 262143, 64, 1025, 63, 1023};
+  for (const BlockId id : ids) publish_zero(id);
+  for (const BlockId id : ids) publish_zero(id);
+  CHECK(state.held_count() == ids.size());
+  for (const BlockId id : ids) {
+    CHECK(state.is_held(id));
+    const auto& b = state.read_held(id);
+    CHECK(b.id == id);
+    CHECK(b.meta.representation == cf::Representation::kZero);
+    CHECK(b.meta.amplitude_count == 4);
+    CHECK(b.meta.payload_len == 0);
+    CHECK(std::holds_alternative<cf::ZeroParams>(b.meta.params));
+  }
+  CHECK_FALSE(state.is_held(1));
+  CHECK_THROWS_AS(state.read_held(1), std::invalid_argument);
+  const auto& held64 = state.read_held(64);
+  const auto* held64_address = &held64;
+  CHECK(state.read_held(0).id == 0);
+  CHECK(state.read_held(262143).id == 262143);
+  CHECK(&state.read_held(64) == held64_address);
+  CHECK(held64.id == 64);
+  state.publish(mem::make_block(64, raw_meta(4, 32), std::byte{0xAB}, 32));
+  CHECK(state.held_count() == ids.size());
+  const auto& raw64 = state.read_held(64);
+  CHECK(raw64.id == 64);
+  CHECK(raw64.meta.representation == cf::Representation::kRaw);
+  CHECK(raw64.meta.amplitude_count == 4);
+  CHECK(raw64.meta.payload_len == 32);
+  CHECK(mem::block_payload_read(raw64)[0] == std::byte{0xAB});
+  std::vector<BlockId> seen;
+  state.for_each_held([&](BlockId id, const cf::CompressedBlock& b) {
+    CHECK(b.id == id);
+    CHECK((seen.empty() || seen.back() < id));
+    seen.push_back(id);
+    if (id == 64) {
+      CHECK(b.meta.representation == cf::Representation::kRaw);
+      CHECK(mem::block_payload_read(b)[0] == std::byte{0xAB});
+    } else {
+      CHECK(b.meta.representation == cf::Representation::kZero);
+      CHECK(b.meta.amplitude_count == 4);
+      CHECK(std::holds_alternative<cf::ZeroParams>(b.meta.params));
+    }
+  });
+  CHECK(seen == std::vector<BlockId>({0, 63, 64, 1023, 1024, 1025, 262143}));
+  publish_zero(64);
+  CHECK(state.held_count() == ids.size());
+  const auto& zero64 = state.read_held(64);
+  CHECK(zero64.id == 64);
+  CHECK(zero64.meta.representation == cf::Representation::kZero);
+  CHECK(zero64.meta.payload_len == 0);
+  CHECK(std::holds_alternative<cf::ZeroParams>(zero64.meta.params));
+  state.publish(mem::make_block(1023, raw_meta(4, 32), std::byte{0xCD}, 32));
+  state.retract(1023);
+  state.retract(0);
+  CHECK_FALSE(state.is_held(1023));
+  CHECK_FALSE(state.is_held(0));
+  CHECK(state.held_count() == 5);
+  CHECK_THROWS_AS(state.retract(1023), std::invalid_argument);
+  CHECK_THROWS_AS(state.retract(0), std::invalid_argument);
+  CHECK_THROWS_AS(state.read_held(0), std::invalid_argument);
+  CompressedState moved = std::move(state);
+  CHECK(state.held_count() == 0);
+  CHECK_FALSE(state.is_held(64));
+  CHECK(moved.held_count() == 5);
+  CHECK(moved.is_held(64));
+  CHECK(moved.read_held(64).id == 64);
+  CHECK(moved.read_held(64).meta.representation == cf::Representation::kZero);
+  std::vector<BlockId> remaining;
+  moved.for_each_held([&remaining](BlockId id, const cf::CompressedBlock& b) {
+    CHECK(b.id == id);
+    remaining.push_back(id);
+  });
+  CHECK(remaining == std::vector<BlockId>({63, 64, 1024, 1025, 262143}));
+}
+
+TEST_CASE("zero directory metadata savings and on-demand cache", "[compressed_state][zero_directory]") {
+  CompressedState s(StateLayout(20, 2));
+  s.enable_zero_directory();
+  auto& mgr = mem::MemoryManager::instance();
+  const auto base = mgr.metadata_bytes();
+  for (BlockId id = 0; id < 8192; ++id) {
+    cf::CompressedBlock b;
+    b.id = id;
+    b.meta.representation = cf::Representation::kZero;
+    b.meta.amplitude_count = 4;
+    b.meta.params = cf::ZeroParams{};
+    s.publish(std::move(b));
+  }
+  const auto sparse_bytes = mgr.metadata_bytes() - base;
+  REQUIRE(sparse_bytes < 8192 * mem::kBlockMetaOverheadBytes / 32);
+  BlockId previous = 0;
+  bool first = true;
+  std::size_t count = 0;
+  const cf::CompressedBlock* held_4096 = nullptr;
+  s.for_each_held([&](BlockId id, const cf::CompressedBlock& b) {
+    REQUIRE(b.id == id);
+    if (!first) {
+      REQUIRE(id > previous);
+    }
+    first = false;
+    previous = id;
+    ++count;
+    if (id == 1) {
+      const auto& nested = s.read_held(4096);
+      held_4096 = &nested;
+      REQUIRE(nested.id == 4096);
+      REQUIRE(nested.meta.representation == cf::Representation::kZero);
+    }
+    if (id == 4096) {
+      REQUIRE(held_4096 != nullptr);
+      REQUIRE(&s.read_held(id) == held_4096);
+    }
+  });
+  REQUIRE(count == 8192);
+  REQUIRE(held_4096 != nullptr);
+  REQUIRE(&s.read_held(4096) == held_4096);
+  REQUIRE(mgr.metadata_bytes() - base - sparse_bytes == mem::kBlockMetaOverheadBytes);
+  const auto before_is_held = mgr.metadata_bytes();
+  CHECK(s.is_held(7777));
+  REQUIRE(mgr.metadata_bytes() == before_is_held);
+  s.retract(4096);
+  REQUIRE(mgr.metadata_bytes() == base + sparse_bytes);
+}

@@ -34,8 +34,10 @@
 
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
+#include "core/layout.hpp"
 #include "core/types.hpp"
 #include "memory/device_allocator.hpp"
+#include "memory/zero_directory.hpp"
 
 namespace compqsim {
 namespace memory {
@@ -130,6 +132,12 @@ class MemoryManager {
   // ---- 块表(已发布记录;按 BlockId 组织) ----
   // 发布/替换:安装新块(整块所有权转移);替换时旧块析构自动释放旧
   // 载荷租约(旧记录撤销与租约释放在当前同步实现中同点完成)。
+  void enable_zero_directory(std::uint64_t set_id, std::uint32_t amps);
+  // Only for fresh, disjoint groups in a new candidate or initial state.
+  void install_zero_group(std::uint64_t set_id, const BlockGroupIterator& it,
+                          std::uint64_t group);
+  void discard_zero_remainder(std::uint64_t set_id, std::uint64_t expected);
+  bool has_block(std::uint64_t set_id, BlockId id) const noexcept;
   void install_block(std::uint64_t set_id, compression::CompressedBlock&& block);
   const compression::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
   std::uint64_t block_count(std::uint64_t set_id) const;
@@ -325,7 +333,11 @@ class MemoryManager {
   };
 
   struct Set {
-    std::map<BlockId, compression::CompressedBlock> blocks;  // 唯一权威块表
+    std::map<BlockId, compression::CompressedBlock> blocks;
+    ZeroDirectory zeros;
+    std::uint32_t zero_amps = 0;
+    // Durable read_held references until retirement, never used for membership.
+    mutable std::map<BlockId, compression::CompressedBlock> zero_views;
     std::uint64_t payload_bytes = 0;
     std::uint64_t peak_transient_bytes = 0;
   };

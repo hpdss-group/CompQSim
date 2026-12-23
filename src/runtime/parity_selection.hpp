@@ -73,6 +73,25 @@ inline bool automatic_layout(const Options& options) {
          options.codec == "native";
 }
 
+// Both searches guard compute, host spills and cross-node traffic. Only
+// the balanced cut may trade nominal local traffic for lower stress cost.
+inline bool safe_cut_cost(const Cost& next, const Cost& base) {
+  if (!(next.gate_passes <= base.gate_passes)) return false;
+  for (std::size_t i = 0; i < next.remote.size(); ++i)
+    if (!(next.movement[i] <= base.movement[i] && next.remote[i] <= base.remote[i]))
+      return false;
+  return next.exchange[1] <= base.exchange[1];
+}
+
+inline bool safe_block_cost(const Cost& next, const Cost& base) {
+  return safe_cut_cost(next, base) && next.exchange[0] <= base.exchange[0];
+}
+
+inline bool cheaper_block(const Cost& next, double value, const Cost& base, double original) {
+  return std::isfinite(value) && std::isfinite(original) && value > 0. &&
+         value <= .90 * original && safe_block_cost(next, base);
+}
+
 // Rebuild stage decisions, including alias mode and placement, for each
 // candidate. Only a winning reorientation replaces the execution circuit.
 inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options& options, int ranks,
@@ -152,6 +171,10 @@ inline std::optional<PricedPlan> price_order(const Circuit& circuit, const Optio
   return PricedPlan{std::move(trial), cost};
 }
 
+inline unsigned balanced_width(unsigned qubits, unsigned block) {
+  return block + (qubits - block + 1) / 2;
+}
+
 inline void consider_layers(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits, ExecutionPlan& best,
                             std::optional<Circuit>& replacement) {
@@ -178,13 +201,15 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
   const auto baseline_cost = estimate(original, best, limits, options, ranks, base_quotes, true);
   const double baseline = price_with_scratch(baseline_cost, best);
   const std::size_t capacity = detail ? 3 : 1;
-  const auto consider = [&](LayeredOrder& order, unsigned width) {
+  const auto consider = [&](LayeredOrder& order, unsigned width, bool coarse = false) {
     if (order.ends.size() > baseline_stages + 1) return;
     auto& c = order.circuit;
     auto candidate = price_order(c, options, ranks, limits, width, order.ends);
     if (!candidate) return;
     auto& [trial, cost] = *candidate;
     const auto value = price_with_scratch(cost, trial);
+    if (coarse && (trial.stages.size() > baseline_stages ||
+                   !cheaper_block(cost, value, baseline_cost, baseline))) return;
     if (value >= .95 * baseline ||
         (finalists.size() == capacity && value >= finalists.back().estimate)) return;
     // Keep distinct frontiers even when their aggregate costs are close.
@@ -206,28 +231,38 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
     if (finalists.size() > capacity) finalists.pop_back();
   };
 
-  const auto consider_width = [&](unsigned width) {
-    for (const auto& sets : layer_candidates(circuit, b, width, rank_bits)) {
-      if (auto order = schedule_layers(circuit, b, sets)) consider(*order, width);
-    }
+  const auto consider_width = [&](unsigned width, unsigned pivot) {
+    for (const auto& sets : layer_candidates(circuit, pivot, width, rank_bits))
+      if (auto order = schedule_layers(circuit, pivot, sets)) consider(*order, width, pivot != b);
   };
   const auto upper = std::min(ceiling, peak + 1);
-  for (auto w = std::max(b + 1, peak - 1); w <= upper; ++w) consider_width(w);
+  for (auto w = std::max(b + 1, peak - 1); w <= upper; ++w) consider_width(w, b);
 
   // A fixed-order cut can hide a shorter schedule beyond the initial width
   // range. Extend a promising upper edge once when crossing nodes is costly.
   const bool deep = baseline_stages >= 4 && best.config.alias_mode == AliasMode::kOff;
   if (deep && upper < ceiling && limits.topology && limits.topology->multi_node() &&
       !finalists.empty() && workspace_shape(finalists.front().plan).qubits == upper)
-    consider_width(upper + 1);
+    consider_width(upper + 1, b);
 
   // Two equally sized inner sets can cover the high bits at this width.
   // Price that narrower frontier independently of the fixed-order pass count.
-  const unsigned balanced = b + (circuit.num_qubits - b + 1) / 2;
+  const unsigned balanced = balanced_width(circuit.num_qubits, b);
   const auto consider_beam = [&](unsigned width) {
     for (auto& order : beam_orders(circuit, b, width, rank_bits, baseline_stages + 1))
       consider(order, width);
   };
+  // Try a coarser low-bit partition when the current workspace is wider
+  // than a balanced two-stage cut. Rebuild its order at the original block
+  // size so dense inputs keep batched decode and writeback.
+  if (detail && b == 16 && baseline_stages <= 3 && best.config.alias_mode == AliasMode::kOff &&
+      balanced >= NativePlanLimits::kWideBlock && peak > balanced) {
+    constexpr unsigned pivot = NativePlanLimits::kWideBlock;
+    const unsigned width = balanced + 1;
+    consider_width(width, pivot);
+    for (auto& order : beam_orders(circuit, pivot, width, rank_bits, baseline_stages))
+      consider(order, width, true);
+  }
   consider_beam(peak);
   if (deep && balanced < peak) consider_beam(balanced);
   if (baseline_stages >= 3) {
@@ -352,6 +387,87 @@ void consider_first_touch(const Circuit& circuit, const Options& options, int ra
                           const NativePlanLimits& limits, ExecutionPlan& best,
                           std::optional<Circuit>& replacement);
 
+// Fraction of one full state visited by each stage, summed over the plan.
+// Only a cost estimate. Execution still needs certified zero inputs to skip.
+inline double active_state_passes(const Circuit& c, const ExecutionPlan& p) {
+  const unsigned b = p.layout.block_qubits;
+  Support support(p.layout.num_qubits);
+  std::size_t pos = 0;
+  double total = 0.;
+  for (const auto& s : p.stages) {
+    while (pos < s.first_op) support.apply(c.ops[pos++]);
+    auto hidden = (std::uint64_t{1} << b) - 1;
+    for (unsigned bit : s.inner) hidden |= std::uint64_t{1} << bit;
+    const int outer = p.layout.num_qubits - b - s.inner.size();
+    total += std::ldexp(1., static_cast<int>(support.projected_bits(hidden)) - outer);
+  }
+  return total;
+}
+
+// Compare a smaller workspace with the existing two-stage schedule. A
+// little more local traffic at the nominal compression ratio is acceptable
+// only when the two-scenario total falls and stress traffic does not rise.
+inline bool prefer_balanced(const Cost& next, double value, const Cost& base, double original) {
+  return std::isfinite(value) && std::isfinite(original) && value > 0. &&
+         value <= .95 * original && safe_cut_cost(next, base) &&
+         next.exchange[0] + next.exchange[1] <= base.exchange[0] + base.exchange[1];
+}
+
+// The two-stage winner can sit well above the local width search. Splitting
+// the high bits evenly can add a short middle stage while keeping most work
+// in the last stage, with a smaller allocation even after adding a bank.
+inline void consider_balanced_cut(const Circuit& circuit, const Options& options, int ranks,
+                                  const NativePlanLimits& limits, ExecutionPlan& best,
+                                  std::optional<Circuit>& replacement) {
+  if (!automatic_layout(options) || best.stages.size() != 2 ||
+      best.config.alias_mode != AliasMode::kOff || ranks < 1 ||
+      !detail::is_power_of_two_u32(ranks)) return;
+  const auto b = best.layout.block_qubits;
+  const unsigned width = balanced_width(circuit.num_qubits, b);
+  if (width + 1 >= workspace_shape(best).qubits) return;
+  const auto& current = replacement ? *replacement : circuit;
+  if (16. * active_state_passes(current, best) <= best.stages.size()) return;
+
+  TrafficCache cache;
+  const auto base = estimate(current, best, limits, options, ranks, cache, true);
+  const double baseline = price_with_scratch(base, best);
+  double minimum = baseline;
+  for (const auto& sets : layer_candidates(circuit, b, width, detail::ceil_log2_u32(ranks))) {
+    auto order = schedule_layers(circuit, b, sets);
+    if (!order || order->ends.size() > 3) continue;
+    auto& c = order->circuit;
+    auto priced = price_order(c, options, ranks, limits, width, order->ends);
+    if (!priced) continue;
+    auto& p = priced->plan;
+    if (p.config.alias_mode != AliasMode::kOff) continue;
+    p.source_indices = std::move(order->source_indices);
+    // Only a placement change can invalidate the execution quote from price_order.
+    auto& next = priced->cost;
+    if (ranks > 1) {
+      if (!std::isfinite(refine_candidate(c, p, limits, options, ranks))) continue;
+      TrafficCache quotes;
+      next = estimate(c, p, limits, options, ranks, quotes, true);
+    }
+    const auto value = price_with_scratch(next, p);
+    if (value >= minimum || !prefer_balanced(next, value, base, baseline)) continue;
+    if (ranks > 1 && p.config.workspace == WorkspaceMode::kPipeline &&
+        !pipeline_fits_handoffs(c, p, limits, options, ranks)) continue;
+    minimum = value;
+    best = std::move(p);
+    replacement = std::move(c);
+  }
+}
+
+inline bool allow_block_search(const Options& options, int ranks, const ExecutionPlan& base) {
+  return automatic_layout(options) && options.fidelity_layout == FidelityLayout::kInterleaved &&
+         ranks >= 1 && detail::is_power_of_two_u32(ranks) && base.stages.size() >= 2 &&
+         base.layout.block_qubits == 16 && base.layout.num_blocks() >= (1ULL << 20) &&
+         base.config.alias_mode == AliasMode::kOff;
+}
+
+void consider_wide_blocks(const Circuit& active, const Options& options, int ranks,
+                          const NativePlanLimits& limits, ExecutionPlan& best);
+
 // Only reconsider the final bank count, after cuts, aliasing, placement
 // and any circuit rewrite are settled. Admission still checks the result.
 inline ExecutionPlan select_native(const Circuit& circuit, const Options& options, int ranks,
@@ -359,8 +475,11 @@ inline ExecutionPlan select_native(const Circuit& circuit, const Options& option
                                    std::optional<Circuit>& replacement) {
   auto best = select_native_layout(circuit, options, ranks, limits, replacement);
   consider_layers(circuit, options, ranks, limits, best, replacement);
+  consider_balanced_cut(circuit, options, ranks, limits, best, replacement);
   consider_pairable_width(circuit, options, ranks, limits, best, replacement);
   consider_first_touch(circuit, options, ranks, limits, best, replacement);
+  if (allow_block_search(options, ranks, best))
+    consider_wide_blocks(replacement ? *replacement : circuit, options, ranks, limits, best);
   if (ranks > 1 && best.config.workspace == WorkspaceMode::kPipeline &&
       !pipeline_fits_handoffs(replacement ? *replacement : circuit, best, limits, options, ranks))
     best.config.workspace = WorkspaceMode::kSingle;

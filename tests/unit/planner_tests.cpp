@@ -1749,6 +1749,48 @@ TEST_CASE("plan narrows below kDefaultGroupQubits when wider cuts are infeasible
 }
 
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Balanced workspace planning can trade one extra stage for smaller banks",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  constexpr unsigned n = 30;
+  CircuitBuilder cb(n);
+  for (unsigned q = 0; q < n; ++q) cb.ry(.21 + .01 * q, q);
+  for (unsigned q = 1; q < n; ++q) cb.cnot(q - 1, q);
+  for (unsigned q = 0; q < n; ++q) cb.ry(.37 - .01 * q, q);
+  const auto c = cb.build();
+  Options options;
+  options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+  compqsim::NativePlanLimits limits{60ull << 30, 3156, 56};
+  limits.topology = std::make_shared<compqsim::ClusterTopology>(
+      compqsim::ClusterTopology::single_node(1));
+  std::optional<Circuit> revised;
+  auto p = select_native_layout(c, options, 1, limits, revised);
+  consider_layers(c, options, 1, limits, p, revised);
+  REQUIRE(p.stages.size() == 2);
+  const auto peak = compqsim::workspace_shape(p).qubits;
+  const auto storage = scratch_units(p);
+  SECTION("An explicit width preserves the requested geometry") {
+    options.group_qubits = peak;
+    consider_balanced_cut(c, options, 1, limits, p, revised);
+    CHECK(p.stages.size() == 2);
+    CHECK(compqsim::workspace_shape(p).qubits == peak);
+  }
+  SECTION("Automatic search keeps complete coverage in a narrower plan") {
+    consider_balanced_cut(c, options, 1, limits, p, revised);
+    REQUIRE(revised.has_value());
+    validate_plan_for_execute(p, p.layout, options);
+    validate_plan_against_circuit(*revised, p);
+    CHECK(p.stages.size() == 3);
+    CHECK(scratch_units(p) < storage);
+    CHECK(p.layout.block_qubits == 16);
+    CHECK(compqsim::workspace_shape(p).qubits < peak);
+    REQUIRE(p.source_indices.size() == c.ops.size());
+    auto indices = p.source_indices;
+    std::sort(indices.begin(), indices.end());
+    for (std::size_t i = 0; i < indices.size(); ++i) CHECK(indices[i] == i);
+  }
+}
+
 TEST_CASE("Distributed layer planning can extend a promising frontier within the rank cap",
           "[planner][workspace-choice]") {
   using namespace compqsim::schedule_cost;
@@ -2062,4 +2104,118 @@ TEST_CASE("Parity orientation requires fewer stages and savings without extra tr
   CHECK_FALSE(prefer_orientation(trial, after, base, before));
   trial.stages[0].inner.resize(7);
   CHECK(prefer_orientation(trial, after, base, before));
+}
+
+TEST_CASE("Wide block search respects fixed geometry, codec and budgets",
+          "[planner][block-choice]") {
+  using namespace compqsim;
+  using namespace compqsim::schedule_cost;
+  Options o;
+  ExecutionPlan p;
+  p.layout = StateLayout(36, 16);
+  p.config.alias_mode = AliasMode::kOff;
+  p.stages.resize(2);
+  for (int ranks : {1, 2, 4, 8, 64}) CHECK(allow_block_search(o, ranks, p));
+  for (int ranks : {-2, 0, 3, 6}) CHECK_FALSE(allow_block_search(o, ranks, p));
+  SECTION("explicit block") { o.block_qubits = 16; }
+  SECTION("explicit workspace") { o.group_qubits = 25; }
+  SECTION("bounded host") { o.host_memory_budget_mb = 4096; }
+  SECTION("bounded window") { o.window_host_budget_mb = 128; }
+  SECTION("planar") { o.fidelity_layout = FidelityLayout::kPlanar; }
+  SECTION("exact") { o.fidelity_error_budget = 0.; }
+  SECTION("raw") { o.codec = "raw"; }
+  SECTION("alias") { p.config.alias_mode = AliasMode::kWithinGroupOnly; }
+  SECTION("small directory") { p.layout = StateLayout(35, 16); }
+  SECTION("single stage") { p.stages.resize(1); }
+  CHECK_FALSE(allow_block_search(o, 8, p));
+}
+
+TEST_CASE("A coarser cut must save work without moving it into traffic",
+          "[planner][block-choice]") {
+  using namespace compqsim::schedule_cost;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  Cost next{}, base{};
+  REQUIRE(cheaper_block(next, 90.0, base, 100.0));  // exactly 10% cheaper
+  REQUIRE_FALSE(cheaper_block(next, 91.0, base, 100.0));
+  for (double v : {0.0, -1.0, nan, inf})
+    REQUIRE_FALSE(cheaper_block(next, v, base, 100.0));
+  for (double o : {0.0, -100.0, nan, inf})
+    REQUIRE_FALSE(cheaper_block(next, 80.0, base, o));
+  SECTION("traffic and gate passes do not increase") {
+    Cost n{}, b{};
+    n.movement[1] = 1.0;
+    REQUIRE_FALSE(cheaper_block(n, 80.0, b, 100.0));
+    n = Cost{};
+    n.exchange[0] = 1.0;
+    REQUIRE_FALSE(cheaper_block(n, 80.0, b, 100.0));
+    n = Cost{};
+    n.remote[1] = 1.0;
+    REQUIRE_FALSE(cheaper_block(n, 80.0, b, 100.0));
+    n = Cost{};
+    n.remote[0] = nan;
+    REQUIRE_FALSE(cheaper_block(n, 80.0, b, 100.0));
+    b.gate_passes = 2;
+    n = Cost{};
+    n.gate_passes = 3;
+    REQUIRE_FALSE(cheaper_block(n, 80.0, b, 100.0));
+    n.gate_passes = 2;
+    b.remote = {2.0, 3.0};
+    n.remote = {2.0, 1.0};
+    REQUIRE(cheaper_block(n, 80.0, b, 100.0));
+  }
+}
+
+TEST_CASE("Projected work counts input support at each stage cut",
+          "[planner][block-choice]") {
+  using compqsim::schedule_cost::active_state_passes;
+  ExecutionPlan p;
+  p.layout = compqsim::StateLayout(36, 16);
+  p.stages.resize(2);
+  p.stages[0].inner = {31};
+  p.stages[1].first_op = 1;
+  p.stages[1].inner = {30};
+  const auto c = CircuitBuilder(36).h(31).build();
+  // First group from |0>, then two groups when q31 is outside the workspace.
+  const double one_group = std::ldexp(1., -19);
+  CHECK(active_state_passes(c, p) == 3 * one_group);
+  p.stages[1].inner = {31};
+  CHECK(active_state_passes(c, p) == 2 * one_group);
+}
+
+TEST_CASE("Balanced cuts must earn their extra stage without shifting work to the network",
+          "[planner][workspace-choice]") {
+  using namespace compqsim::schedule_cost;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  Cost base{};
+  base.exchange = {2., 2.};
+  auto next = base;
+  CHECK(prefer_balanced(next, 95., base, 100.));
+  CHECK_FALSE(prefer_balanced(next, 95.000001, base, 100.));
+  CHECK_FALSE(prefer_balanced(next, 0., base, 100.));
+  CHECK_FALSE(prefer_balanced(next, nan, base, 100.));
+  CHECK_FALSE(prefer_balanced(next, 90., base, nan));
+  CHECK_FALSE(prefer_balanced(next, 90., base, inf));
+  CHECK_FALSE(prefer_balanced(next, inf, base, inf));
+  next.exchange = {3., 1.};
+  CHECK(prefer_balanced(next, 90., base, 100.));
+  next.exchange = {1., 3.};
+  CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
+  next.exchange = {4., 1.};
+  CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
+  for (unsigned i : {0u, 1u}) {
+    next = base;
+    next.movement[i] = 1.;
+    CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
+    next = base;
+    next.remote[i] = 1.;
+    CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
+    next = base;
+    next.exchange[i] = nan;
+    CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
+  }
+  next = base;
+  next.gate_passes = 1.;
+  CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
 }

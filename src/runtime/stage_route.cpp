@@ -43,7 +43,7 @@ std::optional<StageRoute> StageRoute::compile(const StageDistribution& source,
     }
     if (!code) {
       carry ^= slots;
-      plan.steps_.push_back(carry);
+      plan.id_steps_.push_back(target.block_id(0, carry));
     }
   }
   return plan;

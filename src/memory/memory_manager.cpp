@@ -17,6 +17,15 @@ namespace compqsim {
 namespace memory {
 namespace {
 
+compression::CompressedBlock make_zero(BlockId id, std::uint32_t amps) {
+  compression::CompressedBlock block;
+  block.id = id;
+  block.meta.amplitude_count = amps;
+  block.meta.representation = compression::Representation::kZero;
+  block.meta.params = compression::ZeroParams{};
+  return block;
+}
+
 constexpr std::size_t kMaxPacketSlots = 32;
 constexpr std::uint64_t kSmallGranularity = 64;    // len < 4 KiB:64B 对齐
 constexpr std::uint64_t kLargeGranularity = 4096;  // len >= 4 KiB:4KiB 对齐
@@ -129,9 +138,55 @@ std::uint64_t MemoryManager::metadata_bytes() const {
   // Include every live source/candidate/result set and ordered-map node links.
   std::uint64_t total = sets_.size() * (sizeof(Set) + sizeof(std::uint64_t) + 4 * sizeof(void*));
   for (const auto& entry : sets_) {
-    total += entry.second.blocks.size() * kBlockMetaOverheadBytes;
+    const auto& set = entry.second;
+    total += (set.blocks.size() + set.zero_views.size()) * kBlockMetaOverheadBytes;
+    total += set.zeros.bytes();
   }
   return total;
+}
+
+void MemoryManager::enable_zero_directory(std::uint64_t set_id, std::uint32_t amps) {
+  auto& set = sets_.at(set_id);
+  if (!amps || !set.blocks.empty() || set.zeros.size())
+    throw_invalid("zero directory requires an empty storage set");
+  set.zero_amps = amps;
+}
+
+void MemoryManager::install_zero_group(std::uint64_t set_id, const BlockGroupIterator& it,
+                                       std::uint64_t group) {
+  auto& set = sets_.at(set_id);
+  if (!set.zero_amps || set.zero_amps != it.layout().block_amplitudes())
+    throw_invalid("zero group requires a compatible directory");
+  // Publication is append-only. A duplicate is a fatal protocol error, just
+  // like a failed allocation during ordinary per-block candidate publication.
+  auto next = set.blocks.lower_bound(it.block_id(group, 0));
+  it.for_each_word(group, [&](std::uint64_t word, std::uint64_t mask) {
+    if (next != set.blocks.end() && (next->first >> 6) < word)
+      next = set.blocks.lower_bound(word << 6);
+    while (next != set.blocks.end() && (next->first >> 6) == word) {
+      if ((mask >> (next->first & 63)) & 1u)
+        throw_invalid("zero group overlaps an existing block");
+      ++next;
+    }
+    if (!set.zeros.insert_word(word, mask))
+      throw_invalid("zero group already published");
+  });
+  if constexpr (kContractChecks || kProfiling) note_host_transient();
+}
+
+void MemoryManager::discard_zero_remainder(std::uint64_t set_id, std::uint64_t expected) {
+  auto& set = sets_.at(set_id);
+  if (!set.blocks.empty() || set.zeros.size() != expected || set.payload_bytes)
+    throw_invalid("unconsumed source differs from deferred zero groups");
+  set.zero_views.clear();
+  set.zeros = {};
+}
+
+bool MemoryManager::has_block(std::uint64_t set_id, BlockId id) const noexcept {
+  const auto found = sets_.find(set_id);
+  if (found == sets_.end()) return false;
+  const auto& set = found->second;
+  return set.zeros.contains(id) || set.blocks.count(id);
 }
 
 void MemoryManager::install_block(std::uint64_t set_id,
@@ -142,7 +197,19 @@ void MemoryManager::install_block(std::uint64_t set_id,
   }
   Set& set = set_it->second;
   const BlockId id = block.id;
+  if (set.zero_amps && compression::is_canonical_zero(block, set.zero_amps)) {
+    // Allocate first: failure must not remove a previous payload or lease.
+    if (!set.zeros.insert(id)) return;
+    const auto old = set.blocks.find(id);
+    if (old != set.blocks.end()) {
+      set.payload_bytes -= old->second.meta.payload_len;
+      set.blocks.erase(old);
+    }
+    if constexpr (kContractChecks || kProfiling) note_host_transient();
+    return;
+  }
   auto [it, inserted] = set.blocks.try_emplace(id, std::move(block));
+  if (set.zeros.erase(id)) set.zero_views.erase(id);
   if (inserted) {
     set.payload_bytes += it->second.meta.payload_len;
   } else {
@@ -163,13 +230,19 @@ const compression::CompressedBlock* MemoryManager::find_block(std::uint64_t set_
   if (set_it == sets_.end()) {
     return nullptr;
   }
-  const auto it = set_it->second.blocks.find(id);
-  return it == set_it->second.blocks.end() ? nullptr : &it->second;
+  const auto& set = set_it->second;
+  if (set.zeros.contains(id)) {
+    auto [view, inserted] = set.zero_views.try_emplace(id);
+    if (inserted) view->second = make_zero(id, set.zero_amps);
+    return &view->second;
+  }
+  const auto it = set.blocks.find(id);
+  return it == set.blocks.end() ? nullptr : &it->second;
 }
 
 std::uint64_t MemoryManager::block_count(std::uint64_t set_id) const {
   const auto set_it = sets_.find(set_id);
-  return set_it == sets_.end() ? 0 : set_it->second.blocks.size();
+  return set_it == sets_.end() ? 0 : set_it->second.blocks.size() + set_it->second.zeros.size();
 }
 
 void MemoryManager::remove_block(std::uint64_t set_id, BlockId id) {
@@ -178,6 +251,10 @@ void MemoryManager::remove_block(std::uint64_t set_id, BlockId id) {
     throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
   }
   Set& set = set_it->second;
+  if (set.zeros.erase(id)) {
+    set.zero_views.erase(id);
+    return;
+  }
   const auto it = set.blocks.find(id);
   if (it == set.blocks.end()) {
     throw_invalid("remove_block: block " + std::to_string(id) + " not held");
@@ -193,9 +270,20 @@ void MemoryManager::for_each_block(
   if (set_it == sets_.end()) {
     return;
   }
-  for (const auto& [id, block] : set_it->second.blocks) {
-    fn(id, block);
-  }
+  const auto& set = set_it->second;
+  auto it = set.blocks.begin();
+  // The callback borrows a zero only for the call. read_held uses a separate
+  // stable cache, so a nested lookup cannot disturb this sorted merge.
+  auto zero = make_zero(0, set.zero_amps);
+  set.zeros.each([&](BlockId id) {
+    while (it != set.blocks.end() && it->first < id) {
+      fn(it->first, it->second);
+      ++it;
+    }
+    zero.id = id;
+    fn(id, zero);
+  });
+  for (; it != set.blocks.end(); ++it) fn(it->first, it->second);
 }
 
 MemoryManager::Slot& MemoryManager::leased_slot(const BufferHandle& handle) const {

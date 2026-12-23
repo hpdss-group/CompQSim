@@ -38,8 +38,20 @@ class RcclBlockExchange final : public BlockExchange {
   int size() const override { return size_; }
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override;
 
+  ExchangeOperation begin_routed(std::vector<OutboundBlocks> outbound,
+                                 const DirectoryLookup& lookup) override;
+
   // 诊断:已完成波次/RCCL 字节(经 transport 计数;R==1 为 0)。
   std::uint64_t waves_submitted() const override;
+
+  struct DirectoryStats {
+    std::uint64_t bytes = 0;
+    std::uint64_t cross_node_bytes = 0;
+    std::uint64_t frames = 0;
+    std::uint64_t bitmap_frames = 0;
+    std::uint64_t all_zero_frames = 0;
+  };
+  const DirectoryStats& directory_stats() const noexcept;
 
   struct State;  // 实现细节(定义于 .cpp;RcclOp 经 opaque State 访问)
 

@@ -807,6 +807,32 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
 #endif
 }
 
+
+TEST_CASE("Native codec with quota only on rank zero reproduces Bell amplitudes", "[dist][native]") {
+  const auto w = world();
+  CircuitBuilder cb(10);
+  cb.h(0).cnot(0, 9);
+  const auto c = cb.build();
+  Options o;
+  o.codec = "native";
+  o.block_qubits = 4;
+  o.group_qubits = 6;
+  if (w.rank == 0) o.device_memory_budget_mb = 4096;
+  auto result = compqsim::simulate(c, o);
+  const auto values = result.amplitudes(
+      std::vector<std::uint64_t>{0ULL, (1ULL << 9) | 1ULL, 1ULL, (1ULL << 9)});
+  const double expected = 1.0 / std::sqrt(2.0);
+  REQUIRE(values.size() == 4);
+  REQUIRE(std::abs(values[0].real() - expected) < 1e-3);
+  REQUIRE(std::abs(values[0].imag()) < 1e-3);
+  REQUIRE(std::abs(values[1].real() - expected) < 1e-3);
+  REQUIRE(std::abs(values[1].imag()) < 1e-3);
+  REQUIRE(std::abs(values[2].real()) < 1e-3);
+  REQUIRE(std::abs(values[2].imag()) < 1e-3);
+  REQUIRE(std::abs(values[3].real()) < 1e-3);
+  REQUIRE(std::abs(values[3].imag()) < 1e-3);
+}
+
 TEST_CASE("Sparse batch preserves scalar results, query order, duplicates and last block cache",
           "[dist][query][parallel-read]") {
   const auto w = world();

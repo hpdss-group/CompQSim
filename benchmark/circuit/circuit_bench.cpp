@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
     } catch (const std::invalid_argument& e) {
       return fail_uniform("config_error", std::string("options: ") + e.what());
     }
-    const std::size_t effective_b = resolved.block_qubits;
+    std::size_t effective_b = resolved.block_qubits;
     if (uses_reference && (n > 32 ||
         (n > 24 && (args.state_format != "binary-fp64" || session.size != 1)))) {
       return fail_uniform("config_error",
@@ -221,9 +221,9 @@ int main(int argc, char** argv) {
 
     if (rank == 0) {
       std::fprintf(stderr,
-                   "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu requested_g=%zu "
+                   "[circuit_bench] profile=%s n=%zu ops=%zu requested_b=%zu requested_g=%zu "
                    "budget=%s warmup=%u repeats=%u verify=%s\n",
-                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b,
+                   args.fidelity_profile.c_str(), n, circuit.ops.size(), args.block_qubits,
                    args.group_qubits,
                    fmt_g(args.fidelity_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
     }
@@ -263,6 +263,8 @@ int main(int argc, char** argv) {
       // simulate() timer and cannot affect its compression decisions.
       const compqsim::RunStats native_stats = result.stats();
       const compqsim::StorageSummary storage = result.storage_summary();
+      // storage_summary validates the global count against the chosen layout (2^(n-b)).
+      effective_b = n - static_cast<std::size_t>(__builtin_ctzll(storage.block_count));
       if (is_last && args.queries > 0)
         query_timings = time_queries(result, n, effective_b, args.queries);
       const VerifyResult verification = verify_one(result);

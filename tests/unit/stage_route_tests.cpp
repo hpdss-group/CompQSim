@@ -25,13 +25,24 @@ void verify_group(const StageDistribution& source, const BlockGroupIterator& tar
     const auto it = counts.find(rank);
     REQUIRE(it != counts.end());
     REQUIRE(it->second == static_cast<std::uint64_t>(slots.size()));
+    REQUIRE(route.blocks_per_source() == it->second);
   }
   for (int rank = 0; rank < ranks; ++rank) {
     Slots got;
-    route.for_slots(g, rank, [&](std::uint64_t slot) { got.push_back(slot); });
+    std::vector<BlockId> got_ids;
+    route.for_ids(target, g, rank, [&](BlockId id) {
+      got.push_back(target.locate(id).slot);
+      got_ids.push_back(id);
+    });
     const auto it = truth.find(rank);
     const Slots expected = it == truth.end() ? Slots{} : it->second;
     REQUIRE(got == expected);
+    REQUIRE(route.blocks_from(g, rank) == expected.size());
+    std::vector<BlockId> expected_ids;
+    expected_ids.reserve(expected.size());
+    for (std::uint64_t slot : expected)
+      expected_ids.push_back(target.block_id(g, slot));
+    REQUIRE(got_ids == expected_ids);
   }
 }
 
@@ -66,9 +77,23 @@ TEST_CASE("Compiled routes match explicit block enumeration", "[stage_route]") {
       }
 }
 
+TEST_CASE("Compiled routes cover empty, fully constrained and free slot sets", "[stage_route]") {
+  const StateLayout layout(9, 3);
+  const auto source = StageDistribution::initial(layout, 4);
+  // Initial rank uses the two low block bits. The last target varies only higher bits.
+  const std::vector<std::vector<std::uint32_t>> targets{{}, {3, 4}, {5, 6, 7}};
+  for (const auto& inner : targets) {
+    const BlockGroupIterator target(layout, inner);
+    const auto route = StageRoute::compile(source, target);
+    REQUIRE(route.has_value());
+    for (std::uint64_t g = 0; g < target.group_count(); ++g)
+      verify_group(source, target, *route, g, 4);
+  }
+}
+
 TEST_CASE("A route does not materialize a table of all block ids", "[stage_route]") {
   StateLayout layout(54, 4);
-  BlockGroupIterator target(layout, std::vector<std::uint32_t>{4, 5, 7, 9, 10, 11, 12, 23, 24, 25});
+  BlockGroupIterator target(layout, std::vector<std::uint32_t>{4, 5, 7, 9, 10, 11, 12, 23, 24, 53});
   const auto source = StageDistribution::initial(layout, 8);
   const auto route = StageRoute::compile(source, target);
   REQUIRE(route.has_value());

@@ -26,6 +26,11 @@ struct NativePlanLimits {
   double inter_node_exchange_multiplier = 4.;  // inter-node MPI transfer cost relative to local PCIe spill
   std::shared_ptr<const ClusterTopology> topology;
 
+  // The common room already excludes the default codec scratch. A wider
+  // probe may consume more of it, but must never spend rank-local headroom.
+  static constexpr unsigned kWideBlock = 18;
+  std::uint64_t wide_surcharge = 0;
+
   unsigned group_cap() const {
     // Search ceiling only. Check actual banks and alias storage for each cut.
     const auto amplitudes = usable / sizeof(std::complex<float>);

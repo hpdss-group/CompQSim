@@ -29,6 +29,7 @@
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
 #include "compression/quality/alias_selection.hpp"
+#include "compression/quality/stage_quality_state.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/error_control.hpp"
@@ -53,7 +54,7 @@ struct EncodedResult {
 
 struct CompressionStageConfig {
   std::size_t stage = 0;
-  // 本 rank 实际持有块数与组几何:质量数组按此尺寸直接索引预分配。
+  // 本 rank 实际持有块数与组几何，用于校验质量记录的逻辑覆盖。
   std::size_t held_blocks = 0;
   std::uint64_t blocks_per_group = 0;
   int rank_count = 1;
@@ -67,6 +68,7 @@ struct CompressionStageConfig {
   std::uint64_t amplitudes = 0;
   compression::NumericBound numeric_bound;
   bool norm_audit = false;  // 启动时解析一次并透传(见 execute_distributed)
+  bool reduce_only = false;  // Driver consumes reductions, never a full quality vector.
 };
 
 // Compression orchestration counters, readable without parsing log output.
@@ -202,6 +204,9 @@ class ExecutionContext : public QueryContext {
   // A skipped canonical-Zero group still contributes one quality record per block.
   virtual void write_zero_quality(std::uint64_t group, std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
+  virtual StageQualityRecords take_quality_for_reduction() {
+    return StageQualityRecords(take_trial_quality());
+  }
 
   virtual const RunStats& stats() const = 0;
   virtual RunStats& stats() = 0;

@@ -15,14 +15,8 @@ bool finite(std::complex<double> value) {
   return std::isfinite(value.real()) && std::isfinite(value.imag());
 }
 
-bool valid_moments(const QualityMoments& m) {
-  return m.nonfinite == 0 && std::isfinite(m.n) && m.n >= 0.0 &&
-         std::isfinite(m.o) && m.o >= 0.0 && std::isfinite(m.d_re) &&
-         std::isfinite(m.d_im) && std::isfinite(m.e) && m.e >= 0.0;
-}
-
 bool valid_quality(const StageQuality& q) {
-  return q.valid && valid_moments(q.moments) && q.moments.n > 0.0 &&
+  return q.valid && valid_quality_moments(q.moments) && q.moments.n > 0.0 &&
          q.moments.o > 0.0 &&
          (!q.norm_interval || (std::isfinite(q.log_norm_lower) &&
           std::isfinite(q.log_norm_upper) && q.log_norm_lower <= q.log_norm &&
@@ -39,7 +33,7 @@ double corrected_residual(const BlockQuality& block,
                           std::complex<double> global_projection,
                           const NumericBound& bound) {
   const double invalid = std::numeric_limits<double>::quiet_NaN();
-  if (!valid_moments(block.moments) || !finite(block.projection) ||
+  if (!valid_quality_moments(block.moments) || !finite(block.projection) ||
       !finite(global_projection) || !finite(block.residual_overlap) ||
       !std::isfinite(block.residual) || block.residual < 0.0) {
     return invalid;
@@ -67,7 +61,7 @@ StageQuality finish_quality(const QualityMoments& global_moments,
   StageQuality q;
   q.moments = global_moments;
   q.residual = global_residual;
-  if (!valid_moments(q.moments) || !(q.moments.n > 0.0) ||
+  if (!valid_quality_moments(q.moments) || !(q.moments.n > 0.0) ||
       !(q.moments.o > 0.0) || !std::isfinite(q.residual) || q.residual < 0.0) {
     return q;
   }

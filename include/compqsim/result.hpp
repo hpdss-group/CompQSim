@@ -178,6 +178,15 @@ struct RunStats {
   // 在 simulate() 集合区归约;false = stages/groups 至 device_ms 的传统
   // 性能字段未采集。文件顶部的 codec/trial/stage_storage 字段及误差界恒记录。
   bool performance_collected = false;
+  // Native block exchange, sender-counted encoded directories including frame
+  // headers. Cross-node is a subset. Excludes MPI protocol and alias discovery.
+  std::uint64_t transfer_directory_bytes = 0;
+  std::uint64_t cross_node_directory_bytes = 0;
+  std::uint64_t transfer_directory_frames = 0;
+  std::uint64_t zero_groups_skipped = 0;
+  // Disjoint subsets of transfer_directory_frames, counted on the sender.
+  std::uint64_t bitmap_directory_frames = 0;
+  std::uint64_t all_zero_directory_frames = 0;
 };
 
 // Final encoded state, summed over all ranks. This is the serialized block

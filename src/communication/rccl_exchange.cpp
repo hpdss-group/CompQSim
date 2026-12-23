@@ -128,6 +128,8 @@ struct RcclBlockExchange::State {
   bulk::DeviceBulkTransport* transport = nullptr;
   PayloadTransferPort* port = nullptr;
   RcclExchangeConfig cfg;
+  std::shared_ptr<const ClusterTopology> topology;
+  RcclBlockExchange::DirectoryStats directories;
   int rank = 0;
   bool op_open = false;
   bool poisoned = false;
@@ -666,10 +668,15 @@ RcclBlockExchange::RcclBlockExchange(bulk::DeviceBulkTransport* transport,
   state_->transport = transport;
   state_->port = port;
   state_->cfg = std::move(config);
+  state_->topology = session_topology();
   state_->rank = rank_;
 }
 
 RcclBlockExchange::~RcclBlockExchange() = default;
+
+const RcclBlockExchange::DirectoryStats& RcclBlockExchange::directory_stats() const noexcept {
+  return state_->directories;
+}
 
 std::uint64_t RcclBlockExchange::waves_submitted() const {
   return state_->transport != nullptr ? state_->transport->counters().waves : 0;
@@ -677,7 +684,15 @@ std::uint64_t RcclBlockExchange::waves_submitted() const {
 
 namespace {
 
+// RCL1 flags follow the magic and version. Only ask for the route of
+// an implicit directory. The decoder still validates the complete header.
+std::uint16_t directory_flags(const std::vector<std::byte>& frame) noexcept {
+  if (frame.size() < 8) return 0;
+  return std::uint16_t(frame[6]) | (std::uint16_t(frame[7]) << 8);
+}
+
 void build_outbound_edges(int rank, int size, std::uint64_t seq,
+                          const DirectoryLookup& lookup,
                           std::vector<OutboundBlocks>& outbound,
                           std::vector<OutEdge>& out_edges,
                           PrepareError& prep_error) {
@@ -716,7 +731,13 @@ void build_outbound_edges(int rank, int size, std::uint64_t seq,
       edge.dst = dst;
       edge.self = dst == rank;
       try {
-        edge.directory = encode_directory(rank, dst, seq, blocks);
+        if (lookup && !edge.self && blocks.size() >= 16) {
+          StaticDirectoryRoute route;
+          lookup(rank, dst, route);
+          edge.directory = encode_directory(rank, dst, seq, blocks, &route);
+        } else {
+          edge.directory = encode_directory(rank, dst, seq, blocks);
+        }
       } catch (const std::exception& e) {
         prep_error.set(e);
         continue;
@@ -748,7 +769,16 @@ std::vector<std::pair<int, std::vector<std::byte>>> exchange_remote_directories(
   std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
   try {
     for (auto& edge : op.out_edges) {
-      if (!edge.self) outgoing.emplace_back(edge.dst, std::move(edge.directory));
+      if (edge.self) continue;
+      auto& st = *op.owner;
+      ++st.directories.frames;
+      const auto flags = directory_flags(edge.directory);
+      st.directories.bitmap_frames += flags == kDirectoryBitmap;
+      st.directories.all_zero_frames += flags == kDirectoryAllZero;
+      st.directories.bytes += edge.directory.size();
+      if (st.topology && st.topology->node_of_rank(st.rank) != st.topology->node_of_rank(edge.dst))
+        st.directories.cross_node_bytes += edge.directory.size();
+      outgoing.emplace_back(edge.dst, std::move(edge.directory));
     }
   } catch (const std::exception& e) {
     // 发送列表构建失败时仍以空目录参与同一轮 NBX，随后统一报告错误。
@@ -834,6 +864,7 @@ void prepare_round_staging(RcclOp& op, PrepareError& prep_error) {
 
 void prepare_inbound_and_resources(
     RcclOp& op, int rank, int size, std::uint64_t seq,
+    const DirectoryLookup& lookup,
     std::vector<std::pair<int, std::vector<std::byte>>>& received,
     PrepareError& prep_error) {
   const auto& st = *op.owner;
@@ -847,7 +878,12 @@ void prepare_inbound_and_resources(
         in.src = src;
         in.self = src == rank;
         try {
-          auto dir = decode_directory(frame.data(), frame.size(), src, rank, seq);
+          const auto flags = directory_flags(frame);
+          StaticDirectoryRoute route;
+          const bool implicit = flags == kDirectoryBitmap || flags == kDirectoryAllZero;
+          if (implicit && lookup) lookup(src, rank, route);
+          auto dir = decode_directory(frame.data(), frame.size(), src, rank, seq,
+                                      implicit && lookup ? &route : nullptr);
           in.total = dir.total_bytes;
           for (auto& dir_entry : dir.entries) {
             InEntry entry;
@@ -964,6 +1000,11 @@ std::uint64_t negotiate_wave_count(RcclOp& op, int size, PrepareError& prep_erro
 }  // namespace
 
 ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound) {
+  return begin_routed(std::move(outbound), {});
+}
+
+ExchangeOperation RcclBlockExchange::begin_routed(std::vector<OutboundBlocks> outbound,
+                                                  const DirectoryLookup& lookup) {
   State& st = *state_;
   if (st.op_open) throw_rccl("second begin while an operation is pending");
   if (st.poisoned) throw_rccl("exchange poisoned by an abandoned operation");
@@ -993,9 +1034,9 @@ ExchangeOperation RcclBlockExchange::begin(std::vector<OutboundBlocks> outbound)
   const std::uint64_t seq = st.round_seq;
   PrepareError prep_error;
   try {
-    build_outbound_edges(rank_, size_, seq, outbound, op->out_edges, prep_error);
+    build_outbound_edges(rank_, size_, seq, lookup, outbound, op->out_edges, prep_error);
     auto received = exchange_remote_directories(*op, size_, prep_error);
-    prepare_inbound_and_resources(*op, rank_, size_, seq, received, prep_error);
+    prepare_inbound_and_resources(*op, rank_, size_, seq, lookup, received, prep_error);
     const std::uint64_t waves = negotiate_wave_count(*op, size_, prep_error);
     op->waves_total = waves;
     for (auto& edge : op->out_edges) {

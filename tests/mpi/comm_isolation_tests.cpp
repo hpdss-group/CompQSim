@@ -43,21 +43,23 @@ int main(int argc, char** argv) {
   char**& argv_ref = argv;
   compqsim::initialize_execution_session(argc_ref, argv_ref);
 
-  // 调用者先在 WORLD 上以 tag 7 挂起接收(阻塞接收将在库交换进行期间
-  // 保持就绪)。
+  // 两个进程一起决定是否跳过，避免退出时仍有未接收的 WORLD 消息。
+  const int visible = compqsim::available_device_count();
+  int min_visible = 0;
+  MPI_Allreduce(&visible, &min_visible, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (min_visible < 1) {
+    std::printf("[rank %d] SKIP: missing device on at least one RCCL rank\n", rank);
+    compqsim::finalize_execution_session();
+    MPI_Finalize();
+    return 77;
+  }
+
+  // 先发出 WORLD 消息，在同 tag 的库交换完成后再接收它。
   const int caller_send = 0xC0FFEE + rank;
   int caller_got = 0;
   MPI_Request send_req;
   MPI_Isend(&caller_send, 1, MPI_INT, peer, kCallerTag, MPI_COMM_WORLD, &send_req);
 
-  // 穿插一轮真实库交换(目录同 tag,但作用于会话 dup 通信域)。
-  const int visible = compqsim::available_device_count();
-  if (visible < 1) {
-    std::printf("[rank %d] SKIP: no visible device for RCCL exchange\n", rank);
-    compqsim::finalize_execution_session();
-    MPI_Finalize();
-    return 77;
-  }
   const int device_id = compqsim::resolve_device_id(
       -1, visible, compqsim::execution_session_info().local_rank);
   {

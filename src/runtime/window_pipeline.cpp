@@ -19,6 +19,7 @@
 
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
+#include "communication/rccl_directory.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "core/errors.hpp"
@@ -110,7 +111,7 @@ ComputedGroup compute_window_group(
     ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     bool allow_zero_skip, std::optional<GroupOperation>& group_op,
-    bool prefetched_zero, const char* trace_path,
+    bool prefetched_zero, bool proven_zero, bool publish_bulk, const char* trace_path,
     PrepareNext&& prepare_next, PollNext&& poll_next, StartExchange&& start_exchange,
     std::function<void()> retire = {}) {
   ComputedGroup result;
@@ -119,15 +120,16 @@ ComputedGroup compute_window_group(
   if (group) {
     const auto g = *group;
     const bool prepared = group_op.has_value();
-    auto group_inputs = prepared
+    auto group_inputs = prepared || proven_zero
         ? std::vector<const compression::CompressedBlock*>{}
         : group_input_blocks(it, g, bpg, inputs, state, context,
                              prefetched_zero ? nullptr : &stats.alias_owner_cache_hits);
     const bool all_zero =
-        !prepared && allow_zero_skip && (prefetched_zero || all_zero_inputs(group_inputs));
+        !prepared && allow_zero_skip && (proven_zero || prefetched_zero || all_zero_inputs(group_inputs));
     if (all_zero) {
+      ++stats.zero_groups_skipped;
       start_exchange();
-      outputs.reserve(group_inputs.size());
+      if (!publish_bulk) outputs.reserve(static_cast<std::size_t>(bpg));
       // Linear gates preserve an all-zero group. Keep the same Zero packets and
       // quality order as the lossy encoder; exact trials must retain Raw output.
       for (const auto* src : group_inputs) {
@@ -137,12 +139,20 @@ ComputedGroup compute_window_group(
           throw std::invalid_argument("compqsim: zero group block geometry or payload is invalid");
         }
       }
-      context.write_zero_quality(g, group_inputs.size());
-      for (const auto* src : group_inputs) {
-        compression::CompressedBlock block;
-        block.id = src->id;
-        block.meta = src->meta;
-        outputs.push_back(std::move(block));
+      context.write_zero_quality(g, bpg);
+      if (!publish_bulk) {
+        for (std::uint64_t slot = 0; slot < bpg; ++slot) {
+          auto& block = outputs.emplace_back();
+          if (proven_zero) {
+            block.id = it.block_id(g, slot);
+            block.meta.representation = compression::Representation::kZero;
+            block.meta.amplitude_count = static_cast<std::uint32_t>(it.layout().block_amplitudes());
+            block.meta.params = compression::ZeroParams{};
+          } else {
+            block.id = group_inputs[slot]->id;
+            block.meta = group_inputs[slot]->meta;
+          }
+        }
       }
       poll_next();
       trace_group("ZSKIP", stage_index, g, me, trace_path);
@@ -345,7 +355,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
   const std::uint64_t group_count = it.group_count();
   const std::uint64_t block_bytes = state.layout().block_bytes();
   const bool controlled = mode != StageMode::kRaw;
-  const bool proposal_exact = mode == StageMode::kNativeExact;
+  const bool lossy = mode == StageMode::kNativeLossy;
   const std::uint64_t window_budget =
       options.window_host_budget_mb == 0 ? 0 : options.window_host_budget_mb << 20;
   // A controlled attempt publishes each block once into a fresh candidate.
@@ -365,17 +375,31 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
   }
   const StageLocalIndex* local_ptr = local_index ? &*local_index : nullptr;
     // 窗口按访问序(cursor)推进;窗口描述按值持有 StageSchedule。
+    // Only a static route with fixed windows and no alias trial can use
+    // this proof. All eligibility inputs are shared plan facts. Bound the
+    // extra collective to 8 MiB, amortized over sizeable groups and windows.
+    std::optional<ZeroGroupCoverage> coverage;
+    const bool static_lossy_route = run.route && lossy && !decision.trial_active &&
+        !current.schedule().pair && !decision.schedule.pair;
+    if (static_lossy_route && bpg >= 64 &&
+        group_count <= (1u << 20) && group_count >= 8ULL * static_cast<unsigned>(state.shard_size()))
+      coverage.emplace(it);
+    const bool bulk_eligible = coverage && use_zero_directory(options, state.layout());
     std::optional<SourceRetirement> source_retirement;
-    if (controlled) source_retirement.emplace(state, current, me, alias_table);
+    if (controlled)
+      source_retirement.emplace(state, current, me, alias_table, coverage ? &*coverage : nullptr);
+    if (coverage) {
+      auto& counts = coverage->counts();
+      communication::allreduce_sum_u64_span(counts.data(), counts.size());
+    }
     std::uint64_t cursor = 0;
     // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。
     PrefetchController prefetch;
-    const bool overlap_groups = controlled && !proposal_exact &&
-        context.stage_pipeline_enabled();
+    const bool overlap_groups = lossy && context.stage_pipeline_enabled();
 
     // In unbounded lossy execution, launch gates before negotiating the next
     // exchange. Keep bounded admission and local-only stages in original order.
-    const bool gates_first = !no_wire_traffic && mode == StageMode::kNativeLossy &&
+    const bool gates_first = !no_wire_traffic && lossy &&
         !admission_participates(options.window_host_budget_mb, options.host_memory_budget_mb,
                                 kContractChecks);
 
@@ -424,7 +448,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       held_early.swap(run.prefetch->received);
     }
     const auto ranks = state.shard_size();
-    const bool try_early = run.prefetch && mode == StageMode::kNativeLossy &&
+    const bool try_early = run.prefetch && lossy &&
         decision.trial_active && decision.schedule.pair &&
         group_count >= 2u * ranks && group_count <= 4u * ranks &&
         si + 1 < run.prefetch->plan.stages.size() &&
@@ -503,33 +527,15 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     auto input_flow = [&](const WindowSchedule& w) {
       if (!run.route)
         return plan_input_flow(it, w, current, state, bpg, me, registry, local_ptr, alias_plan);
-      WindowFlow flow;
-      if (no_wire_traffic) return flow;
-      // The prefix contains at most one group per destination. Each of its
-      // ordinary inputs has a single, layout-defined last reader.
-      for (std::uint64_t i = 0; i < w.group_count(); ++i) {
-        const auto g = w.group_at(i);
-        const int dst = w.executor_at(i);
-        if (dst == me) {
-          run.route->for_sources(g, [&](int src, std::uint64_t count) {
-            if (src == me) return;
-            flow.expected_arrivals += count;
-          });
-        } else {
-          communication::OutboundBlocks out;
-          out.dst = dst;
-          run.route->for_slots(g, me, [&](std::uint64_t slot) {
-            const auto id = it.block_id(g, slot);
-            out.blocks.push_back(&state.read_held(id));
-            flow.sent_ids.push_back(id);
-          });
-          if (!out.blocks.empty()) flow.outbound.push_back(std::move(out));
-        }
-      }
-      return flow;
+      return plan_routed_input_flow(it, w, *run.route, state, me,
+                                    coverage ? &*coverage : nullptr, no_wire_traffic);
     };
-    const auto start_input = [&](WindowFlow& flow) {
-      if (no_wire_traffic) {
+    // The peer and the window uniquely determine the target group. Alias
+    // trials and cross-stage handoffs may change the ordered list of ids.
+    const bool routed_directories = static_lossy_route && sent_early.empty() &&
+        held_early.empty() && run.route->blocks_per_source() >= 16;
+    const auto start_input = [&](WindowFlow& flow, const WindowSchedule& window) {
+      if (no_wire_traffic || flow.proven_zero) {
         if constexpr (kContractChecks) {
           if (!flow.outbound.empty() || flow.expected_arrivals != 0)
             throw_protocol("residency-proven window unexpectedly has wire traffic");
@@ -551,7 +557,22 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         }
         remove_empty_peers(flow.outbound);
       }
-      auto op = exchange.begin(std::move(flow.outbound));
+      // Both route callbacks are consumed during begin_routed, before the
+      // window can be adopted or moved by the prefetch controller.
+      auto lookup = [&](int src, int dst, communication::StaticDirectoryRoute& route) {
+        const auto group = window.local_group(dst);
+        if (!group || (coverage && coverage->complete(*group)))
+          throw_protocol("unexpected directory for absent or zero destination");
+        route.group = *group;
+        route.amplitudes = static_cast<std::uint32_t>(it.layout().block_amplitudes());
+        route.count = run.route->blocks_per_source();
+        route.for_ids = [&, src, g = *group](const std::function<void(BlockId)>& visit) {
+          run.route->for_ids(it, g, src, visit);
+        };
+      };
+      auto op = routed_directories
+          ? exchange.begin_routed(std::move(flow.outbound), lookup)
+          : exchange.begin(std::move(flow.outbound));
       if constexpr (kProfiling) stats.comm_rounds++;
       return op;
     };
@@ -582,7 +603,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           current_footprints = footprints_of(window);
         for (const auto& key : flow.delivered_owner_keys)
           delivered_storage.insert(key);
-        input_op.emplace(start_input(flow));
+        input_op.emplace(start_input(flow, window));
       }
       WindowInputs inputs;
       std::optional<GroupOperation> group_op;
@@ -625,7 +646,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
             prefetch.footprints = footprints_of(prefetch.window);
           for (const auto& key : prefetch.flow.delivered_owner_keys)
             delivered_storage.insert(key);
-          prefetch.op.emplace(start_input(prefetch.flow));
+          prefetch.op.emplace(start_input(prefetch.flow, prefetch.window));
           prefetch.state = PrefetchController::State::kExchangeInFlight;
           // C4/C5:不再提前阻塞 receive;后继接管由编码批次安全点的
           // 提供器有界 poll 驱动(poll()==true ⇒ complete() 纯本地)。
@@ -646,7 +667,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         const auto later = scheduler.schedule(
             decision.schedule, visit, scheduler.candidate_count(decision.schedule, visit));
         const auto group = later.local_group(me);
-        if (!group) return;
+        // A proven zero group never needs resident inputs for refill.
+        if (!group || (coverage && coverage->complete(*group))) return;
         std::vector<const compression::CompressedBlock*> blocks;
         blocks.reserve(bpg);
         for (std::uint64_t r = 0; r < bpg; ++r) {
@@ -669,6 +691,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         if (prefetch.state == PrefetchController::State::kGroupPrepared)
           return &*prefetch.ready_group;
         if (prefetch.state == PrefetchController::State::kZero) return nullptr;
+        if (prefetch.flow.local_zero) return nullptr;
         const auto& next = prefetch.window;
         const auto group = next.local_group(me);
         if (!group) return nullptr;
@@ -716,13 +739,16 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       // A prelaunched group has joined its validated reload. The previous
       // producer fence and the completed exchange cover all packet readers.
       // SourceRetirement still holds owners needed by later aliases.
+      const bool bulk_zero = flow.local_zero && bulk_eligible;
       const auto retire_inputs = [&] {
         if (run.route) {
+          // A zero executor may still have sent inputs to active peers.
+          // Every rank also retires its own part of each omitted group.
+          if (coverage) source_retirement->retire_zero_groups(window, *run.route, bulk_eligible);
           for (auto id : flow.sent_ids) source_retirement->consume(id);
-          if (local_group)
-            run.route->for_slots(*local_group, me, [&](std::uint64_t slot) {
-              source_retirement->consume(it.block_id(*local_group, slot));
-            });
+          if (local_group && !flow.local_zero)
+            run.route->for_ids(it, *local_group, me,
+                               [&](BlockId id) { source_retirement->consume(id); });
           return;
         }
         if (local_ptr != nullptr) {
@@ -731,10 +757,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           // retire_if_done defers an owner with outstanding alias reads
           // and re-checks when the alias consume lands (either order).
           for (const auto* entries : {&local_ptr->held, &local_ptr->retire_extra}) {
-            const auto seg = StageLocalIndex::range(
-                *entries, window.visit_begin(), window.visit_end());
-            for (std::size_t k = seg.first; k < seg.second; ++k)
-              source_retirement->consume((*entries)[k].id);
+            local_ptr->for_window(*entries, window.visit_begin(), window.visit_end(),
+                                  [&](std::uint64_t, BlockId id) { source_retirement->consume(id); });
           }
           return;
         }
@@ -751,7 +775,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       ComputedGroup computed = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
-          controlled && !proposal_exact, group_op, prefetched_zero,
+          lossy, group_op, prefetched_zero, flow.local_zero, bulk_zero,
           trace_path, prepare_next, poll_next, start_exchange, std::move(before_output));
       if (early_op) {
         auto arrived = early_op->complete();
@@ -797,6 +821,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       // 质量绑定由唯一组操作对象收口(begin 在其 advance 内,恰好一次);
       // 全零跳过组从未 begin(group_op 为空),无收口动作。
       if (group_op) group_op->end_group();
+      if (bulk_zero && local_group) {
+        if (computed.executed || !outputs.empty())
+          throw_protocol("unexpected materialization for bulk zero publication");
+        destination.publish_zero_group(it, *local_group);
+        // One logical envelope per slot, no retained stream and zero error.
+        packet_totals.bytes += bpg * compression::kEnvelopePrefixSize;
+      }
       publish_outputs(destination, options, std::move(outputs), block_bytes,
                       controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。

@@ -1,4 +1,5 @@
 #include "runtime/runtime.hpp"
+#include "runtime/distribution.hpp"
 #include "core/errors.hpp"
 
 #include <cstring>
@@ -49,7 +50,7 @@ void check_host_budget(const Options& options,
 
 void initialize_state(CompressedState& state, const Options& options,
                       ExecutionContext& context,
-                      const HostPressureReclaim* reclaim) {
+                      const HostPressureReclaim* reclaim, const StageDistribution* first) {
   // 实际需求预算门:先按本次待分配量由注入回收消除真实压力,再复查。
   const auto ensure_budget = [&](std::uint64_t pending_bytes, std::uint64_t block_count) {
     if (reclaim != nullptr) (*reclaim)(options, pending_bytes, block_count);
@@ -61,8 +62,9 @@ void initialize_state(CompressedState& state, const Options& options,
     throw_invalid("initialize_state: block_qubits > 28 exceeds u32 BlockMeta payload range");
   }
   auto& manager = memory::MemoryManager::instance();
-  for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
-    const BlockId id = state.initial_block_id(k);
+  const bool bulk_zero = use_zero_directory(options, layout);
+  if (bulk_zero) state.enable_zero_directory();
+  const auto publish = [&](BlockId id) {
     compression::CompressedBlock block;
     block.id = id;
     block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
@@ -94,8 +96,24 @@ void initialize_state(CompressedState& state, const Options& options,
       }
     }
     state.publish(std::move(block));
+  };
+  const int rank = state.shard_rank();
+  if (first) {
+    const auto& it = first->iterator();
+    for (std::uint64_t i = 0; i < first->schedule().held_groups(rank); ++i) {
+      const auto group = first->local_group(rank, i);
+      if (bulk_zero && group != 0) {
+        state.publish_zero_group(it, group);
+        continue;
+      }
+      for (std::uint64_t slot = 0; slot < it.blocks_per_group(); ++slot)
+        publish(it.block_id(group, slot));
+    }
+  } else {
+    for (std::uint64_t k = 0; k < state.initial_block_count(); ++k)
+      publish(state.initial_block_id(k));
   }
-  if (state.held_count() != state.initial_block_count())
+  if (state.held_count() != (first ? first->held_count(rank) : state.initial_block_count()))
     throw_invalid("initialization: state incomplete");
   if constexpr (kProfiling) context.stats().init_wall_ms = ms_since(t0);
   context.stats().encode_round_error_bounds.push_back(0.0);

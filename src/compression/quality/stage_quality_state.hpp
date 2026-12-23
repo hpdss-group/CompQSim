@@ -3,10 +3,14 @@
 // This state has no device or budget-ledger dependencies: HipExecutionContext
 // owns the ledger, structure counters and gate fences, while this class owns
 // the held-block geometry, group binding, written markers and retained
-// quality buffers. Host-capacity admission is injected at stage begin so the
-// charge is evaluated before either buffer is assigned.
+// quality buffers. Stage admission checks dense buffers or sparse descriptors
+// up front. Only unbounded trials allocate sparse group buffers on demand.
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <complex>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -19,6 +23,128 @@
 
 namespace compqsim {
 
+// Logical coverage is checked before handoff. Only a certified all-Zero group
+// may lack physical records. Iterate in local ordinal order for both passes.
+class StageQualityRecords {
+ public:
+  StageQualityRecords() = default;
+  explicit StageQualityRecords(std::vector<compression::BlockQuality>&& dense)
+      : count_(dense.size()), dense_(std::move(dense)) {}
+
+  std::size_t size() const noexcept { return count_; }
+
+  std::uint64_t host_bytes() const noexcept {
+    return dense_.capacity() * sizeof(compression::BlockQuality) +
+           groups_.capacity() * sizeof(Group) + allocated_;
+  }
+
+  using Sums = std::array<double, 7>;
+
+  // Only an ordered prefix can be compacted. Append any unsealed suffix
+  // in ordinal order with the same per-slot additions as the original pass.
+  Sums local_sums() const {
+    auto sums = prefix_sums_;
+    sums[6] = double(count_);
+    for (const auto& q : dense_) add(sums, q.moments);
+    for (const auto& group : groups_)
+      for (const auto& q : group.values) add(sums, q.moments);
+    return sums;
+  }
+
+  double residual_sum(std::complex<double> projection,
+                      const compression::NumericBound& bound) const {
+    double residual = 0.;
+    for (const auto& q : dense_)
+      residual += compression::corrected_residual(q, projection, bound);
+    for (const auto& group : groups_) {
+      for (const auto& q : group.residuals) residual += q.corrected(projection, bound);
+      for (const auto& q : group.values)
+        residual += compression::corrected_residual(q, projection, bound);
+    }
+    return residual;
+  }
+
+  template <class F> void for_each_stored(F&& visit) const {
+    require_full_records();
+    for (const auto& q : dense_) visit(q);
+    for (const auto& group : groups_)
+      for (const auto& q : group.values) visit(q);
+  }
+
+  // Preserve direct context callers' dense, indexable view.
+  std::vector<compression::BlockQuality> materialize() && {
+    require_full_records();
+    if (groups_.empty()) return std::move(dense_);
+    std::vector<compression::BlockQuality> result(count_);
+    const auto width = count_ / groups_.size();
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+      const auto& values = groups_[i].values;
+      std::copy(values.begin(), values.end(), result.begin() + i * width);
+    }
+    return result;
+  }
+
+ private:
+  friend class StageQualityState;
+  static void add(Sums& sums, const compression::QualityMoments& m) noexcept {
+    sums[0] += m.n;
+    sums[1] += m.o;
+    sums[2] += m.d_re;
+    sums[3] += m.d_im;
+    sums[4] += m.e;
+    sums[5] += double(m.nonfinite != 0);
+  }
+
+  void require_full_records() const {
+    if (compacted_)
+      throw std::logic_error("compqsim: full records requested from reduction-only stage");
+  }
+
+  // Invalid discarded moments must still invalidate the residual, even
+  // if adding other groups would hide a negative individual norm.
+  struct ResidualRecord {
+    double n;
+    std::complex<double> projection;
+    double residual;
+    std::complex<double> overlap;
+
+    explicit ResidualRecord(const compression::BlockQuality& q)
+        : n(compression::valid_quality_moments(q.moments)
+                ? q.moments.n
+                : std::numeric_limits<double>::quiet_NaN()),
+          projection(q.projection),
+          residual(q.residual),
+          overlap(q.residual_overlap) {}
+
+    double corrected(std::complex<double> p, const compression::NumericBound& bound) const {
+      compression::BlockQuality q{};
+      q.moments.n = n;
+      q.projection = projection;
+      q.residual = residual;
+      q.residual_overlap = overlap;
+      return compression::corrected_residual(q, p, bound);
+    }
+  };
+  static_assert(sizeof(ResidualRecord) == 48, "ResidualRecord must be 48 bytes");
+
+  struct Group {
+    std::vector<compression::BlockQuality> values;
+    std::vector<std::uint8_t> written;
+    std::vector<ResidualRecord> residuals;
+    bool skipped = false;
+
+    std::uint64_t values_bytes() const noexcept {
+      return values.capacity() * sizeof(compression::BlockQuality) + written.capacity();
+    }
+  };
+  std::size_t count_ = 0;
+  std::vector<compression::BlockQuality> dense_;
+  std::vector<Group> groups_;
+  std::uint64_t allocated_ = 0;
+  Sums prefix_sums_{};
+  bool compacted_ = false;
+};
+
 class StageQualityState {
  public:
   struct StageConfig {
@@ -28,16 +154,19 @@ class StageQualityState {
     bool exact = true;
     // 本阶段执行几何;未设(valid()==false)时按普通调度以 rank_count 合成。
     StageSchedule schedule;
+    // Lazy allocation is allowed only without a collective memory quota.
+    bool allow_sparse = false;
+    bool reduce_only = false;
   };
 
-  // Mirrors the former inline sequence in begin_compression_stage: geometry
-  // is installed and collection is disabled first, capacity is charged from
-  // the retained buffers, then both buffers are assigned and collection is
-  // enabled last.
+  // Keep the original upfront reservation for bounded and exact trials.
+  // For wide, lossy groups, keep one descriptor per group.
   template <typename RequireHostCapacity>
   void begin_stage(const StageConfig& config,
                    RequireHostCapacity&& require_host_capacity) {
     collect_quality_ = false;
+    compact_ = false;
+    next_ordinal_ = 0;
     held_trial_blocks_ = config.held_blocks;
     stage_blocks_per_group_ = config.blocks_per_group;
     stage_rank_count_ = config.rank_count;
@@ -45,10 +174,26 @@ class StageQualityState {
         ? config.schedule
         : ordinary_stage_schedule(0, config.rank_count, ExecutorPolicy::kRoundRobin);
     group_bound_ = false;
-    if (held_trial_blocks_ > trial_quality_.max_size()) {
+    if (held_trial_blocks_ > records_.dense_.max_size()) {
       throw std::length_error(
           "compqsim: trial quality stage size exceeds the vector limit");
     }
+    if (config.allow_sparse && !config.exact && stage_blocks_per_group_ >= 64 &&
+        held_trial_blocks_ / stage_blocks_per_group_ >= 2 &&
+        held_trial_blocks_ % stage_blocks_per_group_ == 0) {
+      const auto groups = held_trial_blocks_ / stage_blocks_per_group_;
+      require_host_capacity(groups * sizeof(StageQualityRecords::Group));
+      records_ = {};
+      records_.count_ = held_trial_blocks_;
+      records_.groups_.resize(groups);
+      compact_ = config.reduce_only && groups >= 4;
+      quality_written_.clear();
+      exact_trial_ = false;
+      collect_quality_ = true;
+      return;
+    }
+    if (!records_.groups_.empty()) records_ = {};
+    records_.count_ = held_trial_blocks_;
     // Per-array charging: retained capacity charges zero; growth charges the
     // complete new buffer because assign keeps old and new storage alive at
     // the allocation peak.
@@ -57,12 +202,12 @@ class StageQualityState {
       return capacity < held ? std::uint64_t(held) * elem : std::uint64_t{0};
     };
     const std::uint64_t additional =
-        charge(trial_quality_.capacity(), held_trial_blocks_,
+        charge(records_.dense_.capacity(), held_trial_blocks_,
                sizeof(compression::BlockQuality)) +
         charge(quality_written_.capacity(), held_trial_blocks_,
                sizeof(std::uint8_t));
     if (additional) require_host_capacity(additional);
-    trial_quality_.assign(held_trial_blocks_, compression::BlockQuality{});
+    records_.dense_.assign(held_trial_blocks_, compression::BlockQuality{});
     quality_written_.assign(held_trial_blocks_, std::uint8_t{0});
     exact_trial_ = config.exact;
     collect_quality_ = true;
@@ -76,8 +221,7 @@ class StageQualityState {
   }
 
   std::uint64_t host_bytes() const noexcept {
-    return std::uint64_t(trial_quality_.capacity()) *
-               sizeof(compression::BlockQuality) +
+    return records_.host_bytes() +
            std::uint64_t(quality_written_.capacity()) * sizeof(std::uint8_t);
   }
 
@@ -91,10 +235,18 @@ class StageQualityState {
     if (stage_rank_count_ < 1 || stage_blocks_per_group_ == 0) {
       throw std::logic_error("compqsim: group quality geometry missing");
     }
-    bound_slice_begin_ =
-        schedule_.local_ordinal(group) * stage_blocks_per_group_;
-    if (bound_slice_begin_ + stage_blocks_per_group_ > held_trial_blocks_) {
+    const auto ordinal = schedule_.local_ordinal(group);
+    if (ordinal >= held_trial_blocks_ / stage_blocks_per_group_) {
       throw std::logic_error("compqsim: group quality slice outside held blocks");
+    }
+    if (records_.groups_.empty()) {
+      const auto begin = ordinal * stage_blocks_per_group_;
+      bound_data_ = records_.dense_.data() + begin;
+      bound_written_ = quality_written_.data() + begin;
+    } else {
+      auto& page = allocate_group(ordinal);
+      bound_data_ = page.values.data();
+      bound_written_ = page.written.data();
     }
     bound_group_ = group;
     group_bound_ = true;
@@ -130,9 +282,8 @@ class StageQualityState {
       throw std::logic_error(
           "compqsim: alias finalize without bound group quality");
     }
-    for (std::uint64_t i = bound_slice_begin_;
-         i < bound_slice_begin_ + stage_blocks_per_group_; ++i) {
-      if (!quality_written_[static_cast<std::size_t>(i)]) {
+    for (std::uint64_t i = 0; i < stage_blocks_per_group_; ++i) {
+      if (!bound_written_[i]) {
         throw std::logic_error(incomplete);
       }
     }
@@ -142,12 +293,41 @@ class StageQualityState {
   // no same-stage group retry guarantee).
   void clear_group_binding() noexcept { group_bound_ = false; }
 
+  // Called after orbit finalization. Paired owners have already copied
+  // their quality snapshot; a later mate never writes back into this slice.
+  void finish_group() {
+    require_bound_slice_written("compqsim: group quality not fully written");
+    if (compact_) {
+      const auto ordinal = schedule_.local_ordinal(bound_group_);
+      if (ordinal != next_ordinal_) {
+        compact_ = false;  // Preserve original reduction order for the suffix.
+      } else {
+        auto& page = records_.groups_[ordinal];
+        page.residuals.reserve(page.values.size());
+        for (const auto& q : page.values) {
+          StageQualityRecords::add(records_.prefix_sums_, q.moments);
+          page.residuals.emplace_back(q);
+        }
+        records_.allocated_ -= page.values_bytes();
+        records_.allocated_ += page.residuals.capacity() * sizeof(StageQualityRecords::ResidualRecord);
+        std::vector<compression::BlockQuality>().swap(page.values);
+        std::vector<std::uint8_t>().swap(page.written);
+        records_.compacted_ = true;
+        ++next_ordinal_;
+      }
+    }
+    clear_group_binding();
+  }
+
   void write_bound(std::uint64_t rank, const compression::BlockQuality& quality) {
-    write_at(static_cast<std::size_t>(bound_slice_begin_ + rank), quality);
+    if (!group_bound_ || rank >= stage_blocks_per_group_)
+      throw std::logic_error("compqsim: trial quality offset outside held blocks");
+    mark_written(bound_written_[rank]);
+    bound_data_[rank] = quality;
   }
 
   compression::BlockQuality* bound_slice_data() noexcept {
-    return group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr;
+    return group_bound_ ? bound_data_ : nullptr;
   }
 
   void write_zero(std::uint64_t group, std::size_t count) {
@@ -156,11 +336,25 @@ class StageQualityState {
       throw std::logic_error(
           "compqsim: skipped Zero quality is outside the active lossy trial");
     }
-    const std::uint64_t begin =
-        schedule_.local_ordinal(group) * stage_blocks_per_group_;
-    for (std::size_t i = 0; i < count; ++i) {
-      write_at(static_cast<std::size_t>(begin + i), compression::BlockQuality{});
+    if (!count) return;
+    const auto ordinal = schedule_.local_ordinal(group);
+    if (ordinal >= held_trial_blocks_ / stage_blocks_per_group_)
+      throw std::logic_error("compqsim: trial quality offset outside held blocks");
+    std::uint8_t* flags;
+    if (records_.groups_.empty()) {
+      flags = quality_written_.data() + ordinal * stage_blocks_per_group_;
+    } else {
+      auto& page = records_.groups_[ordinal];
+      if (count == stage_blocks_per_group_ && page.values.empty() &&
+          page.residuals.empty() && !page.skipped) {
+        page.skipped = true;
+        if (compact_ && ordinal == next_ordinal_) ++next_ordinal_;
+        return;
+      }
+      flags = allocate_group(ordinal).written.data();
     }
+    // Unwritten slots are value-initialized at allocation.
+    for (std::size_t i = 0; i < count; ++i) mark_written(flags[i]);
   }
 
   compression::unified_window::Moments bound_moments(
@@ -168,28 +362,36 @@ class StageQualityState {
     if (!group_bound_) {
       throw std::logic_error("unified window statistics missing");
     }
-    const auto begin = bound_slice_begin_ + first_slot;
-    if (begin + count > held_trial_blocks_) {
+    if (first_slot > stage_blocks_per_group_ || count > stage_blocks_per_group_ - first_slot) {
       throw std::logic_error("unified window statistics missing");
     }
     compression::unified_window::Moments moments;
-    for (std::uint64_t i = begin; i < begin + count; ++i) {
-      moments.add(trial_quality_[static_cast<std::size_t>(i)].moments);
+    for (std::uint64_t i = first_slot; i < first_slot + count; ++i) {
+      moments.add(bound_data_[i].moments);
     }
     return moments;
   }
 
   std::vector<compression::BlockQuality> take() {
+    return take_for_reduction().materialize();
+  }
+
+  StageQualityRecords take_for_reduction() {
     if (group_bound_) {
       throw std::logic_error("compqsim: trial quality taken with an active group");
     }
     std::size_t written = 0;
     for (const auto flag : quality_written_) written += flag;
+    for (const auto& group : records_.groups_) {
+      if (group.skipped) written += stage_blocks_per_group_;
+      else if (!group.residuals.empty()) written += group.residuals.size();
+      else for (const auto flag : group.written) written += flag;
+    }
     if (written != held_trial_blocks_) {
       throw std::logic_error("compqsim: trial quality incomplete");
     }
-    auto result = std::move(trial_quality_);
-    trial_quality_ = {};
+    auto result = std::move(records_);
+    records_ = {};
     quality_written_ = {};
     collect_quality_ = false;
     held_trial_blocks_ = 0;
@@ -197,28 +399,39 @@ class StageQualityState {
   }
 
  private:
-  void write_at(std::size_t offset, const compression::BlockQuality& quality) {
-    if (offset >= held_trial_blocks_) {
-      throw std::logic_error("compqsim: trial quality offset outside held blocks");
-    }
-    if (quality_written_[offset]) {
+  StageQualityRecords::Group& allocate_group(std::size_t ordinal) {
+    auto& group = records_.groups_[ordinal];
+    if (group.skipped || !group.residuals.empty())
       throw std::logic_error("compqsim: trial quality written twice");
+    if (group.values.empty()) {
+      StageQualityRecords::Group candidate;
+      candidate.values.resize(stage_blocks_per_group_);
+      candidate.written.resize(stage_blocks_per_group_);
+      records_.allocated_ += candidate.values_bytes();
+      group = std::move(candidate);
     }
-    quality_written_[offset] = std::uint8_t{1};
-    trial_quality_[offset] = quality;
+    return group;
   }
 
+  static void mark_written(std::uint8_t& flag) {
+    if (flag) throw std::logic_error("compqsim: trial quality written twice");
+    flag = 1;
+  }
+
+  bool compact_ = false;
+  std::uint64_t next_ordinal_ = 0;
   StageSchedule schedule_;
   bool collect_quality_ = false;
   bool exact_trial_ = false;
   std::size_t held_trial_blocks_ = 0;
   std::uint64_t stage_blocks_per_group_ = 0;
   int stage_rank_count_ = 1;
-  std::vector<compression::BlockQuality> trial_quality_;
+  StageQualityRecords records_;
   std::vector<std::uint8_t> quality_written_;
   bool group_bound_ = false;
   std::uint64_t bound_group_ = 0;
-  std::uint64_t bound_slice_begin_ = 0;
+  compression::BlockQuality* bound_data_ = nullptr;
+  std::uint8_t* bound_written_ = nullptr;
 };
 
 }  // namespace compqsim

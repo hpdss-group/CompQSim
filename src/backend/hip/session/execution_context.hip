@@ -153,19 +153,26 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   hip_check(hipSetDevice(options.device_id), "select device for group planning");
   const auto room = device_admission(options).room;
   const std::uint32_t b = options.block_qubits ? options.block_qubits : 16;
-  ExecutionPlan block;
-  block.layout = StateLayout(b, b);
-  const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
-  const std::uint64_t chunk_count = (block_amplitudes + (std::uint64_t{1} << 16) - 1) >> 16;
-  const std::size_t base_batch_blocks =
-      std::max<std::size_t>(1, backend::hip::PlanarCodec::kBaseBatchBlocks / chunk_count);
-  const auto profile = context_planning::estimate_context_profile(
-      options, block, base_batch_blocks, norm_audit, 1);
-  const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
-  return {room > fixed ? room - fixed : 0,
-          backend::hip::orbit_alias::Trial::estimate_device_bytes(
-              1, 0, static_cast<std::size_t>(std::uint64_t{1} << b)),
-          sizeof(backend::hip::orbit_reload::BatchItem)};
+  const auto fixed_bytes = [&](unsigned width) {
+    ExecutionPlan block;
+    block.layout = StateLayout(width, width);
+    const auto chunks = std::uint64_t{1} << (width > 16 ? width - 16 : 0);
+    const auto batch = std::max<std::size_t>(1, backend::hip::PlanarCodec::kBaseBatchBlocks / chunks);
+    const auto profile = context_planning::estimate_context_profile(
+        options, block, batch, norm_audit, 1);
+    return profile.device_bytes(false) - profile.workspace_bytes;
+  };
+  const auto fixed = fixed_bytes(b);
+  // The per-slot metadata and reload item do not include amplitude storage.
+  NativePlanLimits limits{room > fixed ? room - fixed : 0,
+                          backend::hip::orbit_alias::Trial::estimate_device_bytes(
+                              1, 0, std::size_t{1} << b),
+                          sizeof(backend::hip::orbit_reload::BatchItem)};
+  if (!options.block_qubits && !options.group_qubits) {
+    const auto wide = fixed_bytes(NativePlanLimits::kWideBlock);
+    if (wide > fixed) limits.wide_surcharge = wide - fixed;
+  }
+  return limits;
 }
 
 ContextMemoryEstimate estimate_context_memory(

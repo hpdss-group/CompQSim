@@ -6,6 +6,8 @@
 
 #include "compression/block_format.hpp"
 #include "runtime/distribution.hpp"
+#include "runtime/stage_route.hpp"
+#include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
 #include "core/errors.hpp"
@@ -39,26 +41,30 @@ void SourceRetirement::set_consumed(std::uint64_t idx) noexcept {
 
 SourceRetirement::SourceRetirement(CompressedState& state, const StageDistribution& source,
                                    int me,
-                                   const std::vector<std::pair<BlockId, BlockId>>* alias_table)
+                                   const std::vector<std::pair<BlockId, BlockId>>* alias_table,
+                                   ZeroGroupCoverage* coverage)
     : state_(state),
       source_(source),
       me_(me),
       total_blocks_(state.layout().num_blocks()),
       held_capacity_(source_.held_count(me_)),
       bpg_(source_.iterator().blocks_per_group()),
+      coverage_(coverage),
+      group_retirement_(coverage ? coverage->target().group_count() : 0),
       block_flags_((held_capacity_ + 3) / 4, 0) {
-  std::vector<std::pair<BlockId, BlockId>> local_aliases;
   state_.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
-    if (source_.holder(id) != me_)
+    const auto loc = source_.iterator().locate(id);
+    if (source_.schedule().executor(loc.group) != me_)
       throw_protocol("source retirement: held block " + std::to_string(id) +
                      " is not owned by this rank");
-    const std::uint64_t idx = local_index(id);
+    const auto idx = source_.schedule().local_ordinal(loc.group) * bpg_ + loc.slot;
     if (idx >= held_capacity_)
       throw_protocol("source retirement: held block " + std::to_string(id) +
                      " is outside the local shard");
     if (!is_present(idx)) {
       set_present(idx);
       ++present_count_;
+      if (coverage) coverage->observe(block);
     }
     // Without a global table (single rank), locally held alias blocks whose
     // owner is also held locally are locally served reads.
@@ -68,13 +74,10 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
       if (alias->owner == id || alias->owner >= total_blocks_)
         throw_protocol("source retirement: invalid orbit alias owner");
       if (state_.is_held(alias->owner)) {
-        local_aliases.emplace_back(id, alias->owner);
+        alias_reads_.push_back(AliasEntry{id, alias->owner});
       }
     }
   });
-  for (const auto& [alias_id, owner] : local_aliases) {
-    alias_reads_.push_back(AliasEntry{alias_id, owner});
-  }
   if (alias_table) {
     for (const auto& [alias_id, owner] : *alias_table) {
       if (alias_id >= total_blocks_ || owner >= total_blocks_ || alias_id == owner)
@@ -138,6 +141,11 @@ void SourceRetirement::consume(BlockId id) {
     if (is_consumed(idx))
       throw_protocol("source retirement: local source block " + std::to_string(id) +
                      " consumed twice");
+    if (coverage_) {
+      auto& mode = group_retirement_[coverage_->target().locate(id).group];
+      if (mode == Retirement::kWhole) throw_protocol("individually reading a deferred group");
+      mode = Retirement::kIndividual;
+    }
     set_consumed(idx);
     ++consumed_count_;
     retire_if_done(id, idx);
@@ -173,12 +181,38 @@ void SourceRetirement::consume(BlockId id) {
   }
 }
 
+void SourceRetirement::retire_zero_groups(const WindowSchedule& window,
+                                          const StageRoute& route, bool bulk) {
+  if (!coverage_) return;
+  for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+    const auto g = window.group_at(i);
+    if (!coverage_->complete(g)) continue;
+    if (bulk) {
+      defer_zero_group(g, route.blocks_from(g, me_));
+    } else {
+      route.for_ids(coverage_->target(), g, me_, [&](BlockId id) { consume(id); });
+    }
+  }
+}
+
+void SourceRetirement::defer_zero_group(std::uint64_t group, std::uint64_t local_blocks) {
+  if (!coverage_ || !coverage_->complete(group) || !alias_reads_.empty() ||
+      group_retirement_[group] != Retirement::kUntouched ||
+      local_blocks > coverage_->target().blocks_per_group() ||
+      local_blocks > present_count_ - deferred_)
+    throw_protocol("unproven, overlapping or oversized deferred zero group");
+  group_retirement_[group] = Retirement::kWhole;
+  deferred_ += local_blocks;
+}
+
 void SourceRetirement::finish_stage() {
-  if (consumed_count_ != present_count_) {
+  if (consumed_count_ != present_count_ - deferred_) {
     bool found = false;
     BlockId first = 0;
     state_.for_each_held([&](BlockId id, const compression::CompressedBlock&) {
-      if (!found && !is_consumed(local_index(id))) {
+      if (found || (coverage_ && group_retirement_[coverage_->target().locate(id).group] ==
+                                     Retirement::kWhole)) return;
+      if (!is_consumed(local_index(id))) {
         found = true;
         first = id;
       }
@@ -196,6 +230,7 @@ void SourceRetirement::finish_stage() {
     }
     throw std::logic_error("source retirement: alias reads were never served");
   }
+  if (deferred_) state_.discard_zero_remainder(deferred_);
   if (state_.held_count() != 0)
     throw std::logic_error("source retirement left unconsumed packets");
 }

@@ -427,6 +427,41 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
   return best;
 }
 
+// A wide logical block still has four codec chunks. It earns its keep
+// when most of the logical directory is empty, not from fewer device calls.
+void consider_wide_blocks(const Circuit& active, const Options& options, int ranks,
+                          const NativePlanLimits& limits, ExecutionPlan& best) {
+  if (limits.usable <= limits.wide_surcharge) return;
+  const double passes = active_state_passes(active, best);
+  if (16. * passes > best.stages.size()) return;
+
+  auto wide = limits;
+  wide.usable -= limits.wide_surcharge;
+  Options probe = options;
+  probe.block_qubits = NativePlanLimits::kWideBlock;
+  // Keep the winning gate order and independently re-search stage cuts,
+  // workspace width, alias decisions, placement and bank count at this b.
+  auto trial = select(active, probe, ranks, wide);
+  if (trial.stages.empty() || trial.stages.size() > best.stages.size() ||
+      trial.config.alias_mode != AliasMode::kOff ||
+      workspace_shape(trial).qubits > workspace_shape(best).qubits ||
+      active_state_passes(active, trial) > passes) return;
+  // The incumbent has already had its rank placement refined.
+  if (ranks > 1 && !std::isfinite(refine_candidate(active, trial, wide, probe, ranks))) return;
+  if (scratch_units(trial) > scratch_units(best)) return;
+
+  TrafficCache current_cache, trial_cache;
+  const auto before = estimate(active, best, limits, options, ranks, current_cache, true);
+  const auto after = estimate(active, trial, wide, probe, ranks, trial_cache, true);
+  if (!std::isfinite(price(before)) || !std::isfinite(price(after)) ||
+      !(price_with_scratch(after, trial) <= price_with_scratch(before, best)) ||
+      !safe_block_cost(after, before)) return;
+  if (ranks > 1 && trial.config.workspace == WorkspaceMode::kPipeline &&
+      !pipeline_fits_handoffs(active, trial, wide, probe, ranks)) return;
+  trial.source_indices = best.source_indices;
+  best = std::move(trial);
+}
+
 namespace {
 // Only charge each nominal alias on the first window that needs its owner.
 // This is a cost estimate. Runtime delivery still uses certified alias records.

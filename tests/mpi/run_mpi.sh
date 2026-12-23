@@ -36,9 +36,19 @@ mca_extra="${COMPQSIM_MPI_MCA_EXTRA:-}"
 _cq_env="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" && pwd)/env.sh"
 multi=0
 [[ -n "$hostfile" || -n "$hosts" ]] && multi=1
+# scripts/env.sh unsets the legacy RCCL/HSA variables below as hygiene.
+# Capture caller-explicit values first so that sourcing env.sh cannot
+# silently erase an explicit override; they are restored (and marked
+# _COMPQSIM_KEEP_* for the remote-side ib_wrap.sh) after the source.
+_keep_gdr_level="${NCCL_NET_GDR_LEVEL:-}"
+_keep_net_ch="${NCCL_NCHANNELS_PER_NET_PEER:-}"
+_keep_fine_grain="${HSA_FORCE_FINE_GRAIN_PCIE:-}"
 if [[ "$multi" == 1 && -f "${_cq_env}" ]]; then
   . "${_cq_env}"
 fi
+[[ -n "$_keep_gdr_level" ]] && export NCCL_NET_GDR_LEVEL="$_keep_gdr_level"
+[[ -n "$_keep_net_ch" ]] && export NCCL_NCHANNELS_PER_NET_PEER="$_keep_net_ch"
+[[ -n "$_keep_fine_grain" ]] && export HSA_FORCE_FINE_GRAIN_PCIE="$_keep_fine_grain"
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
 # 置空的 COMPQSIM_MPI_PML 视同未设(避免透传空值给 --mca pml)。
 pml="${COMPQSIM_MPI_PML:-ob1}"
@@ -112,9 +122,10 @@ if [[ "$multi" == 1 ]]; then
     [[ -n "${!_v:-}" ]] && args+=(-x "$_v")
   done
   # 远端容器可能预设旧值:显式传递保持标记,让 ib_wrap.sh 把未导出项同步 unset。
-  [[ -n "${NCCL_NET_GDR_LEVEL:-}" ]] && args+=(-x _COMPQSIM_KEEP_GDR_LEVEL=1)
-  [[ -n "${NCCL_NCHANNELS_PER_NET_PEER:-}" ]] && args+=(-x _COMPQSIM_KEEP_NET_CH=1)
-  [[ -n "${HSA_FORCE_FINE_GRAIN_PCIE:-}" ]] && args+=(-x _COMPQSIM_KEEP_FINE_GRAIN=1)
+  # (基于 source env.sh 之前捕获的调用方值,而非 env.sh 已 unset 的结果。)
+  [[ -n "$_keep_gdr_level" ]] && args+=(-x _COMPQSIM_KEEP_GDR_LEVEL=1)
+  [[ -n "$_keep_net_ch" ]] && args+=(-x _COMPQSIM_KEEP_NET_CH=1)
+  [[ -n "$_keep_fine_grain" ]] && args+=(-x _COMPQSIM_KEEP_FINE_GRAIN=1)
 fi
 
 # 跨节点:每个 rank 先经 ib_wrap.sh 按本节点 IB 网卡钉死 UCX 设备再 exec

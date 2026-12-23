@@ -515,23 +515,37 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
 
 // 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
 // 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
-std::uint64_t host_room_bytes(const Options& options) {
+std::uint64_t host_room_bytes(const Options& options, std::int64_t occupied_delta) {
   if (options.host_memory_budget_mb == 0)
     return std::numeric_limits<std::uint64_t>::max();
   const std::uint64_t budget = options.host_memory_budget_mb << 20;
   const std::uint64_t occupied =
       memory::MemoryManager::instance().host_usage().occupied_bytes();
-  return budget > occupied ? budget - occupied : 0;
+  const std::uint64_t adjusted =
+      occupied_delta >= 0
+          ? occupied + static_cast<std::uint64_t>(occupied_delta)
+          : occupied > static_cast<std::uint64_t>(-occupied_delta)
+                ? occupied - static_cast<std::uint64_t>(-occupied_delta)
+                : 0;
+  return budget > adjusted ? budget - adjusted : 0;
 }
 
-bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
+bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options,
+                           std::int64_t occupied_delta) {
   auto& manager = memory::MemoryManager::instance();
   if (options.host_memory_budget_mb != 0) {
     // 已超预算时零新增需求也不能误判为可接受(host_room 饱和为 0)。
     const std::uint64_t budget = options.host_memory_budget_mb << 20;
-    if (manager.host_usage().occupied_bytes() > budget) return false;
+    const std::uint64_t occupied = manager.host_usage().occupied_bytes();
+    const std::uint64_t adjusted =
+        occupied_delta >= 0
+            ? occupied + static_cast<std::uint64_t>(occupied_delta)
+            : occupied > static_cast<std::uint64_t>(-occupied_delta)
+                  ? occupied - static_cast<std::uint64_t>(-occupied_delta)
+                  : 0;
+    if (adjusted > budget) return false;
   }
-  std::uint64_t host_room = host_room_bytes(options);
+  std::uint64_t host_room = host_room_bytes(options, occupied_delta);
   const std::uint64_t host_peak = cost.host_only;
   if (host_peak > host_room) return false;
   host_room -= host_peak;
@@ -591,10 +605,13 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                                transactional, pending_payload, pending_meta,
                                                registry, local_index, alias_plan,
                                                in.current_staging_bytes);
-    while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
+    while (w > 0 && !persistent_admissible(costs[w - 1], options, in.host_occupied_delta)) --w;
   }
-  const bool host_pressure = options.host_memory_budget_mb != 0 && transient_width > 0 &&
-                             w == 0;
+  // Any persistent truncation (not only a zero width) may be caused by
+  // reclaimable idle pool / pinned staging counted in the host ledger;
+  // the driver retries once after reclaiming instead of silently
+  // degrading the window width.
+  const bool host_pressure = options.host_memory_budget_mb != 0 && w < transient_width;
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
   // a component-wise reduction. Include current and next transient allocations.
   bool pf = true;

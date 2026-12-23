@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <chrono>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -121,12 +122,12 @@ comm::RcclExchangeConfig exchange_cfg(int device_id) {
 // 用例自带 transport 初始化:每个用例可在独立进程中运行,不依赖同文件
 // 其他用例先创建会话 transport。R>1 全体一致 ensure(集体)。
 compqsim::bulk::DeviceBulkTransport* ensure_test_transport(const World& w, int dev) {
-  auto* transport = comm::detail::session_bulk_transport();
+  auto* transport = comm::detail::session_bulk_slot().transport.get();
   if (w.size > 1 && transport == nullptr) {
     compqsim::runtime::SessionTransportRequest req;
     req.device_id = dev;
     compqsim::runtime::ensure_session_transport(req);
-    transport = comm::detail::session_bulk_transport();
+    transport = comm::detail::session_bulk_slot().transport.get();
   }
   if (w.size > 1) REQUIRE(transport != nullptr);
   return transport;
@@ -136,14 +137,14 @@ compqsim::bulk::DeviceBulkTransport* ensure_test_transport(const World& w, int d
 // 全体 rank 走同一集体销毁/创建,保证用例与执行顺序无关。
 compqsim::bulk::DeviceBulkTransport* ensure_small_arena_transport(const World& w, int dev) {
   if (w.size <= 1) return ensure_test_transport(w, dev);
-  if (comm::detail::session_bulk_transport() != nullptr) {
+  if (comm::detail::session_bulk_slot().transport.get() != nullptr) {
     compqsim::runtime::release_session_transport();
   }
   compqsim::runtime::SessionTransportRequest req;
   req.device_id = dev;
   req.arena_capacity_override = std::uint64_t{64} << 10;
   compqsim::runtime::ensure_session_transport(req);
-  auto* transport = comm::detail::session_bulk_transport();
+  auto* transport = comm::detail::session_bulk_slot().transport.get();
   REQUIRE(transport != nullptr);
   return transport;
 }
@@ -167,7 +168,7 @@ TEST_CASE("rccl transport tiny budget rejected then rolled back", "[rccl][create
   if (!capable) return;
   // 用例自带初始状态:释放先前用例安装的 transport,使拒绝断言不依赖
   // 执行顺序(全体 rank 走同一集体销毁)。
-  if (comm::detail::session_bulk_transport() != nullptr) {
+  if (comm::detail::session_bulk_slot().transport.get() != nullptr) {
     compqsim::runtime::release_session_transport();
   }
   // 低于地板的注入容量 -> 容量票拒绝(全体一致)。
@@ -177,7 +178,7 @@ TEST_CASE("rccl transport tiny budget rejected then rolled back", "[rccl][create
     req.arena_capacity_override = 0;
     CHECK_THROWS_AS(compqsim::runtime::ensure_session_transport(req),
                     compqsim::UniformConfigError);
-    CHECK(comm::detail::session_bulk_transport() == nullptr);
+    CHECK(comm::detail::session_bulk_slot().transport.get() == nullptr);
   }
   // 1MiB 用户预算容不下 comm+arena -> 一致拒绝。
   {
@@ -186,7 +187,7 @@ TEST_CASE("rccl transport tiny budget rejected then rolled back", "[rccl][create
     req.device_memory_budget_mb = 1;
     CHECK_THROWS_AS(compqsim::runtime::ensure_session_transport(req),
                     compqsim::UniformConfigError);
-    CHECK(comm::detail::session_bulk_transport() == nullptr);
+    CHECK(comm::detail::session_bulk_slot().transport.get() == nullptr);
   }
   // 回滚后正常创建可用(小 arena 注入供后续多波用例)。
   {
@@ -343,7 +344,7 @@ TEST_CASE("rccl device-only exchange does not reserve pinned staging", "[rccl][e
   bool capable = false;
   const int dev = resolve_local_device(w, capable);
   if (!capable) return;
-  if (comm::detail::session_bulk_transport() != nullptr) {
+  if (comm::detail::session_bulk_slot().transport.get() != nullptr) {
     compqsim::runtime::release_session_transport();
   }
   {
@@ -351,7 +352,7 @@ TEST_CASE("rccl device-only exchange does not reserve pinned staging", "[rccl][e
     req.device_id = dev;
     compqsim::runtime::ensure_session_transport(req);
   }
-  auto* transport = comm::detail::session_bulk_transport();
+  auto* transport = comm::detail::session_bulk_slot().transport.get();
   REQUIRE(transport != nullptr);
   comm::RcclBlockExchange exchange(transport, &g_port, exchange_cfg(dev));
 

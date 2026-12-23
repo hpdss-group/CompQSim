@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   cfg.device_id = device_id;
   compqsim::runtime::MemoryPayloadPort payload_port;
   compqsim::communication::RcclBlockExchange exchange(
-      compqsim::communication::detail::session_bulk_transport(), &payload_port, cfg);
+      compqsim::communication::detail::session_bulk_slot().transport.get(), &payload_port, cfg);
   std::vector<compqsim::communication::OutboundBlocks> outbound;
   compqsim::communication::OutboundBlocks out;
   out.dst = peer;

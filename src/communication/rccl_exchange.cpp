@@ -21,13 +21,16 @@
 #include "communication/mpi_session.hpp"
 #include "communication/rccl_directory.hpp"
 #include "compqsim/execution_session.hpp"
+#include "core/errors.hpp"
 
 namespace compqsim {
 namespace communication {
 namespace {
 
-constexpr std::uint64_t kVoteErrorBit = std::uint64_t{1} << 63;
 constexpr std::uint64_t kStagingCapBytes = std::uint64_t{8} << 20;
+// W-vote error bit: wave counts are bounded by kMaxWaves (<< 2^63), so the
+// top bit of the single MAX allreduce unambiguously signals prepare failure.
+constexpr std::uint64_t kVoteErrorBit = std::uint64_t{1} << 63;
 
 [[noreturn]] void throw_rccl(const std::string& what) {
   throw std::runtime_error("compqsim: rccl exchange: " + what);
@@ -131,6 +134,7 @@ struct RcclBlockExchange::State {
   std::shared_ptr<const ClusterTopology> topology;
   RcclBlockExchange::DirectoryStats directories;
   int rank = 0;
+  int size = 1;
   bool op_open = false;
   bool poisoned = false;
   std::uint64_t round_seq = 0;
@@ -485,7 +489,10 @@ bool RcclOp::advance_self_gather() {
         auto* dst = static_cast<std::byte*>(
                         owner->port->device_write(ie.landing, len)) +
                     out.cursor_off;
-        transport->copy_d2d(dst, owner->port->device_read(oe.payload), remaining);
+        const auto* src = static_cast<const std::byte*>(
+                              owner->port->device_read(oe.payload)) +
+                          out.cursor_off;
+        transport->copy_d2d(dst, src, remaining);
         self_async_ = true;
         ++out.cursor_entry;
         out.cursor_off = 0;
@@ -670,6 +677,7 @@ RcclBlockExchange::RcclBlockExchange(bulk::DeviceBulkTransport* transport,
   state_->cfg = std::move(config);
   state_->topology = session_topology();
   state_->rank = rank_;
+  state_->size = size_;
 }
 
 RcclBlockExchange::~RcclBlockExchange() = default;
@@ -829,36 +837,25 @@ void prepare_round_staging(RcclOp& op, PrepareError& prep_error) {
   const auto& st = *op.owner;
   if (st.transport == nullptr) return;
   // 按实际搬运方向计价:纯 Device 交换不需要 pinned staging;自边跨层同样需要。
-  // 容量只在此处(投票前)申请或扩容,传输阶段不再分配。
+  // 容量只在此处(投票前)申请或扩容,传输阶段不再分配。共享准备序列见
+  // prepare_staging_with_reclaim;账本不变量破坏是致命错误,容量拒绝汇入 W 票。
   const std::uint64_t host_bytes = op.host_staging_bytes();
-  const std::uint64_t in_use = st.transport->staging_in_use();
   const std::uint64_t needed = std::min(kStagingCapBytes, host_bytes);
-  std::uint64_t max_total = std::numeric_limits<std::uint64_t>::max();
-  if (st.cfg.host_memory_budget_mb != 0) {
-    const std::uint64_t budget = st.cfg.host_memory_budget_mb << 20;
-    const auto compute_limit = [&] {
-      const std::uint64_t occupied = st.port->host_occupied_bytes();
-      if (st.transport == detail::session_bulk_transport() && in_use > occupied) {
-        op.fail_job("pinned staging exceeds host ledger (invariant violated)");
-      }
-      return bulk::staging_limit(budget, occupied, in_use, 0);
-    };
-    max_total = compute_limit();
-    if (needed > 0 && max_total < needed && st.port->reclaim_host_idle() > 0) {
-      max_total = compute_limit();
-    }
+  const bool registered = st.transport == detail::session_bulk_slot().transport.get();
+  bulk::StagingPrepResult prep;
+  try {
+    prep = bulk::prepare_staging_with_reclaim(
+        *st.transport, needed, st.cfg.host_memory_budget_mb << 20,
+        [&st] { return st.port->host_occupied_bytes(); },
+        [&st] { return st.port->reclaim_host_idle(); }, registered);
+  } catch (const std::exception& e) {
+    op.fail_job(e.what() != nullptr ? e.what() : "pinned staging preparation failed");
   }
-  if (needed > 0 || (st.cfg.host_memory_budget_mb != 0 && in_use > max_total)) {
-    std::uint64_t granted = 0;
-    try {
-      granted = st.transport->prepare_staging(needed, max_total);
-    } catch (const bulk::StagingUnavailable&) {
-      granted = 0;
-    } catch (const std::exception& e) {
-      // HIP/账本/状态不变量等致命准备错误不得降级为可恢复票。
-      op.fail_job(e.what() != nullptr ? e.what() : "pinned staging preparation failed");
-    }
-    if (granted == 0 && needed > 0) prep_error.set("pinned staging unavailable");
+  if (prep == bulk::StagingPrepResult::kInvariantViolated) {
+    op.fail_job("pinned staging exceeds host ledger (invariant violated)");
+  }
+  if (prep == bulk::StagingPrepResult::kUnavailable) {
+    prep_error.set("pinned staging unavailable");
   }
 }
 
@@ -957,13 +954,12 @@ std::uint64_t negotiate_wave_count(RcclOp& op, int size, PrepareError& prep_erro
       op.cleanup_prepare();
       op.finished = true;
       op.close_round();
-      throw_rccl(std::string("prepare failed: ") + prep_error.str());
-    }
+      throw_rccl(std::string("prepare failed: ") + prep_error.str());    }
     return 0;
   }
-  std::uint64_t vote = kVoteErrorBit;
-  try {
-    if (!prep_error.has) {
+  std::uint64_t local_waves = 0;
+  if (!prep_error.has) {
+    try {
       std::vector<std::uint64_t> out_lens, in_lens;
       for (const auto& edge : op.out_edges) {
         if (!edge.self) out_lens.push_back(edge.total);
@@ -971,26 +967,38 @@ std::uint64_t negotiate_wave_count(RcclOp& op, int size, PrepareError& prep_erro
       for (const auto& in : op.in_edges) {
         if (!in.self) in_lens.push_back(in.total);
       }
-      const auto local_waves =
+      const auto waves =
           minimum_waves(out_lens.data(), out_lens.size(), in_lens.data(),
                         in_lens.size(), st.transport->arena_capacity());
-      if (local_waves) {
-        vote = *local_waves;
+      if (waves) {
+        local_waves = *waves;
       } else {
         prep_error.set("wave count exceeds kMaxWaves for arena capacity");
       }
+    } catch (const std::exception& e) {
+      // 本地票面准备失败也必须进入同一轮归约。
+      prep_error.set(e);
     }
-  } catch (const std::exception& e) {
-    // 本地票面准备失败也必须进入同一轮归约。
-    prep_error.set(e);
   }
-  const std::uint64_t agreed = allreduce_max_u64(vote);
-  if (agreed & kVoteErrorBit) {
-    op.cleanup_prepare();
-    op.finished = true;
-    op.close_round();
-    throw_rccl(prep_error.has ? std::string("prepare failed: ") + prep_error.str()
-                              : std::string("prepare failed: peer failure"));
+  // Hot path: one MAX allreduce carries either the agreed wave count
+  // or the error bit. Only on failure do we pay vote_error_or_throw's
+  // second collective to broadcast the first-error rank's root cause.
+  const std::uint64_t agreed =
+      allreduce_max_u64(prep_error.has ? kVoteErrorBit : local_waves);
+  if ((agreed & kVoteErrorBit) != 0) {
+    try {
+      vote_error_or_throw(prep_error.has ? prep_error.str() : std::string{});
+    } catch (const UniformConfigError& e) {
+      // Exchange prepare failures are execution failures, not recoverable
+      // configuration errors (contrast result queries): convert after
+      // the coordinated vote so the simulator takes its abort path.
+      op.cleanup_prepare();
+      op.finished = true;
+      op.close_round();
+      throw_rccl(std::string("prepare failed: ") + e.what());
+    }
+    // Unreachable: a set error bit implies some rank voted an error.
+    throw_rccl("prepare failed: peer failure");
   }
   // W 成功即不可本地恢复:此后切片、gather、提交、scatter、event 的任何真实故障都直接作业级终止。
   op.committed = true;

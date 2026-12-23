@@ -627,7 +627,7 @@ TEST_CASE("dual-bank windows receive together even on ranks skipping zero groups
   comm::RcclExchangeConfig config;
   config.device_id = options.device_id;
   compqsim::runtime::MemoryPayloadPort port;
-  comm::RcclBlockExchange mpi(comm::detail::session_bulk_transport(), &port, config);
+  comm::RcclBlockExchange mpi(comm::detail::session_bulk_slot().transport.get(), &port, config);
   ObservedExchange exchange(mpi, context->stats());
   auto distribution = compqsim::execute_distributed(
       plan, state, options, *context, exchange, compqsim::WindowScheduler(info.size), switches);

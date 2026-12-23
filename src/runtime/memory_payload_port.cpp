@@ -90,7 +90,6 @@ void MemoryPayloadPort::release_payload_handle(const BufferHandle& handle) {
 std::uint64_t MemoryPayloadPort::host_occupied_bytes() const {
   return memory::MemoryManager::instance().host_usage().occupied_bytes();
 }
-
 std::uint64_t MemoryPayloadPort::reclaim_host_idle() {
   return memory::MemoryManager::instance().reclaim_idle(false);
 }

@@ -459,7 +459,7 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
     const auto chunks = std::uint64_t{1} << (width > 16 ? width - 16 : 0);
     const auto batch = std::max<std::size_t>(1, backend::hip::PlanarCodec::kBaseBatchBlocks / chunks);
     const auto profile = context_planning::estimate_context_profile(
-        options, block, batch, norm_audit, 1);
+        options, block, batch, norm_audit);
     return profile.device_bytes(false) - profile.workspace_bytes;
   };
   const auto fixed = fixed_bytes(b);
@@ -467,7 +467,8 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   NativePlanLimits limits{room > fixed ? room - fixed : 0,
                           backend::hip::orbit_alias::Trial::estimate_device_bytes(
                               1, 0, std::size_t{1} << b),
-                          sizeof(backend::hip::orbit_reload::BatchItem)};
+                          sizeof(backend::hip::orbit_reload::BatchItem),
+                          0};
   if (!options.block_qubits && !options.group_qubits) {
     const auto wide = fixed_bytes(NativePlanLimits::kWideBlock);
     if (wide > fixed) limits.wide_surcharge = wide - fixed;

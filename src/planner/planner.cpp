@@ -75,26 +75,6 @@ struct InnerLookup {
   }
 };
 
-GateOp localize_gate_fast(const GateOp& op, const InnerLookup& lookup) {
-  GateOp local = op;
-  for (std::uint32_t& q : local.qubits) {
-    q = lookup.local_bit(q);
-  }
-  return local;
-}
-
-OpEffect skip_effect() {
-  OpEffect effect;
-  effect.kind = OpEffect::Kind::Skip;
-  return effect;
-}
-
-OpEffect scale_effect(std::complex<double> factor) {
-  OpEffect effect;
-  effect.kind = OpEffect::Kind::Scale;
-  effect.scale = factor;
-  return effect;
-}
 
 // 操作模板(按最终 Inner 局部化;select = condition 位中未被
 // [0,b) ∪ Inner 覆盖的高位,可留作 Outer 条件位):
@@ -201,12 +181,6 @@ void fill_template(const GateOp& op, std::size_t orig_index,
   tmpl.effects[3].kind = OpEffect::Kind::Skip;
 }
 
-StageOp make_template(const GateOp& op, std::size_t orig_index,
-                      const InnerLookup& lookup) {
-  StageOp tmpl;
-  fill_template(op, orig_index, lookup, tmpl);
-  return tmpl;
-}
 
 }  // namespace
 
@@ -505,7 +479,7 @@ std::vector<ExecutionPlan> plan_candidates(
   if (!explicit_ends.empty()) {
     if (objective || explicit_ends.back() != circuit.ops.size())
       throw_invalid("incomplete or ambiguous stage partition");
-    ExecutionPlan out{cfg, layout, {}, {}};
+    ExecutionPlan out{cfg, layout, {}, {}, {}};
     std::size_t begin = 0;
     for (auto end : explicit_ends) {
       if (end <= begin || end > circuit.ops.size()) throw_invalid("invalid stage boundary");
@@ -520,7 +494,7 @@ std::vector<ExecutionPlan> plan_candidates(
     return finalists;
   }
   if (!objective) {
-    ExecutionPlan out{cfg, layout, {}, {}};
+    ExecutionPlan out{cfg, layout, {}, {}, {}};
 
     for (const auto& span : greedy_spans(circuit, b, g))
       out.stages.push_back(materialize(circuit, b, span));
@@ -547,7 +521,7 @@ std::vector<ExecutionPlan> plan_candidates(
     const bool split = min_passes == 1;
     const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
     if (!relax_pass_pruning && min_passes && !split && spans.size() > min_passes + 1) break;
-    ExecutionPlan probe{cfg, layout, {}, {}};
+    ExecutionPlan probe{cfg, layout, {}, {}, {}};
     unsigned peak = b;
     for (const auto& span : spans) {
       probe.stages.push_back(materialize(circuit, b, span));
@@ -579,7 +553,7 @@ std::vector<ExecutionPlan> plan_candidates(
   for (auto& cand : coarse) {
     if (finalists.size() >= limit) break;
     if (!finalists.empty() && cand.score > cutoff) break;
-    ExecutionPlan trial{cfg, layout, std::move(cand.stages), {}};
+    ExecutionPlan trial{cfg, layout, std::move(cand.stages), {}, {}};
     if (trial.stages.size() > 1 && std::isfinite(cand.score)) {
       refine_cuts(circuit, trial, objective, cand.score);
     }

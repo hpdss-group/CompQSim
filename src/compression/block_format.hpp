@@ -40,24 +40,6 @@ enum class Representation : std::uint8_t {
   kLossyProduct = 6,
 };
 
-// 存储分组(非编解码路由):kStructural 含 Zero+模板族(精确与有损
-// Product 同族),kQuantized 含 Quantized+Real。编解码路由谓词用
-// is_native_structure_path(模板族+Real),二者不可互换。
-enum class RepresentationFamily : std::uint8_t { kRaw, kStructural, kQuantized, kAlias };
-
-inline constexpr RepresentationFamily representation_family(Representation representation) noexcept {
-  switch (representation) {
-    case Representation::kRaw: return RepresentationFamily::kRaw;
-    case Representation::kZero:
-    case Representation::kStructural:
-    case Representation::kLossyProduct: return RepresentationFamily::kStructural;
-    case Representation::kQuantized:
-    case Representation::kReal: return RepresentationFamily::kQuantized;
-    case Representation::kAlias: return RepresentationFamily::kAlias;
-  }
-  return RepresentationFamily::kRaw;
-}
-
 // 精确性属性:Raw/Zero/Structural 精确重建;Quantized/Real/LossyProduct
 // 为有损(误差界 >0 或实测矩非恒等);Alias 的精确性取决于 Owner。
 enum class Exactness : std::uint8_t { kExact, kLossy, kDerived };
@@ -87,7 +69,7 @@ inline constexpr bool is_template_representation(Representation representation) 
 }
 
 // 编解码路由谓词:NativeStructureCodec 路径(模板结构包 + 实数投影包)。
-// 与 representation_family 的存储分组不同维度(Zero 不在此列、Real 在此列)。
+// Zero 不在此列，Real 在此列。
 inline constexpr bool is_native_structure_path(Representation representation) noexcept {
   return is_template_representation(representation) || is_real_representation(representation);
 }

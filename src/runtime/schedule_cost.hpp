@@ -139,24 +139,9 @@ struct MovedFractions {
 
 namespace detail {
 
-inline bool is_power_of_two_u32(unsigned v) noexcept {
-  return v != 0 && (v & (v - 1)) == 0;
-}
-
-inline unsigned floor_log2_u32(unsigned v) noexcept {
-  unsigned k = 0;
-  while (v > 1) {
-    v >>= 1;
-    ++k;
-  }
-  return k;
-}
-
-inline unsigned ceil_log2_u32(unsigned v) noexcept {
-  unsigned k = 0;
-  for (unsigned n = v > 0 ? v - 1 : 0; n > 0; n >>= 1) ++k;
-  return k;
-}
+using compqsim::detail::ceil_log2_u32;
+using compqsim::detail::floor_log2_u32;
+using compqsim::detail::is_power_of_two_u32;
 
 inline unsigned differing_low_bits(std::uint64_t a, std::uint64_t b, unsigned count) noexcept {
   unsigned changes = 0;

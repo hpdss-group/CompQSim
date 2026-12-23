@@ -321,6 +321,22 @@ static __global__ void measure_reduce_tail(const Reduction* partials, unsigned t
   }
 }
 
+template <typename Fn>
+void dispatch_layout_pair(WorkspaceLayout owner_layout, WorkspaceLayout mate_layout, Fn&& fn) {
+  if (owner_layout == WorkspaceLayout::kAoS && mate_layout == WorkspaceLayout::kAoS)
+    fn(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
+       std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
+  else if (owner_layout == WorkspaceLayout::kAoS)
+    fn(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
+       std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
+  else if (mate_layout == WorkspaceLayout::kAoS)
+    fn(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
+       std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
+  else
+    fn(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
+       std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
+}
+
 }  // namespace
 
 Trial::~Trial() { release(); }
@@ -447,15 +463,7 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
     if (!owner_ready_ || owner_group_!=(group^group_xor_) || ids_.size()!=count) return;
     for (unsigned i=0; i<count; ++i)
       if (ids_[i^slot_xor_]!=(ids[i]^block_xor)) return;
-    ConstComplexView owners;
-    if (layout_ == WorkspaceLayout::kAoS) {
-      owners = ConstComplexView{storage_, nullptr, nullptr};
-    } else {
-      owners = ConstComplexView{nullptr, reinterpret_cast<float*>(storage_),
-          reinterpret_cast<float*>(storage_) +
-              std::size_t(storage_capacity_) * block_amplitudes_};
-    }
-    compare_live(owners, amplitudes, count, 0,
+    compare_live(owners_view(), amplitudes, count, 0,
                  layout_, layout, stream);
   }
   observed_group_ = group;
@@ -488,14 +496,7 @@ bool Trial::measure_live(ConstComplexView mates, WorkspaceLayout mate_layout,
   const unsigned reduce_rows = std::min(count, kMaxReduceRows);
   auto* partials = static_cast<Reduction*>(partials_);
   auto* qualities = static_cast<QualityReduction*>(qualities_);
-  ConstComplexView owners;
-  if (layout_ == WorkspaceLayout::kAoS) {
-    owners = ConstComplexView{storage_, nullptr, nullptr};
-  } else {
-    owners = ConstComplexView{nullptr, reinterpret_cast<float*>(storage_),
-        reinterpret_cast<float*>(storage_) +
-            std::size_t(storage_capacity_) * block_amplitudes_};
-  }
+  const ConstComplexView owners = owners_view();
   const auto launch = [&](auto owner_tag, auto mate_tag) {
     static constexpr auto OwnerLayout = decltype(owner_tag)::value;
     static constexpr auto MateLayout = decltype(mate_tag)::value;
@@ -518,18 +519,7 @@ bool Trial::measure_live(ConstComplexView mates, WorkspaceLayout mate_layout,
                        partials, tiles, qualities, count);
     hip_check(hipGetLastError(), "reduce orbit alias residuals");
   };
-  if (layout_ == WorkspaceLayout::kAoS && mate_layout == WorkspaceLayout::kAoS)
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
-  else if (layout_ == WorkspaceLayout::kAoS)
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
-  else if (mate_layout == WorkspaceLayout::kAoS)
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
-  else
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
+  dispatch_layout_pair(layout_, mate_layout, launch);
   std::vector<QualityReduction> host_qualities(count);
   hip_check(hipMemcpyAsync(host_qualities.data(), qualities,
                            count * sizeof(QualityReduction), hipMemcpyDeviceToHost, stream),
@@ -697,18 +687,7 @@ void Trial::compare_live(ConstComplexView owners, ConstComplexView mates, unsign
         static_cast<unsigned>(mask_.phase), mate_pivot, block_qubits_,
         static_cast<unsigned>(block_amplitudes_), tiles, equal_, stream, count);
   };
-  if (owner_layout == WorkspaceLayout::kAoS && mate_layout == WorkspaceLayout::kAoS)
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
-  else if (owner_layout == WorkspaceLayout::kAoS)
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
-  else if (mate_layout == WorkspaceLayout::kAoS)
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
-  else
-    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
+  dispatch_layout_pair(owner_layout, mate_layout, launch);
   hip_check(hipGetLastError(),"compare live orbit partners");
   const std::size_t entries = std::size_t(count) * tiles;
   ensure_pinned_equal(entries);
@@ -719,6 +698,14 @@ void Trial::compare_live(ConstComplexView owners, ConstComplexView mates, unsign
   equal_pending_count_ = count;
   equal_pending_tiles_ = tiles;
   equal_stream_ = stream;
+}
+
+ConstComplexView Trial::owners_view() const noexcept {
+  if (layout_ == WorkspaceLayout::kAoS) {
+    return ConstComplexView{storage_, nullptr, nullptr};
+  }
+  const auto* real = reinterpret_cast<const float*>(storage_);
+  return ConstComplexView{nullptr, real, real + std::size_t(storage_capacity_) * block_amplitudes_};
 }
 
 void Trial::ensure_metadata(unsigned count) {

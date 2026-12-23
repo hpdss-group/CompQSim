@@ -256,11 +256,6 @@ COMPQSIM_TEMPLATE_HD inline bool parse_packet(const unsigned char* data, std::si
   return true;
 }
 
-COMPQSIM_TEMPLATE_HD inline bool valid_packet(const unsigned char* data, std::size_t length,
-                                              std::uint32_t expected_amplitudes) {
-  PacketView packet;
-  return parse_packet(data, length, expected_amplitudes, packet);
-}
 
 // A zero return leaves the destination untouched. The caller decides when a
 // valid packet is smaller than the other eligible representations.

@@ -290,6 +290,26 @@ struct PacketInfo {
 // One block per packet; the block's threads cooperatively validate every
 // directory entry and prefix-sum the chunk starts (segment scan: each
 // thread owns one contiguous segment, thread 0 scans the segment sums).
+__device__ inline bool validate_real_header(const unsigned char* packet, float bound,
+                                            unsigned block_bytes,
+                                            native_codec::detail::DGrid& grid, bool& tagged) {
+  const auto marker = read_word(packet, 4);
+  grid = native_codec::detail::dgrid_read(packet);
+  if (grid.on) {
+    // Same masked rule as the host validators: the header carries
+    // only the low 28 bits of the raw extent.
+    tagged = (read_word(packet + 12u, 4) >> 31u) != 0u;
+    return (marker & native_codec::detail::dgrid_bytes_mask) ==
+               (block_bytes & native_codec::detail::dgrid_bytes_mask) &&
+           (marker & native_codec::detail::dgrid_on) != 0 &&
+           grid.a < 2147483647u && grid.b < 2147483647u &&
+           read_word(packet + 8u, 4) == __float_as_uint(bound);
+  }
+  tagged = false;
+  return read_word(packet, 8) == block_bytes &&
+         read_word(packet + 8u, 8) == __float_as_uint(bound);
+}
+
 template<WorkspaceLayout Layout>
 __global__ __launch_bounds__(TPB) void parse_real_packets(const RealDecodeItem* real_items,
                                                           ChunkInfo* chunks_out,
@@ -315,23 +335,10 @@ __global__ __launch_bounds__(TPB) void parse_real_packets(const RealDecodeItem* 
       valid &= packet && real.length > g.header_bytes && real.length < g.block_bytes &&
                real.bound >= FLT_MIN && real.bound <= FLT_MAX / 2.f;
       if (valid) {
-        const auto marker = read_word(packet, 4);
-        const auto grid = native_codec::detail::dgrid_read(packet);
+        native_codec::detail::DGrid grid{};
+        valid = validate_real_header(packet, real.bound, g.block_bytes, grid, tagged);
         info = {0u, grid.a, grid.b, grid.zero_component, grid.on ? 1u : 0u,
                 grid.mixed ? 1u : 0u};
-        if (grid.on) {
-          // Same masked rule as the host validators: the header carries
-          // only the low 28 bits of the raw extent.
-          valid = (marker & native_codec::detail::dgrid_bytes_mask) ==
-                      (g.block_bytes & native_codec::detail::dgrid_bytes_mask) &&
-                  (marker & native_codec::detail::dgrid_on) != 0 &&
-                  grid.a < 2147483647u && grid.b < 2147483647u &&
-                  read_word(packet + 8u, 4) == __float_as_uint(real.bound);
-          tagged = (read_word(packet + 12u, 4) >> 31u) != 0u;
-        } else {
-          valid = read_word(packet, 8) == g.block_bytes &&
-                  read_word(packet + 8u, 8) == __float_as_uint(real.bound);
-        }
       } else if (packet && real.length >= 16u) {
         const auto grid = native_codec::detail::dgrid_read(packet);
         info = {0u, grid.a, grid.b, grid.zero_component, grid.on ? 1u : 0u,
@@ -510,20 +517,8 @@ __global__ __launch_bounds__(TPB) void decode_real_resident_chunks(RealBatch bat
       valid &= real.length > g.header_bytes && real.length < g.block_bytes &&
                real.bound >= FLT_MIN && real.bound <= FLT_MAX / 2.f;
       if (valid) {
-        const auto marker = read_word(packet, 4);
-        grid = native_codec::detail::dgrid_read(packet);
         bool tagged = false;
-        if (grid.on) {
-          valid = (marker & native_codec::detail::dgrid_bytes_mask) ==
-                      (g.block_bytes & native_codec::detail::dgrid_bytes_mask) &&
-                  (marker & native_codec::detail::dgrid_on) != 0 &&
-                  grid.a < 2147483647u && grid.b < 2147483647u &&
-                  read_word(packet + 8u, 4) == __float_as_uint(real.bound);
-          tagged = (read_word(packet + 12u, 4) >> 31u) != 0u;
-        } else {
-          valid = read_word(packet, 8) == g.block_bytes &&
-                  read_word(packet + 8u, 8) == __float_as_uint(real.bound);
-        }
+        valid = validate_real_header(packet, real.bound, g.block_bytes, grid, tagged);
         unsigned running = g.header_bytes;
         bool any_rice = false;
         for (unsigned i = 0; i < g.chunks && valid; ++i) {

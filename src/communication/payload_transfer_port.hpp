@@ -145,7 +145,6 @@ class ReadLeaseSet {
     port_ = nullptr;
     handles_.clear();
   }
-  bool armed() const noexcept { return port_ != nullptr && !handles_.empty(); }
   std::size_t size() const noexcept { return handles_.size(); }
 
  private:

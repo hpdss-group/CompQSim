@@ -203,6 +203,66 @@ void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_
   } else throw std::invalid_argument("compqsim: unsupported Raw pack layout");
   return;
 }
+namespace {
+
+struct NativeChunkExtent {
+  std::uint32_t offset;
+  std::size_t length;
+  float bound;
+};
+
+std::vector<NativeChunkExtent> parse_native_chunk_directory(
+    const void* packet, const compression::BlockMeta& meta, double block_bound,
+    std::uint32_t chunk_count, hipStream_t stream) {
+  const std::size_t header = compression::native_directory_bytes(meta.amplitude_count);
+  if (meta.payload_len <= header)
+    throw std::invalid_argument("compqsim: invalid native chunk directory");
+  std::vector<unsigned char> directory(header);
+  checked(hipMemcpyAsync(directory.data(), packet, header, hipMemcpyDeviceToHost, stream),
+          "read native chunk directory");
+  checked(hipStreamSynchronize(stream), "finish native chunk directory read");
+  const auto read_u32 = [&](std::size_t offset) {
+    return std::uint32_t(directory[offset]) |
+           (std::uint32_t(directory[offset + 1]) << 8) |
+           (std::uint32_t(directory[offset + 2]) << 16) |
+           (std::uint32_t(directory[offset + 3]) << 24);
+  };
+  if (read_u32(0) != chunk_count)
+    throw std::invalid_argument("compqsim: native chunk count differs from geometry");
+  std::vector<std::uint32_t> offsets(chunk_count);
+  std::vector<float> bounds(chunk_count);
+  float maximum = 0.0f;
+  for (std::uint32_t c = 0; c < chunk_count; ++c) {
+    const auto base = compression::kNativeChunkCountBytes +
+                      c * compression::kNativeChunkDirectoryEntryBytes;
+    offsets[c] = read_u32(base);
+    const std::uint32_t bits = read_u32(base + 4);
+    float bound = 0.0f;
+    std::memcpy(&bound, &bits, sizeof(bound));
+    if (!(bound > 0.0f) || !std::isfinite(bound))
+      throw std::invalid_argument("compqsim: invalid native chunk bound");
+    bounds[c] = bound;
+    maximum = std::max(maximum, bound);
+  }
+  if (double(maximum) != block_bound)
+    throw std::invalid_argument("compqsim: native chunk bounds differ from block bound");
+  std::vector<NativeChunkExtent> chunks;
+  chunks.reserve(chunk_count);
+  for (std::uint32_t c = 0; c < chunk_count; ++c) {
+    const std::uint32_t offset = offsets[c];
+    const std::uint32_t next =
+        c + 1 < chunk_count ? offsets[c + 1] : std::uint32_t(meta.payload_len);
+    if (c == 0 && offset != header)
+      throw std::invalid_argument("compqsim: native chunk offsets are not contiguous");
+    if (next <= offset || next > meta.payload_len)
+      throw std::invalid_argument("compqsim: native chunk extents are not increasing");
+    chunks.push_back({offset, std::size_t(next - offset), bounds[c]});
+  }
+  return chunks;
+}
+
+}  // namespace
+
 void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet, ComplexView output) {
   auto& p = *impl_;
   p.require_device();
@@ -257,48 +317,11 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       checked(hipStreamSynchronize(p.stream), "finish decode");
       return;
     }
-    const std::size_t header = compression::native_directory_bytes(meta.amplitude_count);
-    if (meta.payload_len <= header)
-      throw std::invalid_argument("compqsim: invalid native chunk directory");
-    std::vector<unsigned char> directory(header);
-    checked(hipMemcpyAsync(directory.data(), packet, header,
-                           hipMemcpyDeviceToHost, p.stream), "read native chunk directory");
-    checked(hipStreamSynchronize(p.stream), "finish native chunk directory read");
-    const auto read_u32 = [&](std::size_t offset) {
-      return std::uint32_t(directory[offset]) |
-          (std::uint32_t(directory[offset + 1]) << 8) |
-          (std::uint32_t(directory[offset + 2]) << 16) |
-          (std::uint32_t(directory[offset + 3]) << 24);
-    };
-    if (read_u32(0) != p.chunk_count)
-      throw std::invalid_argument("compqsim: native chunk count differs from geometry");
-    std::vector<std::uint32_t> offsets(p.chunk_count);
-    std::vector<float> bounds(p.chunk_count);
-    float maximum = 0.0f;
-    for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
-      const auto base = compression::kNativeChunkCountBytes + c * compression::kNativeChunkDirectoryEntryBytes;
-      offsets[c] = read_u32(base);
-      const std::uint32_t bits = read_u32(base + 4);
-      float bound = 0.0f;
-      std::memcpy(&bound, &bits, sizeof(bound));
-      if (!(bound > 0.0f) || !std::isfinite(bound))
-        throw std::invalid_argument("compqsim: invalid native chunk bound");
-      bounds[c] = bound;
-      maximum = std::max(maximum, bound);
-    }
-    if (double(maximum) != params->error_bound)
-      throw std::invalid_argument("compqsim: native chunk bounds differ from block bound");
+    const auto chunks = parse_native_chunk_directory(
+        packet, meta, params->error_bound, p.chunk_count, p.stream);
     const auto* base_pointer = static_cast<const unsigned char*>(packet);
     for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
-      const std::uint32_t offset = offsets[c];
-      const std::uint32_t next = c + 1 < p.chunk_count ? offsets[c + 1]
-                                                       : std::uint32_t(meta.payload_len);
-      if (c == 0 && offset != header)
-        throw std::invalid_argument("compqsim: native chunk offsets are not contiguous");
-      if (next <= offset || next > meta.payload_len)
-        throw std::invalid_argument("compqsim: native chunk extents are not increasing");
-      const std::size_t length = std::size_t(next - offset);
-      if (length > p.packets.bytes)
+      if (chunks[c].length > p.packets.bytes)
         throw std::invalid_argument("compqsim: native chunk exceeds decode capacity");
       const std::size_t chunk_start = std::size_t(c) * p.chunk_amplitudes;
       float* destination = nullptr;
@@ -307,7 +330,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       } else {
         destination = reinterpret_cast<float*>(output.aos + chunk_start);
       }
-      decode_chunk(base_pointer + offset, length, bounds[c], destination);
+      decode_chunk(base_pointer + chunks[c].offset, chunks[c].length, chunks[c].bound, destination);
       if (p.workspace_layout == WorkspaceLayout::kSoA) {
         const auto view = offset_view(output, chunk_start);
         hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
@@ -385,47 +408,10 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
         add_stream(packet, meta.payload_len, params->error_bound, 0);
         continue;
       }
-      const std::size_t header = compression::native_directory_bytes(meta.amplitude_count);
-      if (meta.payload_len <= header)
-        throw std::invalid_argument("compqsim: invalid native chunk directory");
-      std::vector<unsigned char> directory(header);
-      checked(hipMemcpyAsync(directory.data(), packet, header,
-                             hipMemcpyDeviceToHost, p.stream), "read native chunk directory");
-      checked(hipStreamSynchronize(p.stream), "finish native chunk directory read");
-      const auto read_u32 = [&](std::size_t offset) {
-        return std::uint32_t(directory[offset]) |
-            (std::uint32_t(directory[offset + 1]) << 8) |
-            (std::uint32_t(directory[offset + 2]) << 16) |
-            (std::uint32_t(directory[offset + 3]) << 24);
-      };
-      if (read_u32(0) != p.chunk_count)
-        throw std::invalid_argument("compqsim: native chunk count differs from geometry");
-      std::vector<std::uint32_t> offsets(p.chunk_count);
-      std::vector<float> bounds(p.chunk_count);
-      float maximum = 0.0f;
+      const auto chunks = parse_native_chunk_directory(
+          packet, meta, params->error_bound, p.chunk_count, p.stream);
       for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
-        const auto base = compression::kNativeChunkCountBytes +
-            c * compression::kNativeChunkDirectoryEntryBytes;
-        offsets[c] = read_u32(base);
-        const std::uint32_t bits = read_u32(base + 4);
-        float bound = 0.0f;
-        std::memcpy(&bound, &bits, sizeof(bound));
-        if (!(bound > 0.0f) || !std::isfinite(bound))
-          throw std::invalid_argument("compqsim: invalid native chunk bound");
-        bounds[c] = bound;
-        maximum = std::max(maximum, bound);
-      }
-      if (double(maximum) != params->error_bound)
-        throw std::invalid_argument("compqsim: native chunk bounds differ from block bound");
-      for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
-        const std::uint32_t offset = offsets[c];
-        const std::uint32_t next = c + 1 < p.chunk_count ? offsets[c + 1]
-                                                         : std::uint32_t(meta.payload_len);
-        if (c == 0 && offset != header)
-          throw std::invalid_argument("compqsim: native chunk offsets are not contiguous");
-        if (next <= offset || next > meta.payload_len)
-          throw std::invalid_argument("compqsim: native chunk extents are not increasing");
-        add_stream(packet + offset, std::size_t(next - offset), double(bounds[c]), c);
+        add_stream(packet + chunks[c].offset, chunks[c].length, double(chunks[c].bound), c);
       }
     }
     if (streams.empty()) return std::size_t{0};

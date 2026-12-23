@@ -200,15 +200,8 @@ inline StageScheduleDecision decide_stage_schedule(
 
 namespace detail {
 
-inline unsigned ceil_log2_u(unsigned value) noexcept {
-  unsigned k = 0;
-  for (unsigned n = value > 1 ? value - 1 : 0; n > 0; n >>= 1) ++k;
-  return k;
-}
-
-inline bool is_power_of_two_u(unsigned value) noexcept {
-  return value != 0 && (value & (value - 1)) == 0;
-}
+using compqsim::detail::ceil_log2_u32;
+using compqsim::detail::is_power_of_two_u32;
 
 // Stable physical-bit placement: canonical group/pair coordinate bit p maps to
 // a physical outer qubit. For pair schedules pair_index introduces the XOR
@@ -250,16 +243,16 @@ inline std::vector<std::size_t> rank_slot_positions(
     std::size_t u, int rank_count, PlacementMode mode,
     const ClusterTopology* topology) {
   std::vector<std::size_t> positions;
-  const unsigned k = ceil_log2_u(static_cast<unsigned>(rank_count));
+  const unsigned k = ceil_log2_u32(static_cast<unsigned>(rank_count));
   if (u < k) return positions;
   if (mode == PlacementMode::kNodeContiguous && topology && topology->valid() &&
-      topology->homogeneous() && is_power_of_two_u(static_cast<unsigned>(rank_count)) &&
-      is_power_of_two_u(static_cast<unsigned>(topology->node_count)) &&
-      is_power_of_two_u(static_cast<unsigned>(topology->local_size(0)))) {
+      topology->homogeneous() && is_power_of_two_u32(static_cast<unsigned>(rank_count)) &&
+      is_power_of_two_u32(static_cast<unsigned>(topology->node_count)) &&
+      is_power_of_two_u32(static_cast<unsigned>(topology->local_size(0)))) {
     const unsigned node_bits =
-        ceil_log2_u(static_cast<unsigned>(topology->node_count));
+        ceil_log2_u32(static_cast<unsigned>(topology->node_count));
     const unsigned local_bits =
-        ceil_log2_u(static_cast<unsigned>(topology->local_size(0)));
+        ceil_log2_u32(static_cast<unsigned>(topology->local_size(0)));
     if (node_bits + local_bits == k && u >= k) {
       for (unsigned j = 0; j < node_bits; ++j)
         positions.push_back(u - 1 - j);
@@ -319,11 +312,11 @@ inline std::vector<std::uint64_t> rank_slot_expressions(
     const ClusterTopology* topology = nullptr) {
   std::vector<std::uint64_t> out;
   if (rank_count <= 1 ||
-      !detail::is_power_of_two_u(static_cast<unsigned>(rank_count)) ||
+      !detail::is_power_of_two_u32(static_cast<unsigned>(rank_count)) ||
       schedule.effective_placement() == PlacementMode::kFlat ||
       schedule.ranks != rank_count)
     return out;
-  const unsigned k = detail::ceil_log2_u(static_cast<unsigned>(rank_count));
+  const unsigned k = detail::ceil_log2_u32(static_cast<unsigned>(rank_count));
   const auto outer =
       detail::physical_bits(detail::outer_physical_mask(layout, inner));
   const std::size_t m = outer.size();
@@ -556,7 +549,7 @@ inline bool proves_global_residency(
     const std::vector<std::uint32_t>& next_inner, const StageSchedule& next,
     int rank_count, const ClusterTopology* topology = nullptr) {
   if (rank_count <= 1) return true;
-  if (!detail::is_power_of_two_u(static_cast<unsigned>(rank_count))) return false;
+  if (!detail::is_power_of_two_u32(static_cast<unsigned>(rank_count))) return false;
   if (topology && topology->valid() && topology->multi_node() &&
       !topology->homogeneous())
     return false;

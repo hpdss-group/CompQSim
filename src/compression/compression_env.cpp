@@ -1,6 +1,5 @@
 #include "compression/compression_env.hpp"
 
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -10,7 +9,6 @@
 #include <vector>
 
 #include "core/fnv1a.hpp"
-#include "core/layout.hpp"
 
 namespace compqsim::compression {
 namespace {
@@ -125,11 +123,5 @@ RuntimeSwitches runtime_switches(const CompressionEnvironmentDescription& descri
   return switches;
 }
 
-std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b) {
-  Fnv1a h;
-  h.u64(a);
-  h.u64(b);
-  return h.state;
-}
 
 }  // namespace compqsim::compression

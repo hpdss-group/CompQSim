@@ -70,15 +70,6 @@ class WorkspaceBankPool {
     return sum;
   }
 
-  void clear_device(int device_id) noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = slots_.find(device_id);
-    if (it == slots_.end()) return;
-    for (auto& e : it->second) {
-      if (e.ptr) static_cast<void>(hipFree(e.ptr));
-    }
-    it->second.clear();
-  }
 
   ~WorkspaceBankPool() {
     std::lock_guard<std::mutex> lock(mu_);

@@ -24,10 +24,6 @@ inline void put_u16(std::vector<std::byte>& out, std::uint16_t v) {
 inline void put_u32(std::vector<std::byte>& out, std::uint32_t v) {
   for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
 }
-inline void write_u32_at(std::vector<std::byte>& out, std::size_t pos, std::uint32_t v) {
-  for (int i = 0; i < 4; ++i)
-    out[pos + i] = static_cast<std::byte>((v >> (8 * i)) & 0xFF);
-}
 inline void put_u64(std::vector<std::byte>& out, std::uint64_t v) {
   for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
 }

@@ -520,8 +520,7 @@ TEST_CASE("alias snapshot device bytes scale with group width (g18/g20)", "[memo
     options.group_qubits = group_qubits;
     const auto plan = compqsim::plan(circuit, options, 4);
     const auto profile = compqsim::context_planning::estimate_context_profile(
-        options, plan, /*batch_width=*/2, /*norm_audit=*/false,
-        /*rank_count=*/4);
+        options, plan, /*batch_width=*/2, /*norm_audit=*/false);
     const std::uint64_t snapshot_bytes =
         static_cast<std::uint64_t>(profile.alias_blocks) * (std::uint64_t{1} << 16) *
         sizeof(float2);

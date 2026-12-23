@@ -94,6 +94,7 @@ class Trial {
  private:
   static constexpr auto kNoGroup = std::numeric_limits<std::uint64_t>::max();
 
+  ConstComplexView owners_view() const noexcept;
   void compare_live(ConstComplexView owners, ConstComplexView mates, unsigned count,
                     unsigned mate_pivot, WorkspaceLayout owner_layout,
                     WorkspaceLayout mate_layout, hipStream_t stream);

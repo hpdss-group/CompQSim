@@ -90,7 +90,7 @@ inline constexpr std::uint64_t staging_slot_bytes(std::uint64_t raw_block_bytes)
 
 inline ContextMemoryProfile estimate_context_profile(
     const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
-    bool norm_audit, std::size_t rank_count = 1) {
+    bool norm_audit) {
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
   const auto geometry = context_geometry(plan);
@@ -172,53 +172,40 @@ inline ContextAllocation select_context_allocation(
   if (mode == WorkspaceMode::kPipeline && !overlap)
     throw std::invalid_argument("compqsim: pipeline requires consecutive groups per rank");
 
+  const auto fits_two_banks = [&](const ContextMemoryProfile& profile) {
+    const auto base = profile.device_bytes(false);
+    return profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+           fits_device(base + profile.workspace_bytes);
+  };
+
   if (mode == WorkspaceMode::kPipeline) {
     const auto fits_pipeline = [&](std::size_t width) {
-      const auto profile = estimate_context_profile(
-          options, plan, width, norm_audit, ranks);
-      const auto base = profile.device_bytes(false);
-      return profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
-             fits_device(base + profile.workspace_bytes) &&
-             fits_host(profile.host_bytes());
+      const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+      return fits_two_banks(profile) && fits_host(profile.host_bytes());
     };
     const std::size_t width = select_batch_width_for(
         lossy, options.fidelity_error_budget, geometry.block_amplitudes,
         geometry.ws_amplitudes, fits_pipeline, plan.config.codec_batch_cap);
-    const auto profile = estimate_context_profile(
-        options, plan, width, norm_audit, ranks);
-    const auto base = profile.device_bytes(false);
-    const bool second =
-        profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
-        fits_device(base + profile.workspace_bytes);
-    if (!second)
+    const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+    if (!fits_two_banks(profile))
       throw std::runtime_error("compqsim: planned pipeline exceeds current device capacity");
     return {profile, width, true};
   }
 
   const auto fits_single = [&](std::size_t width) {
-    const auto profile = estimate_context_profile(
-        options, plan, width, norm_audit, ranks);
+    const auto profile = estimate_context_profile(options, plan, width, norm_audit);
     return fits_device(profile.device_bytes(false)) && fits_host(profile.host_bytes());
   };
   const std::size_t width = select_batch_width_for(
       lossy, options.fidelity_error_budget, geometry.block_amplitudes,
       geometry.ws_amplitudes, fits_single, plan.config.codec_batch_cap);
-  const auto profile = estimate_context_profile(
-      options, plan, width, norm_audit, ranks);
-  const auto base = profile.device_bytes(false);
-  const bool second =
-      overlap &&
-      profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
-      fits_device(base + profile.workspace_bytes);
+  const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+  const bool second = overlap && fits_two_banks(profile);
   // Never trade an eligible second bank for a wider 64-block certificate over 32.
   if (overlap && !second && width > backend::hip::PlanarCodec::kBaseBatchBlocks) {
     const std::size_t base_width = backend::hip::PlanarCodec::kBaseBatchBlocks;
-    const auto base_profile = estimate_context_profile(
-        options, plan, base_width, norm_audit, ranks);
-    const auto base_dev = base_profile.device_bytes(false);
-    if (base_profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base_dev &&
-        fits_device(base_dev + base_profile.workspace_bytes) &&
-        fits_host(base_profile.host_bytes())) {
+    const auto base_profile = estimate_context_profile(options, plan, base_width, norm_audit);
+    if (fits_two_banks(base_profile) && fits_host(base_profile.host_bytes())) {
       return {base_profile, base_width, true};
     }
   }

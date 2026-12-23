@@ -30,6 +30,45 @@
     checked(hipStreamSynchronize(stream), sync_label);
   }
 
+  void append_multichunk_stream(StreamEntry& entry) {
+    auto& slot = *batch_slots[entry.slot];
+    if (workspace_layout == WorkspaceLayout::kSoA) {
+      auto* destination = reinterpret_cast<float2*>(
+          static_cast<unsigned char*>(slot.inputs.data) +
+          slot.count * slot.requirements.input_stride);
+      pack_interleaved(entry.input, WorkspaceLayout::kSoA, chunk_amplitudes,
+                       destination, stream);
+      entry.packet_index = slot.append(reinterpret_cast<const float*>(destination));
+    } else {
+      entry.packet_index =
+          slot.append(reinterpret_cast<const float*>(entry.input.aos));
+    }
+  }
+
+  std::size_t submit_and_finish_multichunk_slots(float eb, bool preview_geometry,
+                                                 void (*early_submit)(void*),
+                                                 void* submit_user) {
+    checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
+    std::size_t submitted = 0;
+    for (auto& slot : batch_slots) {
+      if (!slot->count) continue;
+      submitted += slot->count;
+      checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
+              "order native encode after producer");
+      const auto* source = prepare_pfpl_raw_input(*slot);
+      auto* reconstruction =
+          preview_geometry ? static_cast<float*>(slot->decoded.data) : nullptr;
+      slot->codec.submit_compression(source, slot->packets.data, slot->count, eb,
+                                     reconstruction, true, {}, {}, dither_replay_position());
+    }
+    if (submitted && early_submit) early_submit(submit_user);
+    for (auto& slot : batch_slots) {
+      if (!slot->count) continue;
+      slot->codec.finish_compression(slot->lengths.data(), true);
+    }
+    return submitted;
+  }
+
   template <typename Attempt>
   bool try_rate_pitch_schedule(const RateNomination& plan, Attempt&& attempt) {
     float last_half = plan.half;
@@ -165,7 +204,6 @@
           static_cast<std::uint32_t>(n));
       std::vector<std::uint32_t> offsets(chunk_count);
       std::vector<std::size_t> lengths(chunk_count);
-      std::vector<float> bounds(chunk_count, eb);
       double n_sum = 0., o_sum = 0., dre_sum = 0., dim_sum = 0., e_sum = 0.;
       unsigned long long nonfinite = 0;
       std::size_t offset = header;
@@ -234,7 +272,7 @@
                                length, hipMemcpyDeviceToDevice, stream),
                 "reload multichunk quality packet");
         scalar->submit_decompression(packets.data, &length,
-                                     reinterpret_cast<float*>(chunk_decoded.data), 1, bounds[c]);
+                                     reinterpret_cast<float*>(chunk_decoded.data), 1, eb);
         scalar->finish_decompression();
         if (workspace_layout == WorkspaceLayout::kSoA)
           hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kSoA>), dim3(blocks),
@@ -360,43 +398,15 @@
           entry.chunk = c;
           entry.input = offset_view(inputs[li], std::size_t(c) * chunk_amplitudes);
           entry.slot = stream_count_ / per_slot;
-          auto& slot = *batch_slots[entry.slot];
-          if (workspace_layout == WorkspaceLayout::kSoA) {
-            auto* destination = reinterpret_cast<float2*>(
-                static_cast<unsigned char*>(slot.inputs.data) +
-                slot.count * slot.requirements.input_stride);
-            pack_interleaved(entry.input, WorkspaceLayout::kSoA, chunk_amplitudes,
-                             destination, stream);
-            entry.packet_index = slot.append(reinterpret_cast<const float*>(destination));
-          } else {
-            entry.packet_index =
-                slot.append(reinterpret_cast<const float*>(entry.input.aos));
-          }
+          append_multichunk_stream(entry);
           if (stream_count_ >= streams_.size())
             throw std::logic_error("compqsim: multichunk batch exceeds stream window");
           streams_[stream_count_++] = entry;
         }
       }
       if (!stream_count_) return false;
-      checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
-      const bool preview_geometry = native_preview_supported(native_values);
-      submitted_streams = 0;
-      for (auto& slot : batch_slots) {
-        if (!slot->count) continue;
-        submitted_streams += slot->count;
-        checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
-                "order native encode after producer");
-        const auto* source = prepare_pfpl_raw_input(*slot);
-        auto* reconstruction =
-            preview_geometry ? static_cast<float*>(slot->decoded.data) : nullptr;
-        slot->codec.submit_compression(source, slot->packets.data, slot->count, eb,
-                                       reconstruction, true, {}, {}, dither_replay_position());
-      }
-      if (submitted_streams && early_submit) early_submit(submit_user);
-      for (auto& slot : batch_slots) {
-        if (!slot->count) continue;
-        slot->codec.finish_compression(slot->lengths.data(), true);
-      }
+      submitted_streams = submit_and_finish_multichunk_slots(
+          eb, native_preview_supported(native_values), early_submit, submit_user);
       for (std::size_t si = 0; si < stream_count_; ++si) {
         auto& entry = streams_[si];
         const auto& slot = *batch_slots[entry.slot];
@@ -608,37 +618,12 @@
           entry.chunk = c;
           entry.input = offset_view(inputs[0], std::size_t(c) * chunk_amplitudes);
           entry.slot = (c - begin) / per_slot;
-          auto& slot = *batch_slots[entry.slot];
-          if (workspace_layout == WorkspaceLayout::kSoA) {
-            auto* destination = reinterpret_cast<float2*>(
-                static_cast<unsigned char*>(slot.inputs.data) +
-                slot.count * slot.requirements.input_stride);
-            pack_interleaved(entry.input, WorkspaceLayout::kSoA, chunk_amplitudes,
-                             destination, stream);
-            entry.packet_index = slot.append(reinterpret_cast<const float*>(destination));
-          } else {
-            entry.packet_index =
-                slot.append(reinterpret_cast<const float*>(entry.input.aos));
-          }
+          append_multichunk_stream(entry);
           streams_[stream_count_++] = entry;
         }
-        checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
-        for (auto& slot : batch_slots) {
-          if (!slot->count) continue;
-          submitted_streams += slot->count;
-          checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
-                  "order native encode after producer");
-          const auto* source = prepare_pfpl_raw_input(*slot);
-          slot->codec.submit_compression(source, slot->packets.data, slot->count, eb,
-                                         static_cast<float*>(slot->decoded.data), true, {}, {},
-                                         dither_replay_position());
-        }
-        if (first_submit && early_submit) early_submit(submit_user);
+        submitted_streams += submit_and_finish_multichunk_slots(
+            eb, true, first_submit ? early_submit : nullptr, submit_user);
         first_submit = false;
-        for (auto& slot : batch_slots) {
-          if (!slot->count) continue;
-          slot->codec.finish_compression(slot->lengths.data(), true);
-        }
         bool logical_bad = false;
         for (std::size_t si = 0; si < stream_count_; ++si) {
           auto& entry = streams_[si];
@@ -832,9 +817,7 @@
     // pitch-dependent range result and does not set per-block bounds.
     for (std::size_t i = 0; i < inputs.size(); ++i) density_scans[i] = prepared[i].scan;
     std::size_t planes = 0;
-    float last_half=0.f;
     const auto attempt = [&](float half) -> bool {
-      last_half=half;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
                                   density_scans.data(), screened, stagger_workers);
       const bool valid = certify_budget_window();
@@ -846,17 +829,7 @@
       // after_submit already ran synchronously at first submit (early_submit).
       return true;
     };
-    const auto certified_fallback = [&] {
-      if (credit_safe_half > 0.f && credit_safe_half < last_half &&
-          attempt(credit_safe_half)) return planes;
-      return exact();
-    };
-    if (attempt(plan.half))
-      return planes;
-    if (plan.safe > 0.f && plan.safe < plan.half) {
-      if (attempt(plan.safe)) return planes;
-    }
-    return certified_fallback();
+    return try_rate_pitch_schedule(plan, attempt) ? planes : exact();
   }
 
   const NativeBatchSlot& prepared_slot(std::size_t index) const {

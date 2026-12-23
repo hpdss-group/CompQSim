@@ -164,10 +164,31 @@ inline bool top_bits_covered(std::uint64_t outer_mask, std::uint64_t prior_inner
   return (top_bits & prior_inner_mask) == top_bits;
 }
 
-inline unsigned ceil_log2_int(int count) noexcept {
+namespace detail {
+
+inline constexpr bool is_power_of_two_u32(unsigned v) noexcept {
+  return v != 0 && (v & (v - 1)) == 0;
+}
+
+inline constexpr unsigned floor_log2_u32(unsigned v) noexcept {
   unsigned k = 0;
-  for (unsigned n = count > 1 ? static_cast<unsigned>(count - 1) : 0; n > 0; n >>= 1) ++k;
+  while (v > 1) {
+    v >>= 1;
+    ++k;
+  }
   return k;
+}
+
+inline constexpr unsigned ceil_log2_u32(unsigned v) noexcept {
+  unsigned k = 0;
+  for (unsigned n = v > 1 ? v - 1 : 0; n > 0; n >>= 1) ++k;
+  return k;
+}
+
+}  // namespace detail
+
+inline unsigned ceil_log2_int(int count) noexcept {
+  return count > 1 ? detail::ceil_log2_u32(static_cast<unsigned>(count)) : 0;
 }
 
 inline PlacementMode select_stage_placement(std::uint64_t outer_mask,

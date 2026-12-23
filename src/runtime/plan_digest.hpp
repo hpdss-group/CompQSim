@@ -22,7 +22,7 @@ std::uint64_t input_fingerprint(const Circuit& circuit, const Options& options,
 std::uint64_t plan_structure_fingerprint(const ExecutionPlan& plan);
 
 inline std::uint64_t combine_fingerprints(std::uint64_t a, std::uint64_t b) {
-  // FNV-1a 一步混合(与 combine_startup_digest 同式由调用方保证一致性;
+  // FNV-1a 一步混合(与 core/fnv1a.hpp 同式;
   // 此处独立定义避免 compression 层反向依赖)。
   std::uint64_t h = a ^ 0x9E3779B97F4A7C15ull;
   h ^= b + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);

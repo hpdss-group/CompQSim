@@ -37,31 +37,36 @@ inline void hip_check_oom(hipError_t err, const char* what) {
   hip_check(err, what);
 }
 
+__device__ inline void copy_bytes_block(unsigned char* __restrict__ dst,
+                                        const unsigned char* __restrict__ src,
+                                        std::uint64_t bytes) {
+  if (((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0) {
+    const std::size_t nvec = static_cast<std::size_t>(bytes) >> 4;
+    const auto* src4 = reinterpret_cast<const uint4*>(src);
+    auto* dst4 = reinterpret_cast<uint4*>(dst);
+    for (std::size_t idx = threadIdx.x; idx < nvec; idx += blockDim.x) {
+      dst4[idx] = src4[idx];
+    }
+    const std::size_t rem = static_cast<std::size_t>(bytes) & 15u;
+    const std::size_t base = nvec << 4;
+    for (std::size_t idx = threadIdx.x; idx < rem; idx += blockDim.x) {
+      dst[base + idx] = src[base + idx];
+    }
+  } else {
+    for (std::size_t idx = threadIdx.x; idx < bytes; idx += blockDim.x) {
+      dst[idx] = src[idx];
+    }
+  }
+}
+
 __global__ void gather_blocks_kernel(unsigned char* __restrict__ dst_slab,
                                      const GatherItem* __restrict__ items,
                                      std::size_t count) {
   for (std::size_t i = blockIdx.x; i < count; i += gridDim.x) {
     const GatherItem& item = items[i];
     if (item.bytes == 0) continue;
-    const auto* src = static_cast<const unsigned char*>(item.src);
-    auto* dst = dst_slab + item.dst_offset;
-    if (((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0) {
-      const std::size_t nvec = static_cast<std::size_t>(item.bytes) >> 4;
-      const auto* src4 = reinterpret_cast<const uint4*>(src);
-      auto* dst4 = reinterpret_cast<uint4*>(dst);
-      for (std::size_t idx = threadIdx.x; idx < nvec; idx += blockDim.x) {
-        dst4[idx] = src4[idx];
-      }
-      const std::size_t rem = static_cast<std::size_t>(item.bytes) & 15u;
-      const std::size_t base = nvec << 4;
-      for (std::size_t idx = threadIdx.x; idx < rem; idx += blockDim.x) {
-        dst[base + idx] = src[base + idx];
-      }
-    } else {
-      for (std::size_t idx = threadIdx.x; idx < item.bytes; idx += blockDim.x) {
-        dst[idx] = src[idx];
-      }
-    }
+    copy_bytes_block(dst_slab + item.dst_offset,
+                     static_cast<const unsigned char*>(item.src), item.bytes);
   }
 }
 
@@ -71,25 +76,8 @@ __global__ void scatter_blocks_kernel(const unsigned char* __restrict__ src_slab
   for (std::size_t i = blockIdx.x; i < count; i += gridDim.x) {
     const ScatterItem& item = items[i];
     if (item.bytes == 0) continue;
-    const auto* src = src_slab + item.src_offset;
-    auto* dst = static_cast<unsigned char*>(item.dst);
-    if (((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0) {
-      const std::size_t nvec = static_cast<std::size_t>(item.bytes) >> 4;
-      const auto* src4 = reinterpret_cast<const uint4*>(src);
-      auto* dst4 = reinterpret_cast<uint4*>(dst);
-      for (std::size_t idx = threadIdx.x; idx < nvec; idx += blockDim.x) {
-        dst4[idx] = src4[idx];
-      }
-      const std::size_t rem = static_cast<std::size_t>(item.bytes) & 15u;
-      const std::size_t base = nvec << 4;
-      for (std::size_t idx = threadIdx.x; idx < rem; idx += blockDim.x) {
-        dst[base + idx] = src[base + idx];
-      }
-    } else {
-      for (std::size_t idx = threadIdx.x; idx < item.bytes; idx += blockDim.x) {
-        dst[idx] = src[idx];
-      }
-    }
+    copy_bytes_block(static_cast<unsigned char*>(item.dst),
+                     src_slab + item.src_offset, item.bytes);
   }
 }
 
@@ -247,122 +235,62 @@ class HipDeviceAllocator final : public DeviceAllocator {
 
   void gather_d2h_batch(void* host_dst, const GatherItem* items, std::size_t count,
                         const ScratchBudget& budget) override {
-    if (count == 0) return;
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(gather_d2h)");
     auto* dst_host = static_cast<std::byte*>(host_dst);
-    std::vector<GatherItem> chunk_dev;
-    std::vector<std::uint64_t> chunk_host_offsets;
-    std::uint64_t chunk_aligned = 0;
-    const auto flush = [&]() {
-      if (chunk_dev.empty()) return;
-      // staging/meta 扩容峰值不被预算接纳时逐项直拷(zero scratch,与上方
-      // 超大项直拷同一机制),紧预算下批量拷贝仍可完成而不突破配额。
-      const ScratchPeak staging_peak = staging_growth_peak(chunk_aligned);
-      const ScratchPeak meta_peak = meta_growth_peak(chunk_dev.size() * sizeof(GatherItem));
-      const bool scratch_ok =
-          !scratch_reserve ||
-          scratch_reserve(staging_peak.device + meta_peak.device,
-                          staging_peak.host_pinned + meta_peak.host_pinned, budget);
-      if (!scratch_ok) {
-        for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
-          hip_check(hipMemcpyAsync(dst_host + chunk_host_offsets[k], chunk_dev[k].src,
-                                   chunk_dev[k].bytes, hipMemcpyDeviceToHost, copy_stream_),
-                    "hipMemcpyAsync(gather_d2h direct)");
-        }
-        sync_copy_stream();
-      } else {
-        ensure_staging_buffers(chunk_aligned, budget);
-        gather_d2d(d_staging_buf_, chunk_dev.data(), chunk_dev.size(), budget);
-        hip_check(hipMemcpyAsync(h_staging_pinned_, d_staging_buf_, chunk_aligned,
-                                 hipMemcpyDeviceToHost, copy_stream_),
-                  "hipMemcpyAsync(gather_d2h)");
-        sync_copy_stream();
-        for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
-          std::memcpy(dst_host + chunk_host_offsets[k],
-                      static_cast<const std::byte*>(h_staging_pinned_) + chunk_dev[k].dst_offset,
-                      static_cast<std::size_t>(chunk_dev[k].bytes));
-        }
-      }
-      chunk_dev.clear();
-      chunk_host_offsets.clear();
-      chunk_aligned = 0;
-    };
-    for (std::size_t i = 0; i < count; ++i) {
-      if (items[i].bytes == 0) continue;
-      const std::uint64_t aligned = align16(items[i].bytes);
-      if (aligned > kStagingCapBytes) {
-        flush();
-        hip_check(hipMemcpyAsync(dst_host + items[i].dst_offset, items[i].src, items[i].bytes,
-                                 hipMemcpyDeviceToHost, copy_stream_),
-                  "hipMemcpyAsync(d2h large)");
-        sync_copy_stream();
-        continue;
-      }
-      if (chunk_aligned + aligned > kStagingCapBytes) flush();
-      chunk_dev.push_back(GatherItem{items[i].src, chunk_aligned, items[i].bytes});
-      chunk_host_offsets.push_back(items[i].dst_offset);
-      chunk_aligned += aligned;
-    }
-    flush();
+    run_staged_batch(
+        items, count, budget, "hipSetDevice(gather_d2h)",
+        [](const GatherItem& item) { return item.dst_offset; },
+        [](const GatherItem& item, std::uint64_t off) {
+          return GatherItem{item.src, off, item.bytes};
+        },
+        [&](const GatherItem& item, std::uint64_t host_off, const char* label) {
+          hip_check(hipMemcpyAsync(dst_host + host_off, item.src, item.bytes,
+                                   hipMemcpyDeviceToHost, copy_stream_), label);
+        },
+        [&](const std::vector<GatherItem>& chunk_dev,
+            const std::vector<std::uint64_t>& chunk_host_offsets,
+            std::uint64_t chunk_aligned) {
+          gather_d2d(d_staging_buf_, chunk_dev.data(), chunk_dev.size(), budget);
+          hip_check(hipMemcpyAsync(h_staging_pinned_, d_staging_buf_, chunk_aligned,
+                                   hipMemcpyDeviceToHost, copy_stream_),
+                    "hipMemcpyAsync(gather_d2h)");
+          sync_copy_stream();
+          for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
+            std::memcpy(dst_host + chunk_host_offsets[k],
+                        static_cast<const std::byte*>(h_staging_pinned_) + chunk_dev[k].dst_offset,
+                        static_cast<std::size_t>(chunk_dev[k].bytes));
+          }
+        },
+        "hipMemcpyAsync(gather_d2h direct)", "hipMemcpyAsync(d2h large)");
   }
 
   void scatter_h2d_batch(const void* host_src, const ScatterItem* items,
                          std::size_t count, const ScratchBudget& budget) override {
-    if (count == 0) return;
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(scatter_h2d)");
     const auto* src_host = static_cast<const std::byte*>(host_src);
-    std::vector<ScatterItem> chunk_dev;
-    std::vector<std::uint64_t> chunk_host_offsets;
-    std::uint64_t chunk_aligned = 0;
-    const auto flush = [&]() {
-      if (chunk_dev.empty()) return;
-      // 同 gather_d2h:扩容峰值不被接纳时逐项直拷 H2D,零工作区完成。
-      const ScratchPeak staging_peak = staging_growth_peak(chunk_aligned);
-      const ScratchPeak meta_peak = meta_growth_peak(chunk_dev.size() * sizeof(ScatterItem));
-      const bool scratch_ok =
-          !scratch_reserve ||
-          scratch_reserve(staging_peak.device + meta_peak.device,
-                          staging_peak.host_pinned + meta_peak.host_pinned, budget);
-      if (!scratch_ok) {
-        for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
-          hip_check(hipMemcpyAsync(chunk_dev[k].dst, src_host + chunk_host_offsets[k],
-                                   chunk_dev[k].bytes, hipMemcpyHostToDevice, copy_stream_),
-                    "hipMemcpyAsync(scatter_h2d direct)");
-        }
-      } else {
-        ensure_staging_buffers(chunk_aligned, budget);
-        for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
-          std::memcpy(static_cast<std::byte*>(h_staging_pinned_) + chunk_dev[k].src_offset,
-                      src_host + chunk_host_offsets[k],
-                      static_cast<std::size_t>(chunk_dev[k].bytes));
-        }
-        hip_check(hipMemcpyAsync(d_staging_buf_, h_staging_pinned_, chunk_aligned,
-                                 hipMemcpyHostToDevice, copy_stream_),
-                  "hipMemcpyAsync(scatter_h2d)");
-        scatter_d2d(d_staging_buf_, chunk_dev.data(), chunk_dev.size(), false, budget);
-      }
-      sync_copy_stream();
-      chunk_dev.clear();
-      chunk_host_offsets.clear();
-      chunk_aligned = 0;
-    };
-    for (std::size_t i = 0; i < count; ++i) {
-      if (items[i].bytes == 0) continue;
-      const std::uint64_t aligned = align16(items[i].bytes);
-      if (aligned > kStagingCapBytes) {
-        flush();
-        hip_check(hipMemcpyAsync(items[i].dst, src_host + items[i].src_offset, items[i].bytes,
-                                 hipMemcpyHostToDevice, copy_stream_),
-                  "hipMemcpyAsync(h2d large)");
-        sync_copy_stream();
-        continue;
-      }
-      if (chunk_aligned + aligned > kStagingCapBytes) flush();
-      chunk_dev.push_back(ScatterItem{items[i].dst, chunk_aligned, items[i].bytes});
-      chunk_host_offsets.push_back(items[i].src_offset);
-      chunk_aligned += aligned;
-    }
-    flush();
+    run_staged_batch(
+        items, count, budget, "hipSetDevice(scatter_h2d)",
+        [](const ScatterItem& item) { return item.src_offset; },
+        [](const ScatterItem& item, std::uint64_t off) {
+          return ScatterItem{item.dst, off, item.bytes};
+        },
+        [&](const ScatterItem& item, std::uint64_t host_off, const char* label) {
+          hip_check(hipMemcpyAsync(item.dst, src_host + host_off, item.bytes,
+                                   hipMemcpyHostToDevice, copy_stream_), label);
+        },
+        [&](const std::vector<ScatterItem>& chunk_dev,
+            const std::vector<std::uint64_t>& chunk_host_offsets,
+            std::uint64_t chunk_aligned) {
+          for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
+            std::memcpy(static_cast<std::byte*>(h_staging_pinned_) + chunk_dev[k].src_offset,
+                        src_host + chunk_host_offsets[k],
+                        static_cast<std::size_t>(chunk_dev[k].bytes));
+          }
+          hip_check(hipMemcpyAsync(d_staging_buf_, h_staging_pinned_, chunk_aligned,
+                                   hipMemcpyHostToDevice, copy_stream_),
+                    "hipMemcpyAsync(scatter_h2d)");
+          scatter_d2d(d_staging_buf_, chunk_dev.data(), chunk_dev.size(), false, budget);
+          sync_copy_stream();
+        },
+        "hipMemcpyAsync(scatter_h2d direct)", "hipMemcpyAsync(h2d large)");
   }
 
   void sync_copy_stream() override {
@@ -372,6 +300,58 @@ class HipDeviceAllocator final : public DeviceAllocator {
   }
 
  private:
+  template <typename Item, typename HostOffFn, typename MakeStagedFn,
+            typename DirectCopyFn, typename StagedCopyFn>
+  void run_staged_batch(const Item* items, std::size_t count, const ScratchBudget& budget,
+                        const char* set_device_label, HostOffFn&& host_offset,
+                        MakeStagedFn&& make_staged, DirectCopyFn&& direct_copy,
+                        StagedCopyFn&& staged_copy, const char* direct_label,
+                        const char* large_label) {
+    if (count == 0) return;
+    hip_check(hipSetDevice(device_id_), set_device_label);
+    std::vector<Item> chunk_dev;
+    std::vector<std::uint64_t> chunk_host_offsets;
+    std::uint64_t chunk_aligned = 0;
+    const auto flush = [&]() {
+      if (chunk_dev.empty()) return;
+      // staging/meta 扩容峰值不被预算接纳时逐项直拷(zero scratch,与超大项直拷同一机制),
+      // 紧预算下批量拷贝仍可完成而不突破配额。
+      const ScratchPeak staging_peak = staging_growth_peak(chunk_aligned);
+      const ScratchPeak meta_peak = meta_growth_peak(chunk_dev.size() * sizeof(Item));
+      const bool scratch_ok =
+          !scratch_reserve ||
+          scratch_reserve(staging_peak.device + meta_peak.device,
+                          staging_peak.host_pinned + meta_peak.host_pinned, budget);
+      if (!scratch_ok) {
+        for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
+          direct_copy(chunk_dev[k], chunk_host_offsets[k], direct_label);
+        }
+        sync_copy_stream();
+      } else {
+        ensure_staging_buffers(chunk_aligned, budget);
+        staged_copy(chunk_dev, chunk_host_offsets, chunk_aligned);
+      }
+      chunk_dev.clear();
+      chunk_host_offsets.clear();
+      chunk_aligned = 0;
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+      if (items[i].bytes == 0) continue;
+      const std::uint64_t aligned = align16(items[i].bytes);
+      if (aligned > kStagingCapBytes) {
+        flush();
+        direct_copy(items[i], host_offset(items[i]), large_label);
+        sync_copy_stream();
+        continue;
+      }
+      if (chunk_aligned + aligned > kStagingCapBytes) flush();
+      chunk_dev.push_back(make_staged(items[i], chunk_aligned));
+      chunk_host_offsets.push_back(host_offset(items[i]));
+      chunk_aligned += aligned;
+    }
+    flush();
+  }
+
   // 扩容与峰值查询的唯一计算公式:返回 0 表示无需新分配(含回绕到环首复用)。
   // Rewind-aware: allocate_meta_offset syncs and rewinds the ring whenever
   // the slice does not fit the tail, so any slice that fits an empty ring

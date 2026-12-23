@@ -71,7 +71,6 @@ struct CompressionEnvironmentDescription {
 // ok=false and digests stay zero.
 CompressionEnvironmentDescription describe_compression_environment();
 
-std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b);
 
 // Per-simulate runtime switches the execution path needs, derived from the
 // one captured CompressionEnvironmentDescription (see describe_ above):

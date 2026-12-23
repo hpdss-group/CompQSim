@@ -1,5 +1,6 @@
 #include "compression/block_format.hpp"
 #include "core/errors.hpp"
+#include "core/schedule_math.hpp"
 #include "compression/native_packet.hpp"
 #include "compression/native_template_wire.hpp"
 #include "compression/native_real_wire.hpp"
@@ -50,9 +51,7 @@ std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept {
 
 namespace {
 
-bool is_power_of_two(std::uint32_t value) {
-  return value != 0 && (value & (value - 1)) == 0;
-}
+using compqsim::detail::is_power_of_two_u32;
 
 float bound_from_bits(std::uint32_t bits) {
   float value;
@@ -149,7 +148,7 @@ void validate_block_meta(const BlockMeta& meta) {
   const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 8;
   if (meta.representation == Representation::kAlias) {
     const auto* alias = std::get_if<OrbitAliasParams>(&meta.params);
-    if (!alias || !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
+    if (!alias || !is_power_of_two_u32(meta.amplitude_count) || meta.payload_len ||
         alias->owner >= (std::uint64_t{1} << 63) || alias->parity >= (std::uint64_t{1} << 63) ||
         alias->local_xor >= meta.amplitude_count || alias->phase > 3)
       throw_invalid("invalid orbit alias metadata");
@@ -187,7 +186,7 @@ void validate_block_meta(const BlockMeta& meta) {
   }
   const auto* params = std::get_if<InterleavedParams>(&meta.params);
   if (!is_lossy_representation(meta.representation) || !params) throw_invalid("invalid native block metadata");
-  if (!is_power_of_two(meta.amplitude_count) || meta.amplitude_count > (1u << 28))
+  if (!is_power_of_two_u32(meta.amplitude_count) || meta.amplitude_count > (1u << 28))
     throw_invalid("native block amplitude count is not a supported power of two");
   if (!valid_bound(params->error_bound))
     throw_invalid("invalid native error bound");

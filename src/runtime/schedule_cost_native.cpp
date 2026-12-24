@@ -24,7 +24,8 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
                      std::vector<PlacementLoad>* placement = nullptr) {
 
   quotes.assert_bound(circuit);
-  const auto masks = quotes.stage_masks(circuit, p);
+  quotes.assert_bound(circuit);
+  const auto masks = quotes.stage_masks(p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
   // through the same builder (with the limits topology) and use them here.
@@ -128,7 +129,7 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     Support stage_support(p.layout.num_qubits);
     if (!raw) {
       const auto hidden = inner | ((std::uint64_t{1} << b) - 1);
-      stage_support = quotes.support_at(circuit, s.first_op);
+      stage_support = quotes.support_at(s.first_op);
       load.active_groups = std::ldexp(1., stage_support.projected_bits(hidden));
       active = std::ceil(load.active_groups * share);
       // During detailed scoring use the affine image of the actual rank
@@ -140,7 +141,7 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       if (s.last_op - s.first_op <= (s.last_op % TrafficCache::kSupportStride)) {
         for (auto j = s.first_op; j < s.last_op && !stage_support.saturated(); ++j) stage_support.apply(circuit.ops[j]);
       } else {
-        stage_support = quotes.support_at(circuit, s.last_op);
+        stage_support = quotes.support_at(s.last_op);
       }
     }
     const double consecutive = count == 1 ? 1. :
@@ -157,7 +158,7 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double batches = std::max(1., bytes / kUnitBytes);
     reuse.observe(active, consecutive, batches);
     const auto quote =
-        quotes.quotes.try_emplace(TrafficKey{s.first_op, s.last_op, inner, prior & outer}, 0.);
+        quotes.quotes().try_emplace(TrafficKey{s.first_op, s.last_op, inner, prior & outer}, 0.);
     if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / kTrafficScale;
     const double passes = quote.first->second;
     prior |= inner;
@@ -315,7 +316,8 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
     return off;
   };
   if (!lossy) return select_off();
-  const auto masks = quotes.stage_masks(circuit, base);
+  quotes.assert_bound(circuit);
+  const auto masks = quotes.stage_masks(base);
   const AliasMode modes[] = {AliasMode::kOff, AliasMode::kWithinGroupOnly, AliasMode::kFull};
   bool have = false;
   Cost best_cost;

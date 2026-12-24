@@ -49,7 +49,7 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
   CHECK(p.stages[2].inner == std::vector<std::uint32_t>({4}));
 
   TrafficCache quotes(circuit);
-  const auto cached_masks = quotes.stage_masks(circuit, p);
+  const auto cached_masks = quotes.stage_masks(p);
   const auto reference_masks = compqsim::pauli_orbit::stage_masks(circuit, p);
   REQUIRE(cached_masks.size() == reference_masks.size());
   for (std::size_t i = 0; i < cached_masks.size(); ++i) {
@@ -64,7 +64,7 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
         std::size_t{400}, std::size_t{650}}) {
     Support reference(static_cast<unsigned>(circuit.num_qubits));
     for (std::size_t i = 0; i < at; ++i) reference.apply(circuit.ops[i]);
-    const Support cached = quotes.support_at(circuit, at);
+    const Support cached = quotes.support_at(at);
     const auto cached_shape = cached.shape(p.layout.block_qubits);
     const auto reference_shape = reference.shape(p.layout.block_qubits);
     CHECK(cached_shape.block_bits == reference_shape.block_bits);
@@ -126,8 +126,8 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
   check_same(shared_b, fresh_b);
 
   const std::uint64_t shared_inner = std::uint64_t{1} << 3;
-  CHECK(quotes.quotes.count(TrafficKey{601, 633, shared_inner, std::uint64_t{1} << 2}) == 1);
-  CHECK(quotes.quotes.count(TrafficKey{601, 633, shared_inner,
+  CHECK(quotes.quotes().count(TrafficKey{601, 633, shared_inner, std::uint64_t{1} << 2}) == 1);
+  CHECK(quotes.quotes().count(TrafficKey{601, 633, shared_inner,
                                        (std::uint64_t{1} << 2) | (std::uint64_t{1} << 5)}) == 1);
 #endif
 }

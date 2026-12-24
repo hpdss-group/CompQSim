@@ -579,31 +579,29 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
   TrafficCache cache(c1);
   CHECK(cache.bound_to(c1));
   CHECK_FALSE(cache.bound_to(c2));
-  const auto masks_a = cache.stage_masks(c1, p_a);
-  const auto sup_mid = cache.support_at(c1, c1.ops.size() / 2);
-  const std::size_t mask_cps = cache.mask_checkpoints.size();
-  const std::size_t sup_cps = cache.support_checkpoints.size();
+  const auto masks_a = cache.stage_masks(p_a);
+  const auto sup_mid = cache.support_at(c1.ops.size() / 2);
+  const std::size_t mask_cps = cache.mask_checkpoints().size();
+  const std::size_t sup_cps = cache.support_checkpoints().size();
   REQUIRE(mask_cps > 1);
   REQUIRE(sup_cps > 1);
-  const auto* mask_data = cache.mask_checkpoints.data();
-  const auto* sup_data = cache.support_checkpoints.data();
+  const auto* mask_data = cache.mask_checkpoints().data();
+  const auto* sup_data = cache.support_checkpoints().data();
 
-  const auto masks_b = cache.stage_masks(c1, p_b);
-  (void)cache.support_at(c1, c1.ops.size());
-  CHECK(cache.mask_checkpoints.size() == mask_cps);
-  CHECK(cache.support_checkpoints.size() == sup_cps);
-  CHECK(cache.mask_checkpoints.data() == mask_data);
-  CHECK(cache.support_checkpoints.data() == sup_data);
+  const auto masks_b = cache.stage_masks(p_b);
+  (void)cache.support_at(c1.ops.size());
+  CHECK(cache.mask_checkpoints().size() == mask_cps);
+  CHECK(cache.support_checkpoints().size() == sup_cps);
+  CHECK(cache.mask_checkpoints().data() == mask_data);
+  CHECK(cache.support_checkpoints().data() == sup_data);
 
   // 跨电路实例混用必须快速失败(禁止静默 reset 掩盖生命周期错误)。
-  CHECK_THROWS_AS(cache.stage_masks(c2, p_a), std::logic_error);
-  CHECK_THROWS_AS(cache.mask_at(c2, 0), std::logic_error);
-  CHECK_THROWS_AS(cache.support_at(c2, 0), std::logic_error);
+  CHECK_THROWS_AS(cache.assert_bound(c2), std::logic_error);
 
   // 对新电路实例重建独立缓存后结果完全一致。
   TrafficCache rebuilt(c2);
-  const auto rebuilt_masks_a = rebuilt.stage_masks(c2, p_a);
-  const auto rebuilt_masks_b = rebuilt.stage_masks(c2, p_b);
+  const auto rebuilt_masks_a = rebuilt.stage_masks(p_a);
+  const auto rebuilt_masks_b = rebuilt.stage_masks(p_b);
   REQUIRE(rebuilt_masks_a.size() == masks_a.size());
   REQUIRE(rebuilt_masks_b.size() == masks_b.size());
   for (std::size_t i = 0; i < masks_a.size(); ++i) {
@@ -612,7 +610,7 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
     CHECK(rebuilt_masks_a[i].parity == masks_a[i].parity);
     CHECK(rebuilt_masks_a[i].phase == masks_a[i].phase);
   }
-  CHECK(rebuilt.support_at(c2, c2.ops.size() / 2).projected_bits(0) == sup_mid.projected_bits(0));
+  CHECK(rebuilt.support_at(c2.ops.size() / 2).projected_bits(0) == sup_mid.projected_bits(0));
 
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
   const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
@@ -653,4 +651,59 @@ TEST_CASE("SelectedPlan is move-safe and avoids copying when not reordered",
   REQUIRE(moved_reordered.reordered.has_value());
   CHECK(&moved_reordered.effective_circuit(orig) == &*moved_reordered.reordered);
   CHECK(moved_reordered.reordered->ops.data() == ops_before_move);
+}
+
+namespace {
+template <class SP, class C, class = void>
+struct CanCallEffectiveCircuit : std::false_type {};
+
+template <class SP, class C>
+struct CanCallEffectiveCircuit<
+    SP, C, std::void_t<decltype(std::declval<SP>().effective_circuit(std::declval<C>()))>>
+    : std::true_type {};
+}  // namespace
+
+TEST_CASE("SelectedPlan rejects rvalue receiver or rvalue original circuit at compile time",
+          "[planner][selected-plan][lifetime]") {
+  using compqsim::Circuit;
+  using compqsim::schedule_cost::SelectedPlan;
+  using compqsim::schedule_cost::TrafficCache;
+
+  static_assert(CanCallEffectiveCircuit<const SelectedPlan&, const Circuit&>::value,
+                "lvalue SelectedPlan + lvalue Circuit must compile");
+  static_assert(!CanCallEffectiveCircuit<SelectedPlan&&, const Circuit&>::value,
+                "rvalue SelectedPlan must not return dangling reference");
+  static_assert(!CanCallEffectiveCircuit<const SelectedPlan&&, const Circuit&>::value,
+                "const rvalue SelectedPlan must not return dangling reference");
+  static_assert(!CanCallEffectiveCircuit<const SelectedPlan&, Circuit&&>::value,
+                "rvalue original Circuit must not return dangling reference");
+  static_assert(!CanCallEffectiveCircuit<const SelectedPlan&, const Circuit&&>::value,
+                "const rvalue original Circuit must not return dangling reference");
+
+  static_assert(!std::is_default_constructible_v<TrafficCache>);
+  static_assert(!std::is_copy_constructible_v<TrafficCache>);
+  static_assert(!std::is_move_constructible_v<TrafficCache>);
+  static_assert(!std::is_constructible_v<TrafficCache, Circuit&&>);
+  SUCCEED();
+}
+
+TEST_CASE("TrafficCache detects post-bind Circuit mutation under Contract checks",
+          "[planner][traffic-cache][lifetime]") {
+  compqsim::CircuitBuilder b(4);
+  b.h(0);
+  b.cnot(0, 1);
+  compqsim::Circuit c = b.build();
+
+  compqsim::schedule_cost::TrafficCache cache(c);
+  (void)cache.mask_at(c.ops.size());
+  (void)cache.support_at(c.ops.size());
+
+  c.ops.push_back(c.ops.front());
+  if constexpr (compqsim::kContractChecks) {
+    CHECK_THROWS_AS(cache.mask_at(0), std::logic_error);
+    CHECK_THROWS_AS(cache.support_at(0), std::logic_error);
+    CHECK_THROWS_AS(cache.assert_bound(c), std::logic_error);
+  } else {
+    CHECK(cache.bound_to(c));
+  }
 }

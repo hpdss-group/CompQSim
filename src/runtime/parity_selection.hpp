@@ -350,7 +350,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   if (peak <= b + 1 || peak + detail::ceil_log2_u32(ranks) != circuit.num_qubits) return;
   const auto& current = replacement ? *replacement : circuit;
   TrafficCache quotes(current);
-  const auto masks = quotes.stage_masks(current, best);
+  const auto masks = quotes.stage_masks(best);
   bool blocked = false;
   for (std::size_t i = 0; i < best.stages.size(); ++i) {
     const auto& inner = best.stages[i].inner;
@@ -371,7 +371,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   TrafficCache cache(c);
   trial.config.alias_mode = AliasMode::kFull;
   trial.stage_decisions = pauli_orbit::build_stage_decisions(
-      trial, cache.stage_masks(c, trial), ranks, ExecutorPolicy::kRoundRobin,
+      trial, cache.stage_masks(trial), ranks, ExecutorPolicy::kRoundRobin,
       trial.config.alias_mode, limits.topology);
   // Reordering can invalidate a symmetry. An actual cross-group pair
   // must be available in the rebuilt schedule, with all ranks covered.

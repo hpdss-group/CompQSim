@@ -1,5 +1,7 @@
 #pragma once
 
+#include "build_config.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -240,107 +242,132 @@ struct TrafficKey {
 
 // 绑定单一不可变 Circuit 实例的分析期缓存:
 // - 寿命严格限定在所绑定 Circuit 的不可变分析期内,禁止默认构造、临时电路绑定、拷贝或移动;
-// - 同一电路的不同切分复用 mask_checkpoints / support_checkpoints 与 quotes;
+// - 所有查询方法直接使用已绑定的 *circuit_,不再接受重复 Circuit 参数;
+// - 缓存容器私有化,Contract 构建下校验绑定电路的不可变契约(门数/比特数指纹),Release 零额外开销;
 // - 电路化简或重排后必须为新电路构造独立的 TrafficCache。
-struct TrafficCache {
+class TrafficCache {
+ public:
   static constexpr std::size_t kMaskStride = 64;
   static constexpr std::size_t kSupportStride = 32;
 
-  explicit TrafficCache(const Circuit& circuit) noexcept : circuit_(&circuit) {}
+  explicit TrafficCache(const Circuit& circuit) noexcept
+      : circuit_(&circuit),
+        bound_num_qubits_(circuit.num_qubits),
+        bound_op_count_(circuit.ops.size()) {}
   TrafficCache(const Circuit&&) = delete;
   TrafficCache(const TrafficCache&) = delete;
   TrafficCache& operator=(const TrafficCache&) = delete;
   TrafficCache(TrafficCache&&) = delete;
   TrafficCache& operator=(TrafficCache&&) = delete;
 
-  mutable std::map<TrafficKey, double> quotes;
-  mutable std::vector<pauli_orbit::Mask> mask_checkpoints;
-  mutable std::vector<Support> support_checkpoints;
-
   const Circuit& bound_circuit() const noexcept { return *circuit_; }
   bool bound_to(const Circuit& circuit) const noexcept { return circuit_ == &circuit; }
+
+  std::map<TrafficKey, double>& quotes() noexcept { return quotes_; }
+  const std::map<TrafficKey, double>& quotes() const noexcept { return quotes_; }
+  const std::vector<pauli_orbit::Mask>& mask_checkpoints() const noexcept {
+    return mask_checkpoints_;
+  }
+  const std::vector<Support>& support_checkpoints() const noexcept {
+    return support_checkpoints_;
+  }
 
   void assert_bound(const Circuit& circuit) const {
     if (circuit_ != &circuit) {
       throw std::logic_error(
           "TrafficCache used with a Circuit different from the one it is bound to");
     }
+    assert_immutable();
   }
 
-  void ensure_masks(const Circuit& circuit) const {
-    assert_bound(circuit);
-    if (!mask_checkpoints.empty()) return;
-    const std::size_t op_count = circuit.ops.size();
-    const std::size_t num_qubits = circuit.num_qubits;
-    mask_checkpoints.reserve(op_count / kMaskStride + 1);
-    const std::uint64_t all_bits = num_qubits == 64 ? ~std::uint64_t{0}
-                                                    : (std::uint64_t{1} << num_qubits) - 1;
-    pauli_orbit::Mask mask{0, all_bits, 0, true};
-    mask_checkpoints.push_back(mask);
-    for (std::size_t i = 0; i < op_count; ++i) {
-      if (mask.known) mask.known = pauli_orbit::transport(mask, circuit.ops[i]);
-      const std::size_t next = i + 1;
-      if (next % kMaskStride == 0) mask_checkpoints.push_back(mask);
-    }
-  }
-
-  void ensure_supports(const Circuit& circuit) const {
-    assert_bound(circuit);
-    if (!support_checkpoints.empty()) return;
-    const std::size_t op_count = circuit.ops.size();
-    const std::size_t num_qubits = circuit.num_qubits;
-    support_checkpoints.reserve(op_count / kSupportStride + 1);
-    Support support(static_cast<unsigned>(num_qubits));
-    support_checkpoints.push_back(support);
-    for (std::size_t i = 0; i < op_count; ++i) {
-      if (!support.saturated()) support.apply(circuit.ops[i]);
-      const std::size_t next = i + 1;
-      if (next % kSupportStride == 0) support_checkpoints.push_back(support);
-    }
-  }
-
-  pauli_orbit::Mask mask_at(const Circuit& circuit, std::size_t gate) const {
-    ensure_masks(circuit);
+  pauli_orbit::Mask mask_at(std::size_t gate) const {
+    ensure_masks();
     const std::size_t cp = gate / kMaskStride;
-    pauli_orbit::Mask mask = mask_checkpoints[cp];
+    pauli_orbit::Mask mask = mask_checkpoints_[cp];
     for (std::size_t i = cp * kMaskStride; i < gate && mask.known; ++i) {
-      mask.known = pauli_orbit::transport(mask, circuit.ops[i]);
+      mask.known = pauli_orbit::transport(mask, circuit_->ops[i]);
     }
     return mask;
   }
 
-  Support support_at(const Circuit& circuit, std::size_t gate) const {
-    ensure_supports(circuit);
+  Support support_at(std::size_t gate) const {
+    ensure_supports();
     const std::size_t cp = gate / kSupportStride;
-    Support sup = support_checkpoints[cp];
+    Support sup = support_checkpoints_[cp];
     for (std::size_t i = cp * kSupportStride; i < gate && !sup.saturated(); ++i) {
-      sup.apply(circuit.ops[i]);
+      sup.apply(circuit_->ops[i]);
     }
     return sup;
   }
 
-  std::vector<pauli_orbit::Mask> stage_masks(const Circuit& circuit,
-                                             const ExecutionPlan& plan) const {
-    assert_bound(circuit);
-    if (!circuit.num_qubits || circuit.num_qubits > kMaxQubits ||
-        circuit.num_qubits != plan.layout.num_qubits)
+  std::vector<pauli_orbit::Mask> stage_masks(const ExecutionPlan& plan) const {
+    assert_immutable();
+    if (!circuit_->num_qubits || circuit_->num_qubits > kMaxQubits ||
+        circuit_->num_qubits != plan.layout.num_qubits)
       throw std::invalid_argument(
           "Pauli orbit probe requires valid qubits and matching plan geometry");
-    ensure_masks(circuit);
+    ensure_masks();
     std::vector<pauli_orbit::Mask> result;
     result.reserve(plan.stages.size());
     std::size_t prev = 0;
     for (const Stage& stage : plan.stages) {
-      if (stage.last_op < prev || stage.last_op > circuit.ops.size())
+      if (stage.last_op < prev || stage.last_op > circuit_->ops.size())
         throw std::logic_error("Pauli orbit probe received invalid native gate cuts");
       prev = stage.last_op;
-      result.push_back(mask_at(circuit, stage.last_op));
+      result.push_back(mask_at(stage.last_op));
     }
     return result;
   }
 
  private:
+  void assert_immutable() const {
+    if constexpr (kContractChecks) {
+      if (circuit_->num_qubits != bound_num_qubits_ ||
+          circuit_->ops.size() != bound_op_count_) {
+        throw std::logic_error(
+            "TrafficCache bound Circuit was mutated after cache construction");
+      }
+    }
+  }
+
+  void ensure_masks() const {
+    assert_immutable();
+    if (!mask_checkpoints_.empty()) return;
+    const std::size_t op_count = circuit_->ops.size();
+    const std::size_t num_qubits = circuit_->num_qubits;
+    mask_checkpoints_.reserve(op_count / kMaskStride + 1);
+    const std::uint64_t all_bits = num_qubits == 64 ? ~std::uint64_t{0}
+                                                    : (std::uint64_t{1} << num_qubits) - 1;
+    pauli_orbit::Mask mask{0, all_bits, 0, true};
+    mask_checkpoints_.push_back(mask);
+    for (std::size_t i = 0; i < op_count; ++i) {
+      if (mask.known) mask.known = pauli_orbit::transport(mask, circuit_->ops[i]);
+      const std::size_t next = i + 1;
+      if (next % kMaskStride == 0) mask_checkpoints_.push_back(mask);
+    }
+  }
+
+  void ensure_supports() const {
+    assert_immutable();
+    if (!support_checkpoints_.empty()) return;
+    const std::size_t op_count = circuit_->ops.size();
+    const std::size_t num_qubits = circuit_->num_qubits;
+    support_checkpoints_.reserve(op_count / kSupportStride + 1);
+    Support support(static_cast<unsigned>(num_qubits));
+    support_checkpoints_.push_back(support);
+    for (std::size_t i = 0; i < op_count; ++i) {
+      if (!support.saturated()) support.apply(circuit_->ops[i]);
+      const std::size_t next = i + 1;
+      if (next % kSupportStride == 0) support_checkpoints_.push_back(support);
+    }
+  }
+
   const Circuit* circuit_;
+  std::size_t bound_num_qubits_;
+  std::size_t bound_op_count_;
+  mutable std::map<TrafficKey, double> quotes_;
+  mutable std::vector<pauli_orbit::Mask> mask_checkpoints_;
+  mutable std::vector<Support> support_checkpoints_;
 };
 // The single pricing path: every caller prices the plan it will actually
 // execute (workspace/bank admission included), so search and final
@@ -374,9 +401,11 @@ struct SelectedPlan {
   ExecutionPlan plan;
   std::optional<Circuit> reordered;
 
-  const Circuit& effective_circuit(const Circuit& original) const noexcept {
+  const Circuit& effective_circuit(const Circuit& original) const& noexcept {
     return reordered ? *reordered : original;
   }
+  const Circuit& effective_circuit(const Circuit&) const&& = delete;
+  const Circuit& effective_circuit(const Circuit&&) const& = delete;
 };
 
 }  // namespace compqsim::schedule_cost

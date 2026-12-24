@@ -344,6 +344,7 @@ if(COMPQSIM_WITH_MPI)
   add_library(compqsim_dist
     src/communication/mpi_session.cpp
     src/communication/rccl_exchange.cpp
+    src/communication/rccl_op.cpp
     src/runtime/transport_setup.cpp
     src/runtime/distributed_result.cpp
     src/runtime/distributed_simulator.cpp

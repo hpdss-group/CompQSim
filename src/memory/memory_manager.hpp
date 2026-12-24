@@ -381,17 +381,27 @@ class MemoryManager {
   BufferHandle borrow(MemoryTier tier, std::uint64_t capacity, int device_id,
                       std::uint64_t upper);
   BufferHandle borrow_found(Slot& slot, MemoryTier tier);
-  // 二级资格(分配与准入模拟共用谓词):槽不可回收(所在页仍有租约)且
-  // 非一级槽;可整体回收的槽不入二级(其字节经回收路径变现,见
-  // try_allocate_device),fresh 页内槽仅在页被钉住时入二级。
+  // 一级/二级设备槽准入与借用的唯一共享判据(内联无堆分配):
+  //   - 一级资格:页非全空、可选跳过无页单槽(超预算回收变现)、满足 reusable。
+  //   - 二级资格:严格保留全部 7 项条件(代际有效/设备匹配/容量满足/排除一级槽/
+  //     所在页仍有租约成员/不可整页回收已入账空间 + 预算条件新增物理突破上界)。
+  static bool tier1_device_eligible(const Slot& slot, std::uint64_t capacity,
+                                    int device_id,
+                                    bool skip_pageless = false) noexcept;
+  static bool tier2_budget_allows(const DeviceUsage& usage,
+                                  std::uint64_t capacity) noexcept;
   static bool tier2_eligible(const Slot& slot, std::uint64_t capacity,
-                             std::uint64_t upper1, int device_id);
+                             std::uint64_t upper1, int device_id) noexcept;
   static Slot* compatible_tier2(const FreeList& list, std::uint64_t capacity,
                                 int device_id);
-  // 设备层两级借用(try_allocate_device 唯一入口):一级 [cap,2cap] 恒借;
-  // 二级非回收大槽仅当占用 ≤ 上界且余量 < cap(新物理必突破)时复用。
+  Slot* find_borrowable_device_slot(std::uint64_t capacity, int device_id,
+                                    const DeviceUsage& usage) const;
+  // 设备层两级借用(try_allocate_device 唯一入口):与 device_admits 共用
+  // find_borrowable_device_slot。
   BufferHandle borrow_device_slot(std::uint64_t capacity, int device_id,
                                   const DeviceUsage& usage);
+  BufferHandle borrow_or_allocate_device(std::uint64_t len, std::uint64_t capacity,
+                                         int device_id, std::uint64_t user_budget_mb);
   std::uint64_t allocator_pinned_host_bytes() const;
   void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
   void debug_fail_external_device_ledger_allocation_for_test(int step);

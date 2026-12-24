@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <deque>
 #include <vector>
 
 #include "compression/block_format.hpp"
@@ -1202,4 +1203,429 @@ TEST_CASE("Fresh siblings appended after an idle prefix remain exact-size only",
   CHECK(fx.fake->alloc_calls == 3);
   CHECK(m.reclaimable_bytes(kDev) == 0);
   fx.check_identity();
+}
+
+// ---- Task 9: 准入规则统一后的 9 类属性边界、全程持有租约差分与 SQLite 风格步进故障注入 ----
+
+TEST_CASE("Admission property boundaries: cap+-1, 2cap+-1, budget+-1",
+          "[memory][contract][admission-unified]") {
+  // 1) cap+-1 and 2cap+-1 tier-1 vs tier-2 boundary
+  SECTION("cap+-1 and 2cap+-1") {
+    Fixture fx(64 * MIB);
+    auto& m = fx.mgr;
+    constexpr std::uint64_t cap = 64 * KIB;
+    REQUIRE(mem::MemoryManager::round_capacity(cap) == cap);
+    REQUIRE(mem::MemoryManager::round_capacity(cap - 1) == cap);
+    REQUIRE(mem::MemoryManager::round_capacity(cap + 1) > cap);
+
+    // Idle single slot of 2*cap: exact upper bound of tier-1 for cap.
+    HandleGuard two_cap(m, m.allocate_payload(2 * cap, MemoryTier::kDevice, kDev));
+    two_cap.reset({});
+    CHECK(m.reusable_payload_slots(MemoryTier::kDevice, cap, kDev) == 1);
+    // Requesting cap - 1 rounds to cap -> still reuses 2*cap slot.
+    {
+      const auto allocs_before = fx.fake->alloc_calls;
+      HandleGuard g(m, m.try_allocate_device(cap - 1, kDev, 1));
+      REQUIRE(!g.handle.null());
+      CHECK(fx.fake->alloc_calls == allocs_before);
+      CHECK(g.handle.capacity == 2 * cap);
+    }
+    // Now idle slot is 2*cap + 4096 (> 2*cap): outside tier-1 for cap.
+    m.reclaim_device_idle(kDev);
+    HandleGuard over_2cap(m, m.allocate_payload(2 * cap + 1, MemoryTier::kDevice, kDev));
+    const auto over_cap = over_2cap.handle.capacity;
+    REQUIRE(over_cap > 2 * cap);
+    over_2cap.reset({});
+    CHECK(m.reusable_payload_slots(MemoryTier::kDevice, cap, kDev) == 0);
+    // Requesting cap with tight budget must reclaim over_2cap instead of tier-1 reuse.
+    {
+      HandleGuard g(m, m.try_allocate_device(cap, kDev, 1));
+      REQUIRE(!g.handle.null());
+      CHECK(g.handle.capacity == cap);
+    }
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+
+  // 2) budget+-1 (room == cap vs room == cap - 1, occupied == budget vs budget + 1)
+  SECTION("budget+-1") {
+    Fixture fx(64 * MIB);
+    auto& m = fx.mgr;
+    constexpr std::uint64_t budget_mb = 2;
+    constexpr std::uint64_t budget = budget_mb * MIB;
+    constexpr std::uint64_t half = 1 * MIB;
+
+    HandleGuard a(m, m.try_allocate_device(half, kDev, budget_mb));
+    REQUIRE(!a.handle.null());
+    // Remaining room is exactly 1 MiB.
+    CHECK(m.device_admits(kDev, budget_mb, half));
+    CHECK_FALSE(m.device_admits(kDev, budget_mb, half + 1));
+    CHECK(m.device_admissible_blocks(kDev, budget_mb, half, 4) == 1);
+
+    HandleGuard b(m, m.try_allocate_device(half, kDev, budget_mb));
+    REQUIRE(!b.handle.null());
+    // Now occupied == budget.
+    CHECK(m.device_occupied_bytes(kDev) == budget);
+    CHECK(m.device_admits(kDev, budget_mb, 0));
+    CHECK_FALSE(m.device_admits(kDev, budget_mb, 1));
+    CHECK(m.try_allocate_device(1, kDev, budget_mb).null());
+
+    // Push occupied to budget + 1 via external usage -> even 0-byte demand denied.
+    m.note_external_device_usage(kDev, "task9_budget_plus_one", 1);
+    CHECK(m.device_occupied_bytes(kDev) == budget + 1);
+    CHECK_FALSE(m.device_admits(kDev, budget_mb, 0));
+    CHECK(m.device_admissible_blocks(kDev, budget_mb, half, 2) == 0);
+    m.note_external_device_usage(kDev, "task9_budget_plus_one", 0);
+    b.reset({});
+    a.reset({});
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+}
+
+TEST_CASE("Admission property boundaries: page 4 states, multi-device, handles, batching",
+          "[memory][contract][admission-unified]") {
+  // 3) Page 4 states: fully idle / single leased / partially leased / fully leased
+  SECTION("page four states and tier-2 7 conditions") {
+    Fixture fx(kAutoTotal);
+    auto& m = fx.mgr;
+    constexpr std::uint64_t slot_sz = 256 * KIB;  // 4-slot page = 1 MiB
+    // Create a 4-slot page (fully leased initially).
+    HandleGuard s0(m, m.try_allocate_device(slot_sz, kDev, 0, 4));
+    HandleGuard s1(m, m.try_allocate_device(slot_sz, kDev, 0, 3));
+    HandleGuard s2(m, m.try_allocate_device(slot_sz, kDev, 0, 2));
+    HandleGuard s3(m, m.try_allocate_device(slot_sz, kDev, 0, 1));
+    REQUIRE(fx.fake->alloc_calls == 1);
+    REQUIRE(m.device_occupied_bytes(kDev) == 1 * MIB);
+    // State 4: fully leased -> 0 idle, 0 reclaimable, 1 MiB budget denies smaller request.
+    CHECK(m.reclaimable_bytes(kDev) == 0);
+    CHECK_FALSE(m.device_admits(kDev, 1, 64 * KIB));
+
+    // State 3: partially leased (2 leased, 2 idle) -> non-reclaimable, tier-2 eligible for 64 KiB (< slot_sz/2).
+    s2.reset({});
+    s3.reset({});
+    CHECK(m.reclaimable_bytes(kDev) == 0);
+    CHECK(m.device_admits(kDev, 1, 64 * KIB));
+    CHECK(m.device_admissible_blocks(kDev, 1, 64 * KIB, 4) == 2);
+
+    // State 2: single leased (1 leased, 3 idle) -> still pinned, 3 tier-2 slots available.
+    s1.reset({});
+    CHECK(m.reclaimable_bytes(kDev) == 0);
+    CHECK(m.device_admissible_blocks(kDev, 1, 64 * KIB, 5) == 3);
+    {
+      const auto allocs_before = fx.fake->alloc_calls;
+      HandleGuard t2(m, m.try_allocate_device(64 * KIB, kDev, 1));
+      REQUIRE(!t2.handle.null());
+      CHECK(fx.fake->alloc_calls == allocs_before);
+      CHECK(t2.handle.capacity == slot_sz);
+    }
+
+    // State 1: fully idle (0 leased, 4 idle) -> reclaimable whole page, NOT tier-1/tier-2 reusable.
+    s0.reset({});
+    CHECK(m.reclaimable_bytes(kDev) == 1 * MIB);
+    CHECK(m.reusable_payload_slots(MemoryTier::kDevice, slot_sz, kDev) == 0);
+    CHECK_FALSE(m.device_admits(kDev, 1, 64 * KIB));  // room=0, no tier1/tier2 before reclaim
+    // Reclaimable bytes feed device_admissible_blocks and try_allocate_device.
+    CHECK(m.device_admissible_blocks(kDev, 1, 256 * KIB, 8) == 4);
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+
+  // 4) Single/multi-device isolation
+  SECTION("multi-device isolation") {
+    Fixture fx(8 * MIB);
+    auto& m = fx.mgr;
+    constexpr int kDev1 = 1;
+    auto owned1 = std::make_unique<FakeAllocator>();
+    owned1->total_b = 8 * MIB;
+    owned1->free_b = 8 * MIB;
+    FakeAllocator* fake1 = owned1.get();
+    m.attach_device_allocator(kDev1, std::move(owned1));
+
+    HandleGuard d0(m, m.try_allocate_device(1 * MIB, kDev, 2));
+    d0.reset({});
+    REQUIRE(m.reusable_payload_slots(MemoryTier::kDevice, 1 * MIB, kDev) == 1);
+    REQUIRE(m.reusable_payload_slots(MemoryTier::kDevice, 1 * MIB, kDev1) == 0);
+
+    // Tight 1 MiB budget on dev1 cannot borrow dev0's idle slot; allocates on dev1.
+    HandleGuard d1(m, m.try_allocate_device(1 * MIB, kDev1, 1));
+    REQUIRE(!d1.handle.null());
+    CHECK(m.device_id_of(d1.handle) == kDev1);
+    CHECK(fake1->alloc_calls == 1);
+    CHECK(m.device_occupied_bytes(kDev) == 1 * MIB);
+    CHECK(m.device_occupied_bytes(kDev1) == 1 * MIB);
+    CHECK_FALSE(m.device_admits(kDev1, 1, 1 * MIB));
+    CHECK(m.device_admits(kDev, 1, 1 * MIB));
+
+    d1.reset({});
+    m.reclaim_device_idle(kDev1);
+    CHECK(fake1->live_bytes() == 0);
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+
+  // 5) Handle states: valid / double release / stale generation
+  SECTION("handle valid, double release, stale generation") {
+    Fixture fx(8 * MIB);
+    auto& m = fx.mgr;
+    BufferHandle h = m.try_allocate_device(64 * KIB, kDev, 2);
+    REQUIRE(!h.null());
+    CHECK(m.device_read(h) != nullptr);
+    m.release_payload(h);
+    // Double release must throw.
+    CHECK_THROWS(m.release_payload(h));
+    // Re-borrow advances generation -> stale handle rejected on read/write/release.
+    HandleGuard h2(m, m.try_allocate_device(64 * KIB, kDev, 2));
+    REQUIRE(h2.handle.slot == h.slot);
+    REQUIRE(h2.handle.generation != h.generation);
+    CHECK_THROWS(m.device_read(h));
+    CHECK_THROWS(m.device_write(h, 64 * KIB));
+    CHECK_THROWS(m.release_payload(h));
+    h2.reset({});
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+
+  // 6) Batch allocation: remaining=1 vs remaining>1 vs multi-slot page cap
+  SECTION("batching remaining=1, remaining>1, multi-slot page") {
+    Fixture fx(kAutoTotal);
+    auto& m = fx.mgr;
+    constexpr std::uint64_t sz = 64 * KIB;
+    // remaining=1 -> single pageless slot
+    HandleGuard single(m, m.try_allocate_device(sz, kDev, 0, 1));
+    REQUIRE(fx.fake->alloc_calls == 1);
+    REQUIRE(fx.fake->live_bytes() == sz);
+    single.reset({});
+    m.reclaim_device_idle(kDev);
+
+    // remaining=4 with ample headroom -> 4-slot page in 1 physical allocation
+    std::deque<HandleGuard> batch;
+    for (std::size_t rem = 4; rem >= 1; --rem) {
+      batch.emplace_back(m, m.try_allocate_device(sz, kDev, 0, rem));
+      REQUIRE(!batch.back().handle.null());
+    }
+    CHECK(fx.fake->alloc_calls == 2);
+    CHECK(fx.fake->live_bytes() == 4 * sz);
+    batch.clear();
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+}
+
+TEST_CASE("Admission property boundaries: OOM 3 states and hard error 2 states",
+          "[memory][contract][admission-unified]") {
+  // 7) OOM 3 states: first fail -> retry succeeds; persistent fail -> spill + closed counters;
+  //    reclaim insufficient -> immediate spill
+  SECTION("OOM first fail then retry succeeds") {
+    Fixture fx(8 * MIB);
+    auto& m = fx.mgr;
+    // Seed 2 MiB idle so reclaim frees room, inject OOM on first new alloc (call 2).
+    HandleGuard warm(m, m.try_allocate_device(2 * MIB, kDev, 4));
+    warm.reset({});
+    const auto before = m.device_meters(kDev);
+    fx.fake->oom_at = static_cast<long long>(fx.fake->alloc_calls + 1);
+    HandleGuard h(m, m.try_allocate_device(512 * KIB, kDev, 4));
+    REQUIRE(!h.handle.null());
+    const auto after = m.device_meters(kDev);
+    CHECK(after.oom_events == before.oom_events + 1);
+    CHECK(after.oom_recovered == before.oom_recovered + 1);
+    CHECK(after.oom_spilled == before.oom_spilled);
+    h.reset({});
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  }
+
+  SECTION("OOM persistent failure spills with closed counters and zero leak") {
+    Fixture fx(8 * MIB);
+    auto& m = fx.mgr;
+    const auto before = m.device_meters(kDev);
+    // Shrink fake physical free below request so both initial and retry OOM.
+    fx.fake->free_b = 512 * KIB;
+    const BufferHandle h = m.try_allocate_device(1 * MIB, kDev, 4);
+    CHECK(h.null());
+    const auto after = m.device_meters(kDev);
+    CHECK(after.oom_events == before.oom_events + 1);
+    CHECK(after.oom_recovered == before.oom_recovered);
+    CHECK(after.oom_spilled == before.oom_spilled + 1);
+    CHECK(after.device_spills == before.device_spills + 1);
+    CHECK(fx.fake->live_bytes() == 0);
+    fx.check_identity();
+  }
+
+  // 8) Hard device error 2 states: first fail propagates; retry-phase hard fail propagates
+  SECTION("Hard error propagates on initial alloc and on OOM retry") {
+    Fixture fx(8 * MIB);
+    auto& m = fx.mgr;
+    fx.fake->hard_fail_at = static_cast<long long>(fx.fake->alloc_calls + 1);
+    CHECK_THROWS_AS(m.try_allocate_device(1 * MIB, kDev, 4), std::runtime_error);
+    fx.check_identity();
+
+    // First alloc throws OOM, retry alloc throws hard runtime_error -> must propagate.
+    fx.fake->oom_at = static_cast<long long>(fx.fake->alloc_calls + 1);
+    fx.fake->hard_fail_at = static_cast<long long>(fx.fake->alloc_calls + 2);
+    CHECK_THROWS_AS(m.try_allocate_device(1 * MIB, kDev, 4), std::runtime_error);
+    fx.check_identity();
+  }
+}
+
+TEST_CASE("Differential admission oracle with all leases held across diverse pool states",
+          "[memory][contract][admission-differential]") {
+  auto run_differential = [](const char* label,
+                             std::uint64_t total_bytes,
+                             std::uint64_t budget_mb,
+                             std::uint64_t req_len,
+                             std::uint64_t limit,
+                             const std::function<void(Fixture&, std::deque<HandleGuard>&)>& setup) {
+    INFO("scenario=" << label);
+    Fixture fx(total_bytes);
+    auto& m = fx.mgr;
+    std::deque<HandleGuard> pinned_before;
+    setup(fx, pinned_before);
+
+    const std::uint64_t predicted =
+        m.device_admissible_blocks(kDev, budget_mb, req_len, limit);
+    const std::uint64_t budget_bytes = m.device_budget_bytes(kDev, budget_mb);
+
+    // Hold ALL newly acquired leases until the end (never release mid-loop).
+    std::deque<HandleGuard> held;
+    std::uint64_t succeeded = 0;
+    for (std::uint64_t i = 0; i < limit; ++i) {
+      BufferHandle h = m.try_allocate_device(req_len, kDev, budget_mb, 1);
+      if (h.null()) break;
+      ++succeeded;
+      held.emplace_back(m, h);
+      CHECK(m.device_occupied_bytes(kDev) <= budget_bytes);
+      fx.check_identity();
+    }
+    CHECK(succeeded == predicted);
+
+    // If predicted < limit, one more attempt must spill (return null).
+    if (predicted < limit) {
+      BufferHandle extra = m.try_allocate_device(req_len, kDev, budget_mb, 1);
+      CHECK(extra.null());
+    }
+
+    held.clear();
+    pinned_before.clear();
+    m.reclaim_device_idle(kDev);
+    fx.check_identity();
+  };
+
+  // Scenario 1: Empty pool, user budget
+  run_differential("empty_user_budget", 16 * MIB, 4, 512 * KIB, 12,
+                   [](Fixture&, std::deque<HandleGuard>&) {});
+
+  // Scenario 2: Compatible + incompatible idle single slots
+  run_differential("mixed_idle_single_slots", 16 * MIB, 4, 512 * KIB, 12,
+                   [](Fixture& fx, std::deque<HandleGuard>&) {
+                     HandleGuard a(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+                     HandleGuard b(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+                     HandleGuard c(fx.mgr, fx.mgr.allocate_payload(2 * MIB, MemoryTier::kDevice, kDev));
+                     a.reset({});
+                     b.reset({});
+                     c.reset({});
+                   });
+
+  // Scenario 3: Partially leased page (tier-2) + fully idle page (reclaimable)
+  run_differential("pinned_page_tier2_plus_idle_page", kAutoTotal, 2, 64 * KIB, 20,
+                   [](Fixture& fx, std::deque<HandleGuard>& keep) {
+                     auto& m = fx.mgr;
+                     // Page A (4 x 256 KiB = 1 MiB): 1 leased, 3 idle -> tier-2 eligible for 64 KiB
+                     keep.emplace_back(m, m.try_allocate_device(256 * KIB, kDev, 0, 4));
+                     HandleGuard a1(m, m.try_allocate_device(256 * KIB, kDev, 0, 3));
+                     HandleGuard a2(m, m.try_allocate_device(256 * KIB, kDev, 0, 2));
+                     HandleGuard a3(m, m.try_allocate_device(256 * KIB, kDev, 0, 1));
+                     a1.reset({});
+                     a2.reset({});
+                     a3.reset({});
+                     // Page B (4 x 256 KiB = 1 MiB): fully idle -> reclaimable
+                     HandleGuard b0(m, m.try_allocate_device(256 * KIB, kDev, 0, 4));
+                     HandleGuard b1(m, m.try_allocate_device(256 * KIB, kDev, 0, 3));
+                     HandleGuard b2(m, m.try_allocate_device(256 * KIB, kDev, 0, 2));
+                     HandleGuard b3(m, m.try_allocate_device(256 * KIB, kDev, 0, 1));
+                     b0.reset({});
+                     b1.reset({});
+                     b2.reset({});
+                     b3.reset({});
+                   });
+
+  // Scenario 4: Over-budget with reclaimable single slots + pinned page
+  run_differential("over_budget_reclaimable_and_pinned", kAutoTotal, 2, 128 * KIB, 16,
+                   [](Fixture& fx, std::deque<HandleGuard>& keep) {
+                     auto& m = fx.mgr;
+                     // 1 MiB pinned page (1 leased, 3 idle of 256 KiB -> tier-1 for 128 KiB)
+                     keep.emplace_back(m, m.try_allocate_device(256 * KIB, kDev, 0, 4));
+                     HandleGuard p1(m, m.try_allocate_device(256 * KIB, kDev, 0, 3));
+                     HandleGuard p2(m, m.try_allocate_device(256 * KIB, kDev, 0, 2));
+                     HandleGuard p3(m, m.try_allocate_device(256 * KIB, kDev, 0, 1));
+                     p1.reset({});
+                     p2.reset({});
+                     p3.reset({});
+                     // 2 MiB idle single slot -> total occupied 3 MiB > 2 MiB budget, 2 MiB reclaimable
+                     HandleGuard big(m, m.allocate_payload(2 * MIB, MemoryTier::kDevice, kDev));
+                     big.reset({});
+                   });
+
+  // Scenario 5: Automatic budget (user_budget_mb == 0)
+  run_differential("auto_budget_mixed", 68 * MIB, 0, 512 * KIB, 12,
+                   [](Fixture& fx, std::deque<HandleGuard>& keep) {
+                     auto& m = fx.mgr;
+                     keep.emplace_back(m, m.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+                     HandleGuard idle(m, m.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+                     idle.reset({});
+                   });
+}
+
+TEST_CASE("SQLite-style step fault injection preserves ledger conservation",
+          "[memory][contract][admission-fault-injection]") {
+  // Run a multi-step workload with OOM or hard error injected at alloc call step = 1..6.
+  for (bool inject_hard : {false, true}) {
+    for (long long fail_step = 1; fail_step <= 6; ++fail_step) {
+      INFO("inject_hard=" << inject_hard << " fail_step=" << fail_step);
+      Fixture fx(kAutoTotal);
+      auto& m = fx.mgr;
+      if (inject_hard) {
+        fx.fake->hard_fail_at = fail_step;
+      } else {
+        fx.fake->oom_at = fail_step;
+      }
+
+      std::deque<HandleGuard> held;
+      bool caught_hard = false;
+      try {
+        // Step A: batch page allocation (remaining=3)
+        for (std::size_t rem = 3; rem >= 1; --rem) {
+          BufferHandle h = m.try_allocate_device(64 * KIB, kDev, 0, rem);
+          if (!h.null()) held.emplace_back(m, h);
+          fx.check_identity();
+        }
+        // Step B: release one to create pinned idle, allocate another size
+        if (!held.empty()) held.pop_back();
+        fx.check_identity();
+
+        for (int i = 0; i < 4; ++i) {
+          BufferHandle h = m.try_allocate_device(512 * KIB, kDev, 4, 1);
+          if (!h.null()) held.emplace_back(m, h);
+          fx.check_identity();
+        }
+      } catch (const std::runtime_error&) {
+        REQUIRE(inject_hard);
+        caught_hard = true;
+      }
+
+      if (!inject_hard) {
+        REQUIRE_FALSE(caught_hard);
+      }
+      // Every still-held lease must remain valid and readable.
+      for (const auto& g : held) {
+        CHECK(m.device_read(g.handle) != nullptr);
+      }
+      fx.check_identity();
+      held.clear();
+      m.reclaim_device_idle(kDev);
+      CHECK(fx.fake->live_bytes() == 0);
+      CHECK(m.global_accounting(MemoryTier::kDevice).reserved_in_use == 0);
+      CHECK(m.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
+    }
+  }
 }

@@ -144,4 +144,77 @@ then
   echo "check_deps: FAIL - query context isolation" >&2
   exit 1
 fi
+# 工厂定义唯一性守卫(Task 11):每个链接期互斥工厂在全仓仅允许存在
+# 1 个真实实现源与 1 个 *_stub.cpp，且每个 stub 必须显式抛出 runtime_error，
+# 并在 CMakeLists.txt 集中能力矩阵中互斥选择。
+if ! python3 - "$root" <<'GUARD_PYEOF'
+import os, re, sys
+
+root = sys.argv[1]
+src_root = os.path.join(root, "src")
+cmake_text = open(os.path.join(root, "CMakeLists.txt"), errors="ignore").read()
+
+FACTORIES = [
+    ("create_execution_context",
+     r"std::unique_ptr<ExecutionContext>\s+create_execution_context\s*\([^)]*\)\s*\{"),
+    ("create_query_context",
+     r"std::unique_ptr<QueryContext>\s+create_query_context\s*\([^)]*\)\s*\{"),
+    ("create_device_allocator",
+     r"std::unique_ptr<DeviceAllocator>\s+create_device_allocator\s*\([^)]*\)\s*\{"),
+    ("initialize_execution_session",
+     r"ExecutionSessionInfo\s+initialize_execution_session\s*\([^)]*\)\s*\{"),
+    ("simulate",
+     r"SimulationResult\s+simulate\s*\([^)]*\)\s*\{"),
+    ("SimulationResult::num_qubits",
+     r"std::size_t\s+SimulationResult::num_qubits\s*\(\s*\)\s*const\s*\{"),
+    ("create_device_bulk_transport",
+     r"std::unique_ptr<DeviceBulkTransport>\s+create_device_bulk_transport\s*\([^)]*\)\s*\{"),
+]
+
+all_sources = []
+for dirpath, _dirs, files in os.walk(src_root):
+    for fn in files:
+        if fn.endswith((".cpp", ".hip")):
+            all_sources.append(os.path.join(dirpath, fn))
+
+errors = []
+for name, pat in FACTORIES:
+    rx = re.compile(pat, re.S)
+    real_files, stub_files = [], []
+    for path in all_sources:
+        text = open(path, errors="ignore").read()
+        if rx.search(text):
+            rel = os.path.relpath(path, root)
+            if rel.endswith("_stub.cpp"):
+                stub_files.append(rel)
+            else:
+                real_files.append(rel)
+    if len(real_files) != 1 or len(stub_files) != 1:
+        errors.append(
+            f"factory {name}: expected 1 real + 1 stub, found real={real_files}, stub={stub_files}")
+
+stubs = sorted(os.path.relpath(p, root) for p in all_sources if p.endswith("_stub.cpp"))
+if len(stubs) != 6:
+    errors.append(f"expected 6 *_stub.cpp files, found {len(stubs)}: {stubs}")
+for srel in stubs:
+    stext = open(os.path.join(root, srel), errors="ignore").read()
+    if "throw std::runtime_error" not in stext:
+        errors.append(f"stub {srel} missing explicit throw std::runtime_error")
+    non_comment_hits = [
+        line for line in cmake_text.splitlines()
+        if srel in line and not line.lstrip().startswith("#")
+    ]
+    if len(non_comment_hits) != 1:
+        errors.append(f"stub {srel} expected 1 non-comment CMake entry, found {len(non_comment_hits)}")
+
+if errors:
+    print("check_deps: FAIL - factory uniqueness / stub contract violation:", file=sys.stderr)
+    for e in errors:
+        print(f"  {e}", file=sys.stderr)
+    sys.exit(1)
+GUARD_PYEOF
+then
+  echo "check_deps: FAIL - factory uniqueness guard" >&2
+  exit 1
+fi
 echo "check_deps: OK (HIP/MPI boundaries, standalone compression, module directions, legacy-symbol ban)"

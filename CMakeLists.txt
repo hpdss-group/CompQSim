@@ -115,16 +115,46 @@ set(COMPQSIM_CORE_SOURCES
   src/runtime/window_forecast.cpp
   src/runtime/stage_route.cpp
   src/state/compressed_state.cpp)
+# ---------------------------------------------------------------------------
+# Centralized Capability & Factory Selection Matrix (Task 11):
+# Keep all 6 *_stub.cpp files in their owning modules, and govern every
+# compile-time mutually exclusive factory selection from this single table:
+#   1. HIP backend factories (ExecutionContext/QueryContext/DeviceAllocator/devices):
+#        HIP=ON  -> compqsim_hip (execution_context.hip + device_allocator.hip + context_devices.hip)
+#        HIP=OFF -> compqsim     (execution_context_stub.cpp + device_allocator_stub.cpp)
+#   2. MPI runtime factories (ExecutionSession/SimulationResult/simulate):
+#        MPI=ON  -> compqsim_dist (mpi_session.cpp + distributed_result.cpp + distributed_simulator.cpp)
+#        MPI=OFF -> compqsim      (execution_session_stub.cpp + result_stub.cpp + simulate_stub.cpp)
+#   3. Device bulk transport factory (DeviceBulkTransport/generate_rccl_unique_id):
+#        HIP=ON  & MPI=ON  -> compqsim_hip  (rccl_transport.hip)
+#        HIP=OFF & MPI=ON  -> compqsim_dist (device_bulk_transport_stub.cpp)
+#        MPI=OFF           -> neither compiled (no distributed caller)
+set(COMPQSIM_CORE_STUB_SOURCES "")
+set(COMPQSIM_DIST_BULK_STUB_SOURCES "")
+set(COMPQSIM_HIP_BULK_IMPL_SOURCES "")
 if(NOT COMPQSIM_BUILD_HIP)
-  list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp
-       src/memory/device_allocator_stub.cpp)
+  list(APPEND COMPQSIM_CORE_STUB_SOURCES
+    src/backend/execution_context_stub.cpp
+    src/memory/device_allocator_stub.cpp)
 endif()
 if(NOT COMPQSIM_WITH_MPI)
-  list(APPEND COMPQSIM_CORE_SOURCES
+  list(APPEND COMPQSIM_CORE_STUB_SOURCES
     src/runtime/execution_session_stub.cpp
     src/runtime/result_stub.cpp
     src/runtime/simulate_stub.cpp)
 endif()
+if(COMPQSIM_WITH_MPI)
+  if(COMPQSIM_BUILD_HIP)
+    set(COMPQSIM_HIP_BULK_IMPL_SOURCES src/backend/hip/comm/rccl_transport.hip)
+  else()
+    set(COMPQSIM_DIST_BULK_STUB_SOURCES src/communication/device_bulk_transport_stub.cpp)
+  endif()
+endif()
+if(COMPQSIM_HIP_BULK_IMPL_SOURCES AND COMPQSIM_DIST_BULK_STUB_SOURCES)
+  message(FATAL_ERROR "CompQSim internal CMake error: bulk transport impl and stub both enabled")
+endif()
+message(STATUS "CompQSim capability matrix: HIP=${COMPQSIM_BUILD_HIP}, MPI=${COMPQSIM_WITH_MPI}, core_stubs=${COMPQSIM_CORE_STUB_SOURCES}")
+list(APPEND COMPQSIM_CORE_SOURCES ${COMPQSIM_CORE_STUB_SOURCES})
 add_library(compqsim ${COMPQSIM_CORE_SOURCES})
 add_library(compqsim::compqsim ALIAS compqsim)
 target_link_libraries(compqsim PRIVATE compqsim_build_config)
@@ -260,7 +290,7 @@ if(COMPQSIM_BUILD_HIP)
         "COMPQSIM_WITH_MPI=ON + HIP requires librccl (rccl/rccl.h + librccl); "
         "set ROCM_PATH or install DTK RCCL.")
     endif()
-    target_sources(compqsim_hip PRIVATE src/backend/hip/comm/rccl_transport.hip)
+    target_sources(compqsim_hip PRIVATE ${COMPQSIM_HIP_BULK_IMPL_SOURCES})
     target_include_directories(compqsim_hip PRIVATE ${COMPQSIM_RCCL_INCLUDE_DIR})
     target_link_libraries(compqsim_hip PRIVATE ${COMPQSIM_RCCL_LIBRARY})
   endif()
@@ -321,9 +351,8 @@ if(COMPQSIM_WITH_MPI)
     src/runtime/window_alias.cpp
     src/runtime/window_driver.cpp
     src/runtime/window_pipeline.cpp)
-  if(NOT COMPQSIM_BUILD_HIP)
-    # HIP-less MPI 构建:transport 工厂桩(仅会话契约测试)+ 无 Host 传输实现。
-    target_sources(compqsim_dist PRIVATE src/communication/device_bulk_transport_stub.cpp)
+  if(COMPQSIM_DIST_BULK_STUB_SOURCES)
+    target_sources(compqsim_dist PRIVATE ${COMPQSIM_DIST_BULK_STUB_SOURCES})
   endif()
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm compqsim_payload_port MPI::MPI_CXX

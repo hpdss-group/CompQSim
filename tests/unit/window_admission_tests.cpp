@@ -38,3 +38,24 @@ TEST_CASE("boundary: exact fit admits the prefix", "[admission]") {
 TEST_CASE("empty candidates yield zero", "[admission]") {
   CHECK(longest_admissible_prefix({}, 1000) == 0);
 }
+
+TEST_CASE("huge demand cannot wrap uint64 cumulative sum", "[admission]") {
+  constexpr auto max_u64 = ~std::uint64_t{0};
+  CHECK(longest_admissible_prefix(bytes({100, max_u64}), 500) == 1);
+  CHECK(longest_admissible_prefix(bytes({max_u64, 1}), max_u64) == 1);
+}
+
+TEST_CASE("admission participation is the OR of both budgets and contract builds",
+          "[admission]") {
+  using compqsim::admission_participates;
+  // Contract off: any nonzero budget opts the rank into the collectives.
+  CHECK_FALSE(admission_participates(0, 0, false));
+  CHECK(admission_participates(1, 0, false));
+  CHECK(admission_participates(0, 1, false));
+  CHECK(admission_participates(8, 4096, false));
+  // Contract on: always participates, even with no budgets configured.
+  CHECK(admission_participates(0, 0, true));
+  CHECK(admission_participates(0, 5, true));
+  // The amounts themselves do not distinguish participation.
+  CHECK(admission_participates(1, 0, false) == admission_participates(0, 4096, false));
+}

@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
     const auto required_state_bytes = compqsim::large_reference::checked_state_bytes(circuit.num_qubits);
     compqsim::Options options;
     const auto cfg = compqsim::resolve_plan_config(options, circuit.num_qubits);
-    const auto plan = compqsim::plan(circuit, options);
+    const auto plan = compqsim::plan(circuit, options, 1);
     const double preflight_ms = elapsed_ms(started);
     double reference_ms = 0.0, norm_sq = 0.0;
     std::uint64_t bytes_written = 0;

@@ -28,15 +28,24 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
+#include "core/layout.hpp"
 #include "core/types.hpp"
 #include "memory/device_allocator.hpp"
+#include "memory/zero_directory.hpp"
 
 namespace compqsim {
 namespace memory {
+
+// 已发布块的元数据开销估价(块对象 + 键 + std::map 节点开销上界):
+// 准入与核算的四处口径必须同式,集中定义于此。
+inline constexpr std::uint64_t kBlockMetaOverheadBytes =
+    sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
 
 // 四口径核算。
 struct Accounting {
@@ -54,7 +63,8 @@ struct HostUsage {
   std::uint64_t external_bytes = 0;
   std::uint64_t metadata_bytes = 0;
 
-  std::uint64_t occupied_bytes() const noexcept {
+  std::uint64_t occupied_bytes(std::uint64_t pending = 0,
+                               std::uint64_t metadata = 0) const noexcept {
     constexpr auto max = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t total = 0;
     const auto add = [&total](std::uint64_t value) {
@@ -64,9 +74,18 @@ struct HostUsage {
     add(reserved_idle_retained);
     add(external_bytes);
     add(metadata_bytes);
+    add(pending);
+    add(metadata);
     return total;
   }
 };
+
+// Keep the physical reserve outside the user quota at both planning and admission.
+inline std::uint64_t physical_room(std::uint64_t free, std::uint64_t total) {
+  constexpr std::uint64_t floor = 64u << 20;
+  const auto reserve = total / 20 > floor ? total / 20 : floor;
+  return free > reserve ? free - reserve : 0;
+}
 
 // 设备层只读准入快照。room_bytes() 在占用超过预算时返回 0。
 struct DeviceUsage {
@@ -107,13 +126,18 @@ class MemoryManager {
   // 自动身份(CPU 单测等无会话场景),返回新身份。
   std::uint64_t create_auto_set();
   void destroy_set(std::uint64_t set_id);  // 释放全部记录与租约
-  bool has_set(std::uint64_t set_id) const;
   std::uint64_t metadata_bytes() const;
   bool sets_empty() const;  // finalize 契约断言用
 
   // ---- 块表(已发布记录;按 BlockId 组织) ----
   // 发布/替换:安装新块(整块所有权转移);替换时旧块析构自动释放旧
   // 载荷租约(旧记录撤销与租约释放在当前同步实现中同点完成)。
+  void enable_zero_directory(std::uint64_t set_id, std::uint32_t amps);
+  // Only for fresh, disjoint groups in a new candidate or initial state.
+  void install_zero_group(std::uint64_t set_id, const BlockGroupIterator& it,
+                          std::uint64_t group);
+  void discard_zero_remainder(std::uint64_t set_id, std::uint64_t expected);
+  bool has_block(std::uint64_t set_id, BlockId id) const noexcept;
   void install_block(std::uint64_t set_id, compression::CompressedBlock&& block);
   const compression::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
   std::uint64_t block_count(std::uint64_t set_id) const;
@@ -133,8 +157,21 @@ class MemoryManager {
   // 归还租约(陈旧/重复释放抛 std::invalid_argument)。
   void release_payload(const BufferHandle& handle);
 
+  // ---- 只读载荷租约(计数型;计划 C2)----
+  // 交换 begin 时对每个源块槽位取得只读租约(按 (slot, generation) 去重由
+  // 调用方保证),complete/failed-clean/abandon 成对释放。租约 >0 时:
+  // host_write/device_write 拒绝,槽位不可复用/回收。逻辑移除
+  // (remove/install 替换)立即扣减 payload_bytes,但物理槽保持在用
+  // (retiring),最后一个 release_read_lease 才推进 generation 转空闲。
+  void acquire_read_lease(const BufferHandle& handle);
+  void release_read_lease(const BufferHandle& handle);
+  std::uint64_t active_read_leases() const noexcept { return active_read_leases_; }
+
+  friend struct MemoryManagerTestAccess;
+
   // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
-  // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记)。
+  // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记 +
+  // 分配器会话级工作区 scratch_bytes)。
   std::uint64_t device_occupied_bytes(int device_id) const;
   // 预算上界:非零用户预算 → 该值;零(自动)→ 当前物理占用 + 可用空闲
   // (可用空闲 = max(0, 缓存校正空闲 − 安全余量),安全余量 = max(64MiB,
@@ -143,22 +180,43 @@ class MemoryManager {
   // 当前占用与预算的只读快照(无分配器时 budget=0)。
   DeviceUsage device_usage(int device_id, std::uint64_t user_budget_mb) const;
   // 增量判定:本次需新增物理容量 = max(0, demand − 空闲保留**可满足**
-  // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(设备层受限
-  // best-fit:容量 ∈ [demand, 2×demand];短路存在性,不统计字节)。
+  // 部分);可满足 = 与租出同一规则兼容的空闲槽存在(设备层两级 best-fit:
+  // 一级 [demand, 2×demand] 恒可借;二级非回收大槽仅在新增物理将突破
+  // 预算(余量 < demand 且占用 ≤ 上界)时复用。可回收容量不经此判满足,
+  // 由回收后余量计价。Host 层无界 best-fit。
   // 增量按 round_capacity 取整口径计价(与物理申请容量一致)。
   // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
-  // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
+  // 只读预测:按与 allocate_payload 相同的选槽规则,当前空闲表中可被
+  // 同长度载荷复用的槽数(Device 同设备且容量 ∈ [cap,2cap](一级规则);
+  // Host 无界 best-fit,容量 ≥ cap 的已用槽均可复用 —— 与租出同一
+  // match_upper_bound)。设备层二级复用依赖预算余量,由
+  // device_admissible_blocks 的模拟统一计价,不经本预测。
+  std::uint64_t reusable_payload_slots(MemoryTier tier, std::uint64_t len,
+                                       int device_id = -1) const;
+  // 只读预测:按 try_allocate_device 的复用/新增/单次回收顺序,当前状态
+  // 最多可容纳多少块同长度(≤ limit)设备载荷;不修改池状态。
+  std::uint64_t device_admissible_blocks(int device_id, std::uint64_t user_budget_mb,
+                                         std::uint64_t len, std::uint64_t limit) const;
+  // 预算紧张时按缺口回收完整空闲页;仍不可容纳 →
   // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。物理
   // 申请抛 DeviceOOMError 时进入恢复:刷新实际状态(失效 free 缓存)→
   // 回收该设备安全 idle → 重新准入 → 最多重试一次;仍失败降级 Host。
   // 普通错误(非 OOM)不在恢复范围,原样上抛。
   BufferHandle try_allocate_device(std::uint64_t len, int device_id,
-                                   std::uint64_t user_budget_mb);
+                                   std::uint64_t user_budget_mb, std::size_t remaining = 1);
+  std::uint64_t reclaimable_bytes(int device_id) const;
+  std::uint64_t reclaim_device_idle(int device_id,
+                                    std::uint64_t target = std::numeric_limits<std::uint64_t>::max());
   // 设备指针访问(仅 Device 槽;Host 槽抛错)。
   const void* device_read(const BufferHandle& handle) const;
   void* device_write(const BufferHandle& handle, std::uint64_t len);
+  // 返回已租出 Device 槽所属设备编号(非 Device 槽抛错)。
+  int device_id_of(const BufferHandle& handle) const;
+  // 设备载荷只读拷贝到宿主缓冲(不改变驻留层级;供阶段边界测试采集等
+  // 只读观察使用)。仅 Device 槽;len 超容量抛错。
+  void copy_device_to_host(const BufferHandle& handle, void* dst, std::uint64_t len) const;
   // 设备层降级 Host 的次数(池统计;try_allocate_device 无路径时递增)。
   std::uint64_t device_spill_count() const noexcept { return device_spills_; }
   // 设备层计量快照(诊断/基准差分;口径见 DeviceMeters)。
@@ -166,9 +224,8 @@ class MemoryManager {
 
   // ---- 降级(受控 Host 后备) ----
   // 单块 D→H(拷贝经设备分配器,安全点调用):Device 驻留块的宿主侧
-  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;返回
-  // 降级后的 Host 句柄是否有效。
-  bool demote_block(std::uint64_t set_id, BlockId id);
+  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;失败抛错。
+  void demote_block(std::uint64_t set_id, BlockId id);
 
   // ---- Host 访问(仅 Host 槽;Device 槽抛错——设备数据只经设备侧接口移动) ----
   const std::byte* host_read(const BufferHandle& handle, std::uint64_t len) const;
@@ -180,20 +237,32 @@ class MemoryManager {
   // Host 准入快照(in-use/idle/external/metadata 同一来源;只读)。
   HostUsage host_usage() const;
 
-  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0——与
-  // StorageStats.peak_transient_bytes 的既定门控一致)。
+  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0)。
+  // pending_bytes 必须是尚未安装的新载荷字节:峰值采样点为安装前
+  // (旧记录尚存、新载荷已分配),不得在发布后调用(否则已入账载荷
+  // 被再加一次)。
   void note_transient(std::uint64_t set_id, std::uint64_t pending_bytes);
   std::uint64_t peak_transient(std::uint64_t set_id) const;
 
+  // Host 账本瞬态峰值(仅契约/统计构建维护,正式构建恒 0):运行期间
+  // Host 账本三类占用之和的最大值 -- 池在用容量(host_counters in_use,
+  // 含已发布与临时租约的取整容量)+ 外部 Host 登记 + 存储集合元数据
+  // 估价(metadata_bytes)。池空闲保留容量与 Device 层载荷不计入(它们
+  // 各有独立口径:pool_idle_retained_bytes / device_* 系列)。
+  // 采样点:Host 租约授予、外部 Host 登记变更与块安装时(即每次账本
+  // 增加的时刻),窗口/阶段间以最大值保留。reset 以当前账本总量为
+  // 新运行的起点(已存活的旧结果等既存占用计入起点)。
+  std::uint64_t host_transient_peak() const;
+  void reset_host_transient_peak();
+
   // 空闲容量回收:归还池空闲保留(仅未租出槽),返回回收字节数。
   // device=true 时连同设备层空闲槽(经分配器释放;安全点调用)。
-  std::uint64_t reclaim_idle(bool device = true);
+  std::uint64_t reclaim_idle(bool device = false);
 
   // ②:设备分配器挂载(按 device_id 隔离;重复挂载覆盖旧实例,同时
   // 失效该设备 free/total 缓存并重置保留水位 —— 新分配器即新数据源)。
   void attach_device_allocator(int device_id, std::unique_ptr<DeviceAllocator> allocator);
   DeviceAllocator* device_allocator(int device_id) const;
-  bool has_device_allocator(int device_id) const;
 
   // 外部设备资源登记(查询上下文等工作集/暂存;非池槽):按 key 覆盖
   // 记账,计入会话设备占用;析构方负责清零。
@@ -203,12 +272,39 @@ class MemoryManager {
   void note_external_host_usage(const std::string& key, std::uint64_t bytes);
   std::uint64_t external_host_bytes() const;
 
+  // ---- 工作区扩容准入(分配器 meta/staging 扩容点复核)----
+  // 按峰值增量与当前操作显式预算(ScratchBudget,调用方逐次传递)复核
+  // 设备/Host 上界;无任何全局/最近绑定状态。返回 false 时扩容点抛
+  // ScratchBudgetError,绝不静默突破预算。
+  bool device_scratch_admits(int device_id, std::uint64_t device_growth,
+                             std::uint64_t host_growth, const ScratchBudget& budget) const;
+
   // 容量取整(公开供测试断言有界性):浪费上界 = min(cap-1, 4095)。
   static std::uint64_t round_capacity(std::uint64_t len);
 
  private:
   MemoryManager() = default;
   ~MemoryManager();  // 契约构建断言无集合残留、无在用租约
+
+  struct Slot;
+  // The tree orders size classes only. Slots stay in their class until
+  // physical reclamation, so returning a lease never needs a tree insertion.
+  struct FreeBin {
+    Slot* first = nullptr;
+    Slot* last = nullptr;
+    std::size_t owners = 0;
+    // The preceding free slots all belong to fully idle pages. Preserve the
+    // original queue order for whole-page reuse, admission and reclamation.
+    mutable Slot* candidate = nullptr;
+    Slot* first_candidate() const noexcept;
+  };
+  using FreeList = std::map<std::uint64_t, FreeBin>;
+
+  // Members keep a stable address and can only be evicted as a whole.
+  struct DevicePage {
+    std::vector<Slot*> members;
+    std::size_t leased = 0;
+  };
 
   struct Slot {
     std::uint32_t index = 0;         // slots_ 下标(自持,便于释放回收)
@@ -218,17 +314,38 @@ class MemoryManager {
     std::uint64_t capacity = 0;
     std::uint64_t generation = 0;   // 0 = 从未租出;每次租出/归还推进
     bool leased = false;
+    bool retiring = false;       // payload 租约已归还、读租约未清零:物理槽仍在用
+    std::uint32_t read_leases = 0;  // 活跃只读租约计数
+    bool fresh = true;
+    // A fresh page segment is held for another packet in its size class.
+    bool reusable(std::uint64_t requested, int device) const noexcept {
+      return generation && read_leases == 0 && !retiring &&
+             (device < 0 || device_id == device) && (!fresh || capacity == requested);
+    }
+    std::uint8_t segment = 0;
+    std::shared_ptr<DevicePage> page;
     int device_id = -1;             // Device 层隔离键(②)
+    FreeList::iterator bin;
+    Slot* prev = nullptr;
+    Slot* next = nullptr;
+    void enqueue() noexcept;
+    void unlink() noexcept;
   };
 
   struct Set {
-    std::map<BlockId, compression::CompressedBlock> blocks;  // 唯一权威块表
+    std::map<BlockId, compression::CompressedBlock> blocks;
+    ZeroDirectory zeros;
+    std::uint32_t zero_amps = 0;
+    // Durable read_held references until retirement, never used for membership.
+    mutable std::map<BlockId, compression::CompressedBlock> zero_views;
     std::uint64_t payload_bytes = 0;
     std::uint64_t peak_transient_bytes = 0;
   };
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
-  void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
+  Slot& leased_host_slot(const BufferHandle& handle, std::uint64_t len, const char* op) const;
+  std::uint64_t reclaim(bool host, bool device, int device_id, std::uint64_t target);
+  void reserve_reclaim_indices(std::size_t additional);
   // ④修正:层级占用增量记账(分配尝试频繁,核算必须 O(1) —— 逐槽扫描
   // 会造成 O(n²) 的灾难性退化)。free 读取按时间缓存(自动预算路径的
   // hipMemGetInfo 不再逐次调用),窗口内以池自身物理净增校正;外部登记
@@ -236,6 +353,7 @@ class MemoryManager {
   struct TierCounters {
     std::uint64_t in_use = 0;
     std::uint64_t idle = 0;
+    std::uint64_t pinned = 0;  // 包含在 idle 中,与在租槽同页,可复用但不可回收。
   };
   // 单次 free 采样的完整周期状态(读数/时点/池自身净增,同生同灭)。
   struct DeviceFreeSample {
@@ -243,34 +361,89 @@ class MemoryManager {
     std::uint64_t free_bytes = 0;
     std::chrono::steady_clock::time_point sampled_at{};
     std::int64_t pool_delta = 0;  // 采样后池物理净增(申请+/释放-)
+    std::uint64_t scratch_bytes = 0;  // 采样时分配器工作区容量(增长校正基准)
   };
+  // 槽位物理释放的收尾(记账转 idle + 代次推进 + 入空闲链),payload 归还
+  // 与最后一个读租约释放共用;到达点须保证无活跃读租约。
+  void finish_slot_release(Slot& slot);
   void note_leased(const Slot& slot);
+  void note_host_transient();
   void note_released(const Slot& slot);
   void note_idle_gone(const Slot& slot);
+  TierCounters& counters_for(const Slot& slot);
   void touch_device_peak(int device_id);  // 保留水位 = max(在用+空闲)
   std::uint64_t cached_device_free(int device_id) const;
   // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽
   //(准入与租出同源,回收后自然重选,不存在跨回收的候选指针)。
-  using FreeList = std::multimap<std::uint64_t, Slot*>;
   static std::uint64_t match_upper_bound(MemoryTier tier, std::uint64_t capacity);
-  static bool has_compatible_slot(const FreeList& free_list, std::uint64_t capacity,
-                                  std::uint64_t upper, int device_id);
-  Slot* lease_compatible_slot(FreeList& free_list, std::uint64_t capacity,
-                              std::uint64_t upper, int device_id);
-  Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id);
-  std::uint64_t device_idle_bytes(int device_id) const;
+  static Slot* compatible(const FreeList& list, std::uint64_t capacity,
+                          std::uint64_t upper, int device_id);
+  BufferHandle borrow(MemoryTier tier, std::uint64_t capacity, int device_id,
+                      std::uint64_t upper);
+  BufferHandle borrow_found(Slot& slot, MemoryTier tier);
+  // 一级/二级设备槽准入与借用的唯一共享判据(内联无堆分配):
+  //   - 一级资格:页非全空、可选跳过无页单槽(超预算回收变现)、满足 reusable。
+  //   - 二级资格:严格保留全部 7 项条件(代际有效/设备匹配/容量满足/排除一级槽/
+  //     所在页仍有租约成员/不可整页回收已入账空间 + 预算条件新增物理突破上界)。
+  static bool tier1_device_eligible(const Slot& slot, std::uint64_t capacity,
+                                    int device_id,
+                                    bool skip_pageless = false) noexcept;
+  static bool tier2_budget_allows(const DeviceUsage& usage,
+                                  std::uint64_t capacity) noexcept;
+  static bool tier2_eligible(const Slot& slot, std::uint64_t capacity,
+                             std::uint64_t upper1, int device_id) noexcept;
+  static Slot* compatible_tier2(const FreeList& list, std::uint64_t capacity,
+                                int device_id);
+  Slot* find_borrowable_device_slot(std::uint64_t capacity, int device_id,
+                                    const DeviceUsage& usage) const;
+  // 设备层两级借用(try_allocate_device 唯一入口):与 device_admits 共用
+  // find_borrowable_device_slot。
+  BufferHandle borrow_device_slot(std::uint64_t capacity, int device_id,
+                                  const DeviceUsage& usage);
+  BufferHandle borrow_or_allocate_device(std::uint64_t len, std::uint64_t capacity,
+                                         int device_id, std::uint64_t user_budget_mb);
+  std::uint64_t allocator_pinned_host_bytes() const;
+  void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
+  void debug_fail_external_device_ledger_allocation_for_test(int step);
+  void install_clock_for_test(
+      std::function<std::chrono::steady_clock::time_point()> clock);
+  BufferHandle activate(Slot& slot);
+  Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id, std::size_t count = 1);
   std::uint64_t device_external_bytes(int device_id) const;
 
   std::map<std::uint64_t, Set> sets_;
   std::uint64_t next_auto_set_ = std::uint64_t{1} << 63;  // Standalone sets cannot collide with session IDs.
   std::vector<std::unique_ptr<Slot>> slots_;
-  std::vector<std::uint32_t> free_slot_indices_;
-  std::multimap<std::uint64_t, Slot*> host_free_;   // capacity → 空闲 Host 槽
-  std::multimap<std::uint64_t, Slot*> device_free_; // capacity → 空闲 Device 槽
+  // 回收索引连同下一发行代次一起保存:槽对象销毁后代次不失忆,
+  // 重建槽位永不与已发行句柄同名(回绕耗尽的代次以 0 墓碑标记,不入此表)。
+  struct RecycledIndex {
+    std::uint32_t index;
+    std::uint64_t generation;
+  };
+  std::vector<RecycledIndex> free_slot_indices_;
+  // Retired slots stay in their size class for page reclamation.
+  // A zero generation keeps them out of reuse and admission.
+  FreeList host_free_;
+  FreeList device_free_;
   std::map<int, std::unique_ptr<DeviceAllocator>> device_allocators_;
   // 外部资源登记(查询上下文/查询缓存;非池槽)。
-  std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
+  struct ExternalDeviceKeyLess {
+    using is_transparent = void;
+    using KeyView = std::pair<int, std::string_view>;
+
+    bool operator()(KeyView lhs, KeyView rhs) const noexcept { return lhs < rhs; }
+  };
+
+  std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
+  std::map<int, std::uint64_t> external_device_totals_;  // 按设备增量汇总(O(1) 查询)
+  int external_device_allocation_failure_ = -1;  // 测试缝:下一次分配失败点
+  std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
+    return std::chrono::steady_clock::now();
+  };
   std::map<std::string, std::uint64_t> external_host_;
+  std::uint64_t external_host_total_ = 0;  // external_host_ 值之和(增量维护)
+  std::uint64_t host_transient_peak_bytes_ = 0;
+  std::uint64_t active_read_leases_ = 0;  // 全局活跃读租约计数(finalize 断言)
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计
   // OOM 恢复计量(oom_events 口径:进入恢复流程的请求数;异常逃出路径
@@ -289,7 +462,7 @@ class MemoryManager {
   mutable std::map<int, DeviceFreeSample> device_free_cache_;
 };
 
-// ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----
+// ---- 测试夹具构造与块级只读访问 ----
 
 // 按实际长度分配池缓冲并拷入字节,构造完整编码块。
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,

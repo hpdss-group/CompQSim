@@ -78,9 +78,7 @@ CircuitBuilder& CircuitBuilder::rz(double theta, std::uint32_t qubit) {
 }
 
 CircuitBuilder& CircuitBuilder::p(double lambda, std::uint32_t qubit) {
-  const double params[3] = {lambda, 0.0, 0.0};
-  frontend::append_gate(circuit_, GateType::P, {qubit}, params);
-  return *this;
+  return append_rotation_(GateType::P, lambda, qubit);
 }
 
 CircuitBuilder& CircuitBuilder::u3(double theta, double phi, double lambda,

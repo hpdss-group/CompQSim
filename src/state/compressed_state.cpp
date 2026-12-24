@@ -1,21 +1,13 @@
 #include "state/compressed_state.hpp"
+#include "core/errors.hpp"
 
 #include <cmath>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
-#include "build_config.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace compqsim {
-namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
-
-}  // namespace
 
 CompressedState::CompressedState(StateLayout layout, std::uint64_t storage_set)
     : CompressedState(std::move(layout), 0, 1, storage_set) {}
@@ -89,8 +81,23 @@ std::uint64_t CompressedState::held_count() const noexcept {
   return set_ == 0 ? 0 : memory::MemoryManager::instance().block_count(set_);
 }
 
+void CompressedState::enable_zero_directory() {
+  if (layout_.block_qubits <= 28)
+    memory::MemoryManager::instance().enable_zero_directory(
+        set_, static_cast<std::uint32_t>(layout_.block_amplitudes()));
+}
+
+void CompressedState::publish_zero_group(const BlockGroupIterator& it, std::uint64_t group) {
+  if (it.layout() != layout_) throw_invalid("zero group layout mismatch");
+  memory::MemoryManager::instance().install_zero_group(set_, it, group);
+}
+
+void CompressedState::discard_zero_remainder(std::uint64_t expected) {
+  memory::MemoryManager::instance().discard_zero_remainder(set_, expected);
+}
+
 bool CompressedState::is_held(BlockId id) const noexcept {
-  return set_ != 0 && memory::MemoryManager::instance().find_block(set_, id) != nullptr;
+  return set_ != 0 && memory::MemoryManager::instance().has_block(set_, id);
 }
 
 const compression::CompressedBlock& CompressedState::read_held(BlockId id) const {
@@ -134,30 +141,18 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
   return placement_.owned_id(shard_rank_, k);
 }
 
-const std::byte* CompressedState::host_materialize(BlockId id) const {
+const std::byte* CompressedState::host_materialize(BlockId id) {
   const compression::CompressedBlock& block = read_held(id);
-  if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
+  if (!block.meta.payload_len && block.meta.representation == compqsim::compression::Representation::kZero) return nullptr;
   auto& manager = memory::MemoryManager::instance();
   if (block.payload.tier == MemoryTier::kDevice) {
-    manager.demote_block(set_, id);
-    return manager.host_read(manager.find_block(set_, id)->payload,
-                             block.meta.payload_len);
+    manager.demote_block(set_, id);  // Updates this record in place.
   }
   return manager.host_read(block.payload, block.meta.payload_len);
 }
 
 void CompressedState::note_transient(std::uint64_t pending_bytes) {
   memory::MemoryManager::instance().note_transient(set_, pending_bytes);
-}
-
-StorageStats CompressedState::storage_statistics() const {
-  const memory::Accounting acc = memory::MemoryManager::instance().set_accounting(set_);
-  StorageStats stats;
-  stats.block_count = held_count();
-  stats.payload_bytes = acc.payload_bytes;
-  stats.reserved_bytes = acc.reserved_in_use;
-  stats.peak_transient_bytes = memory::MemoryManager::instance().peak_transient(set_);
-  return stats;
 }
 
 }  // namespace compqsim

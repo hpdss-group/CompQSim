@@ -38,6 +38,10 @@ if [[ -z "${1:-}" ]]; then
     echo "[binding] usage: launch_with_binding.sh <LOCAL_RANK> <命令...>" >&2
     exit 2
 fi
+if [[ ! "$LOCAL_RANK" =~ ^[0-9]+$ ]]; then
+    echo "[binding] LOCAL_RANK must be a non-negative integer, got '${LOCAL_RANK}'" >&2
+    exit 2
+fi
 if (( LOCAL_RANK < 0 || LOCAL_RANK >= ${#numa_map[@]} )); then
     echo "[binding] LOCAL_RANK=${LOCAL_RANK} 超出 NUMA_MAP 范围 [0, ${#numa_map[@]})" >&2
     exit 2

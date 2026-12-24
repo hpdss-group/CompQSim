@@ -9,9 +9,10 @@
 #include <vector>
 
 #include "backend/backend_info.hpp"
+#include "backend/execution_context.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 
 namespace backend = compqsim::backend;
 
@@ -62,4 +63,15 @@ TEST_CASE("UniformConfigError is the guard/config exception channel", "[errors]"
     CHECK_THROWS_AS(compqsim::resolve_device_id(-1, 4, -1),
                     compqsim::UniformConfigError);
   }
+}
+
+TEST_CASE("executable device count excludes the CPU host display entry",
+          "[backend][binding]") {
+#if COMPQSIM_TESTS_HAS_HIP
+  CHECK(compqsim::available_device_count() >= 0);
+#else
+  // CPU builds keep query_devices()'s single host display entry but expose no
+  // executable device ordinals.
+  CHECK(compqsim::available_device_count() == 0);
+#endif
 }

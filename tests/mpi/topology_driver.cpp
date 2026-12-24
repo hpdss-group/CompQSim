@@ -4,7 +4,7 @@
 //   TOPO rank=%d node=%d local=%d/%d size=%d mode=%d
 // 退出码 0 = 本 rank 自检通过(界内、local 域一致、node_id 全体统计吻合)。
 #include <cstdio>
-#include <vector>
+
 
 #include <compqsim/execution_session.hpp>
 #include "communication/mpi_session.hpp"

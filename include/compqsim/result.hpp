@@ -16,57 +16,23 @@
 
 namespace compqsim {
 
-class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 src/runtime)
-
-struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
-class CompressedState;  // src/state/(仅内部构造入口需要)
-
+// 试探记录仅在阶段成功提交后生成,故记录本身即已接受的已认证试探
+// (失败试探不生成记录,计数见 RunStats::attempted_groups)——不再设
+// attempt/accepted/feasible 恒定字段误导消费者。
 struct CompressionTrialStats {
   std::size_t stage = 0;
-  unsigned attempt = 0;
-  bool accepted = false;
-  bool feasible = false;  // Passed the unchanged controller; may not be selected.
-  unsigned search_probe = 0;  // 0 = ordinary attempt; positive = fixed triangle terminal probe.
   bool exact = false;
-  bool dynamic_model_valid = false;
-  bool dynamic_budget_feedback_active = false;
-  unsigned dynamic_update_reason = 0;
-  double dynamic_a = 0, dynamic_p = 0, dynamic_lambda_proposal = 0;
-  double dynamic_lambda_before = 0, dynamic_lambda_after = 0;
-  double dynamic_predicted_energy = 0, dynamic_predicted_log_norm = 0;
-  double dynamic_observed_energy = 0, dynamic_mismatch = 0;
-  double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
-  double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
-  bool invalid_recovery_applied = false;
-  bool invalid_compensation_raw_fallback = false;
-  unsigned invalid_quality_reason = 0, invalid_recovery_origin = 0;
-  double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
-  double recovery_next_absolute_bound = 0.0;
-  double raw_next_lambda = 0.0, compensated_next_lambda = 0.0;
-  bool proposal_compensated = false, forced_compensated = false;
-  bool compensated_retry = false, next_proposal_compensated = false;
-  bool dynamic_response_compensated = false;
-  double retry_factor = 0.0, raw_next_factor = 0.0, compensated_next_factor = 0.0;
-  bool compensated_quality_valid = false;
-  double compensated_angle = 0.0, compensated_angle_roundoff = 0.0;
-  double compensated_log_norm_lower = 0.0, compensated_log_norm_upper = 0.0;
-  float compensated_gain = 1.0f;
+  // Exact because the certified envelope did not construct at this budget
+  // (proposal delta retained, tau zeroed), not because the controller's own
+  // allowance was zero.
+  bool exact_fallback = false;
   double tau = 0.0;
-  double factor = 0.0;
-  double absolute_bound = 0.0;  // Uniform ABS proposal, zero for exact.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;
   // Norm reconstruction: unscaled fields are measured; corrected
   // angle/log_norm and the rounding interval are analytical, not a second scan.
   bool norm_gain_active = false;
-  // Final-stage proposal using only this candidate's existing empirical model.
-  // This changes the actual rounded gain before the ordinary acceptance check;
-  // it does not improve normalized F or certify RSS against a reference.
-  bool terminal_h_centered = false;
-  float terminal_h_original_gain = 1.0f;
-  double terminal_h_model_min_before = 0.0;
-  double terminal_h_model_min_after = 0.0;
   float input_reconstruction_gain = 1.0f;
   double cumulative_log_norm_lower = 0.0, cumulative_log_norm_upper = 0.0;
   float reconstruction_gain = 1.0f;
@@ -80,8 +46,14 @@ struct CompressionTrialStats {
   std::uint64_t raw_bytes = 0;
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
-  std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
-  double wall_ms = 0.0;  // Includes replay, exchange, validation and decision.
+  std::uint64_t native_planes = 0;  // Native streams retained after alias replacement.
+  // Streams produced at encoding points in this stage, before alias
+  // replacement. This counter does not enumerate every encoder-internal retry.
+  std::uint64_t native_encode_streams = 0;
+  // Diagnostic decomposition measured only when COMPQSIM_NORM_AUDIT=1.
+  double gate_log_norm_ratio = 0.0;
+  double codec_log_norm_ratio = 0.0;
+  double wall_ms = 0.0;  // Includes exchange, validation and commit.
   double compression_ms = 0.0;
   double validation_ms = 0.0;
 };
@@ -98,6 +70,20 @@ struct StageStorageStats {
 
 // 运行统计。三时间口径:墙钟(端到端)、Host 提交(入队耗时)、
 // 设备事件(GPU 活动区间)——压缩器内部存在同步,局部耗时不可相加。
+// Host dispatch counts of gate fusion plans (one per launched plan, not
+// per gate). Collected in every build; summed across ranks by simulate().
+struct GatePlanHits {
+  std::uint64_t phase = 0;
+  std::uint64_t permutation = 0;
+  std::uint64_t counted = 0;
+  std::uint64_t axial = 0;
+  std::uint64_t plain = 0;
+  std::uint64_t mapped = 0;
+  std::uint64_t duo = 0;
+  std::uint64_t perm_mix = 0;
+  std::uint64_t single = 0;
+};
+
 struct RunStats {
   // Codec work includes rejected attempts. Trial records distinguish selected work.
   // Quality and these synchronous codec counters are collected in every build.
@@ -105,6 +91,8 @@ struct RunStats {
   // All four profiles and internal exact fixtures, in stage order.
   // Independent of profiling; empty when the plan contains no stages.
   std::vector<StageStorageStats> stage_storage;
+  // Resolved upper limit after rank and device admission. Stages may use fewer qubits.
+  std::uint32_t group_qubit_limit = 0;
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
   std::uint64_t native_batched_encode_streams = 0;  // Physical scalar packets submitted.
@@ -113,6 +101,15 @@ struct RunStats {
   std::uint64_t native_batched_quality_blocks = 0;
   std::uint64_t native_batch_capacity_blocks = 0;
   std::uint64_t native_max_submitted_batch_blocks = 0;
+  // Orbit aliases committed this run. Creation is same-rank by construction
+  // (paired groups share an executor; within-group owners are group-local).
+  std::uint64_t aliases_committed = 0;
+  // Actual transferred payload bytes (ordinary migrations + stage-start
+  // owner fetches, receiver-counted and summed across ranks for native runs).
+  std::uint64_t transfer_payload_bytes = 0;
+  // Ordinary inputs served from the stage-start owner cache (registry hits).
+  std::uint64_t alias_owner_cache_hits = 0;
+  GatePlanHits gate_plan_hits;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;
   double codec_compress_ms = 0.0;
@@ -130,6 +127,12 @@ struct RunStats {
   // 字节
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
+  // Host 账本瞬态峰值(仅统计构建;口径 v2):运行期间(自 simulate() 装配
+  // 重置点起)Host 账本占用之最大值 = 池在用容量 + 外部 Host 登记 +
+  // 存储集合元数据估价,在每次 Host 租约授予/外部登记增加/块安装时
+  // 采样,跨 rank 取最大(max 归约)。不含池空闲保留容量与 Device 层
+  // 载荷。v1 旧口径(per-set payload_len + 发布后 pending,重复计且漏
+  // Native 候选)的基准数据不可与本字段直接对比。
   std::uint64_t host_peak_transient_bytes = 0;
   // 阶段②池统计(仅统计构建采集,未采集为 0)。统计构建下 simulate()
   // 集合区已做全局归约:payload/reserved/idle/device_resident/spill 与
@@ -158,8 +161,13 @@ struct RunStats {
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;
+  // RCCL 交换证据(统计构建):已提交交换轮数(max 归约;各 rank 锁步相等)、
+  // RCCL 波次数(transport 累计,max)、后继组提前启动数(sum;本地推测计数)。
+  std::uint64_t comm_rounds = 0;
+  std::uint64_t comm_waves = 0;
+  std::uint64_t successor_prelaunched_groups = 0;
   // 误差记录(D3):初始化为0;记录接受候选的
-  // 最大实际平面ABS界(精确回退为0)。这是编码界,不是最终态实测误差。
+  // 最大实际分量 ABS 界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)
   double init_wall_ms = 0.0;
@@ -170,6 +178,23 @@ struct RunStats {
   // 在 simulate() 集合区归约;false = stages/groups 至 device_ms 的传统
   // 性能字段未采集。文件顶部的 codec/trial/stage_storage 字段及误差界恒记录。
   bool performance_collected = false;
+  // Native block exchange, sender-counted encoded directories including frame
+  // headers. Cross-node is a subset. Excludes MPI protocol and alias discovery.
+  std::uint64_t transfer_directory_bytes = 0;
+  std::uint64_t cross_node_directory_bytes = 0;
+  std::uint64_t transfer_directory_frames = 0;
+  std::uint64_t zero_groups_skipped = 0;
+  // 跨阶段预取计数(本 rank 累计,lossy 路径跨 rank 求和):触发阶段数与
+  // 发送/接收/消费/去重抑制包数;四包数恒等是生产协议检查(重复发送/
+  // 重复接收/未匹配提前传输均抛错)之外的触发证据。
+  std::uint64_t stage_prefetch_stages_started = 0;
+  std::uint64_t stage_prefetch_packets_sent = 0;
+  std::uint64_t stage_prefetch_packets_received = 0;
+  std::uint64_t stage_prefetch_packets_consumed = 0;
+  std::uint64_t stage_prefetch_duplicates_suppressed = 0;
+  // Disjoint subsets of transfer_directory_frames, counted on the sender.
+  std::uint64_t bitmap_directory_frames = 0;
+  std::uint64_t all_zero_directory_frames = 0;
 };
 
 // Final encoded state, summed over all ranks. This is the serialized block
@@ -182,17 +207,24 @@ struct StorageSummary {
   std::uint64_t block_count = 0;
   std::uint64_t raw_blocks = 0;
   std::uint64_t zero_blocks = 0;
-  std::uint64_t planar_blocks = 0;
-  // Plane counts are only for planar blocks; whole Raw/Zero blocks are above.
-  std::uint64_t native_planes = 0;
-  std::uint64_t raw_planes = 0;
-  std::uint64_t zero_planes = 0;
-  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets.
+  std::uint64_t generic_blocks = 0;   // Native generic AoS packets.
+  std::uint64_t template_blocks = 0;  // exact templates + lossy products (family count)
+  std::uint64_t real_blocks = 0;
+  std::uint64_t alias_blocks = 0;
   // Logical global state metadata, charged once across ranks. There is no
   // persisted whole-state wire format; the gain accompanies this result object.
   std::uint64_t state_metadata_bytes = 0;
   float reconstruction_gain = 1.0f;
 };
+
+class SimulationResult;
+
+namespace detail {
+// 结果内部部件包(仅工厂签名引用;完整定义在 src/runtime 的实现 TU,
+// 公开头不再前向声明 StageDistribution/CompressedState 等内部类型)。
+struct SimulationResultParts;
+SimulationResult make_simulation_result(SimulationResultParts&& parts);
+}  // namespace detail
 
 class SimulationResult {
  public:
@@ -205,6 +237,15 @@ class SimulationResult {
 
   std::size_t num_qubits() const;
 
+  // Query classification (SPMD contract): amplitude/amplitudes/probability/
+  // norm/z_expectation/storage_summary are collective queries -- every rank
+  // must call them with the same arguments in the same order while the
+  // session is active (a cold block decode broadcasts, norm/Z/storage
+  // reduce; a warm cache hit may communicate nothing, but the call itself
+  // is still part of the collective sequence). Only the printing or
+  // consumption of the returned value may be rank-local. In contrast,
+  // num_qubits() and stats() are purely local reads with no communication.
+  //
   // 振幅查询:统一乘 global_phase(恰一次;概率与 Z 期望不受影响)。
   std::complex<double> amplitude(std::uint64_t index);
   // 批量振幅:按 BlockId 合并请求,每块只解码一次;返回顺序与输入一致。
@@ -215,6 +256,8 @@ class SimulationResult {
   // Pauli-Z 串期望 ⟨⊗ Z_q⟩:逐块流式;qubits 须互异且 < num_qubits。
   double z_expectation(const std::vector<std::uint32_t>& qubits);
 
+  // Local read only: returns this rank's (already reduced) stats object
+  // by reference; never communicates and is safe to call rank-locally.
   const RunStats& stats() const;
 
   // Collective, read-only metadata query, available in every build. Call on all
@@ -226,11 +269,8 @@ class SimulationResult {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
-  friend SimulationResult simulate(const Circuit&, const Options&);
-  friend SimulationResult make_simulation_result(CompressedState&&, StageDistribution,
-                                                 double,
-                                                 const RunStats&, const Options&,
-                                                 std::uint64_t run_id);
+  friend SimulationResult detail::make_simulation_result(
+      detail::SimulationResultParts&&);
   explicit SimulationResult(std::unique_ptr<Impl> impl);
 };
 

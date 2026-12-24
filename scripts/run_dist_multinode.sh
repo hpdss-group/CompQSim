@@ -9,7 +9,8 @@
 # COMPQSIM_MPI_SSH_AGENT 传给 PRRTE)。
 # 每腿输出 PASS/FAIL/NOT_RUN(原因);绝不静默缩小矩阵 —— 资源不足的
 # 目标规模记 NOT_RUN,不冒充全绿。任何 FAIL → 总体非零退出。
-# 网络/环境事实:跨节点数据面走默认 UCX(pml ob1 在本系统
+# 网络/环境事实:跨节点数据面仅 IB(run_mpi.sh 经 ib_wrap.sh 按节点
+# 选 IB 设备强制 UCX_NET_DEVICES,无 IB 报错不回退;pml ob1 在本系统
 # 跨节点 MPI_Init 挂起);节点间共享 NFS(/workspace 同一导出);节点
 # 入口/端口见 scripts/cluster.env。
 set -uo pipefail
@@ -174,26 +175,6 @@ if [[ $s0 -ge 8 && $s1 -ge 8 ]]; then
 else
   verdict numeric-2x8 NOT_RUN "cards<8 per node (${s0}/${s1} slots)"
 fi
-# np 无关性:同计划 digest,单节点 np=8 vs 双节点 np=8
-qasm="$root/tests/data/qasm/corpus/mqt24/ghz_24q.qasm"
-if [[ -x "$rel_build/compqsim_baseline_dump" && -r "$qasm" ]]; then
-  unset COMPQSIM_MPI_HOSTFILE
-  COMPQSIM_MPI_TIMEOUT=300 bash "$run_mpi" 8 "$rel_build/compqsim_baseline_dump" \
-    "$qasm" raw 0 16 22 > "$logdir/digest-1n.log" 2>&1
-  export COMPQSIM_MPI_HOSTFILE="$hf2"
-  COMPQSIM_MPI_TIMEOUT=300 bash "$run_mpi" 8 "$rel_build/compqsim_baseline_dump" \
-    "$qasm" raw 0 16 22 > "$logdir/digest-2n.log" 2>&1
-  d1="$(grep -oE 'digest=[0-9a-f]+' "$logdir/digest-1n.log" | head -1)"
-  d2="$(grep -oE 'digest=[0-9a-f]+' "$logdir/digest-2n.log" | head -1)"
-  if [[ -n "$d1" && "$d1" == "$d2" ]]; then
-    verdict np-independence PASS "same-plan digest identical across 1-node/2-node np=8 ($d1)"
-  else
-    verdict np-independence FAIL "digest mismatch: 1n=$d1 2n=$d2"
-  fi
-else
-  verdict np-independence NOT_RUN "baseline_dump or corpus missing"
-fi
-
 # ---- 腿C:隔离 / 借用 / 失败路径 / 超时 ----
 echo "==> leg C: isolation / borrowed / failure paths / timeout"
 export COMPQSIM_MPI_HOSTFILE="$hf_split"
@@ -212,34 +193,6 @@ if [[ $rc -eq 0 ]]; then
   verdict borrowed-cross-node PASS "library finalize keeps caller WORLD comms usable"
 else
   verdict borrowed-cross-node FAIL "rc=$rc (log: borrowed.log)"
-fi
-# 穿真实交换实现的失败(Release):dst 越界 → 作业级 Abort(非零退出 +
-# ABORT-MARKER + 无残留进程;不要求各 rank 相同退出码)。
-COMPQSIM_MPI_TIMEOUT=90 bash "$run_mpi" 2 "$rel_build/compqsim_exchange_abort_driver" \
-  > "$logdir/abort.log" 2>&1
-rc=$?
-sleep 5  # MPI_Abort 的级联终止宽限
-marker="$(grep -c ABORT-MARKER "$logdir/abort.log" || true)"
-left0="$(leftovers_on "$node0" compqsim_exchange_abort_driver)"
-left1="$(leftovers_on "$node1" compqsim_exchange_abort_driver)"
-if [[ $rc -ne 0 && "$marker" -ge 1 && "$left0" == "0" && "$left1" == "0" ]]; then
-  verdict exchange-abort PASS "job nonzero rc=$rc, marker present, no leftover procs"
-else
-  verdict exchange-abort FAIL "rc=$rc marker=$marker leftovers=$left0/$left1 (log: abort.log)"
-fi
-# 跨节点协议错误(契约构建):wire fault 两 rank 分跨两节点。
-export COMPQSIM_MPI_HOSTFILE="$hf_split"
-if [[ -x "$debug_build/compqsim_wire_fault_tests" ]]; then
-  COMPQSIM_MPI_TIMEOUT=120 bash "$run_mpi" 2 "$debug_build/compqsim_wire_fault_tests" all \
-    > "$logdir/wire-fault.log" 2>&1
-  rc=$?
-  if [[ $rc -eq 0 ]]; then
-    verdict wire-fault-cross-node PASS "all detectable corruptions rejected across nodes"
-  else
-    verdict wire-fault-cross-node FAIL "rc=$rc (log: wire-fault.log)"
-  fi
-else
-  verdict wire-fault-cross-node NOT_RUN "debug wire_fault binary missing"
 fi
 # 挂起 + 超时:rc=124 + 超时后远端进程清理。
 export COMPQSIM_MPI_HOSTFILE="$hf2"

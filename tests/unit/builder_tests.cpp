@@ -12,6 +12,7 @@
 #include <compqsim/circuit_builder.hpp>
 #include <compqsim/circuit_validation.hpp>
 #include "support/amplitude_checks.hpp"
+#include "support/circuit_compare.hpp"
 #include "support/reference_sim.hpp"
 
 using compqsim::Barrier;
@@ -27,44 +28,6 @@ using compqsim::test::require_amplitudes_close;
 namespace {
 
 using C = std::complex<double>;
-
-bool circuits_equal(const Circuit& a, const Circuit& b) {
-  if (a.num_qubits != b.num_qubits || a.num_clbits != b.num_clbits ||
-      a.global_phase != b.global_phase) {
-    return false;
-  }
-  if (a.ops.size() != b.ops.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.ops.size(); ++i) {
-    if (a.ops[i].type != b.ops[i].type || a.ops[i].qubits != b.ops[i].qubits) {
-      return false;
-    }
-    for (unsigned k = 0; k < 3; ++k) {
-      if (a.ops[i].params[k] != b.ops[i].params[k]) {
-        return false;
-      }
-    }
-  }
-  if (a.barriers.size() != b.barriers.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.barriers.size(); ++i) {
-    if (a.barriers[i].before_op_index != b.barriers[i].before_op_index ||
-        a.barriers[i].qubits != b.barriers[i].qubits) {
-      return false;
-    }
-  }
-  if (a.readout.size() != b.readout.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.readout.size(); ++i) {
-    if (a.readout[i].qubit != b.readout[i].qubit || a.readout[i].clbit != b.readout[i].clbit) {
-      return false;
-    }
-  }
-  return true;
-}
 
 // 按类型把门经 Builder 施加上去（U3 用一般角覆盖全部矩阵元素）。
 CircuitBuilder& apply_1q_gate(CircuitBuilder& builder, GateType type, double param,
@@ -182,7 +145,7 @@ TEST_CASE("builder build is repeatable and non-consuming", "[builder]") {
   const Circuit second = builder.build();
   CHECK(first.ops.size() == 1);
   CHECK(second.ops.size() == 1);
-  CHECK(circuits_equal(first, second));
+  CHECK(compqsim::test::circuits_exactly_equal(first, second));
 }
 
 TEST_CASE("builder exposes the full 17-gate set", "[builder]") {
@@ -284,7 +247,7 @@ TEST_CASE("builder failed append leaves circuit unchanged and stays usable", "[b
   CHECK_THROWS_AS(builder.cnot(9, 0), std::invalid_argument);   // qubit 越界
   CHECK_THROWS_AS(builder.measure(0, 5), std::invalid_argument);  // clbit 越界
   const Circuit after_failures = builder.build();
-  CHECK(circuits_equal(before, after_failures));  // 全字段快照比较，非仅长度
+  CHECK(compqsim::test::circuits_exactly_equal(before, after_failures));  // 全字段快照比较，非仅长度
 
   builder.measure(1, 0);  // 失败后仍能合法追加（测量后只允许 measure/barrier）
   builder.barrier({0, 2});
@@ -320,7 +283,7 @@ TEST_CASE("builder build passes validation and is repeatable on rich circuits",
   const Circuit first = builder.build();
   REQUIRE_NOTHROW(validate_circuit(first));
   const Circuit second = builder.build();
-  CHECK(circuits_equal(first, second));
+  CHECK(compqsim::test::circuits_exactly_equal(first, second));
 }
 
 TEST_CASE("every single-qubit gate on computational basis inputs", "[builder][semantic]") {

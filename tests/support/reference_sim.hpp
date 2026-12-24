@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +32,7 @@ inline void apply_1q(std::vector<std::complex<double>>& amps, std::uint32_t qubi
                      std::complex<double> m00, std::complex<double> m01,
                      std::complex<double> m10, std::complex<double> m11) {
   const std::size_t mask = std::size_t{1} << qubit;
+  #pragma omp parallel for schedule(static) if(amps.size() >= (std::size_t{1} << 12))
   for (std::size_t i = 0; i < amps.size(); ++i) {
     if ((i & mask) != 0) {
       continue;  // 每对 (i, j=i|mask) 只在低位分支处理一次
@@ -106,6 +108,7 @@ inline void apply_reference_gate(std::vector<std::complex<double>>& amps, const 
       const std::uint32_t control = op.qubits[0];
       const std::uint32_t target = op.qubits[1];
       const std::size_t target_mask = std::size_t{1} << target;
+      #pragma omp parallel for schedule(static) if(amps.size() >= (std::size_t{1} << 12))
       for (std::size_t i = 0; i < amps.size(); ++i) {
         if (bit_set(i, control) && !bit_set(i, target)) {
           std::swap(amps[i], amps[i | target_mask]);
@@ -115,6 +118,7 @@ inline void apply_reference_gate(std::vector<std::complex<double>>& amps, const 
     }
     case GateType::CZ: {
       const std::uint32_t other = op.qubits[1];
+      #pragma omp parallel for schedule(static) if(amps.size() >= (std::size_t{1} << 12))
       for (std::size_t i = 0; i < amps.size(); ++i) {
         if (bit_set(i, q0) && bit_set(i, other)) {
           amps[i] = -amps[i];
@@ -125,6 +129,7 @@ inline void apply_reference_gate(std::vector<std::complex<double>>& amps, const 
     case GateType::SWAP: {
       const std::uint32_t other = op.qubits[1];
       const std::size_t flip = (std::size_t{1} << q0) | (std::size_t{1} << other);
+      #pragma omp parallel for schedule(static) if(amps.size() >= (std::size_t{1} << 12))
       for (std::size_t i = 0; i < amps.size(); ++i) {
         if (bit_set(i, q0) && !bit_set(i, other)) {
           std::swap(amps[i], amps[i ^ flip]);
@@ -150,21 +155,51 @@ inline void ref_check_qubits(std::size_t num_qubits) {
   }
 }
 
+// Benchmark-scale extension limits (used via compqsim::large_reference in
+// benchmark/circuit/reference_large.hpp, which is now a thin wrapper over
+// this implementation). Gate formulas and per-amplitude evaluation order are
+// identical at both scales; only the extent/budget policy differs.
+inline constexpr unsigned kLargeRefMaxQubits = 32;
+inline constexpr std::uint64_t kDefaultMaxStateBytes = std::uint64_t{4} << 30;
+
+inline std::uint64_t checked_state_bytes(std::size_t num_qubits,
+                                         unsigned max_qubits = kLargeRefMaxQubits) {
+  static_assert(sizeof(std::complex<double>) == 16,
+                "large reference requires packed FP64 complex amplitudes");
+  if (num_qubits > max_qubits || num_qubits >= std::numeric_limits<std::size_t>::digits)
+    throw std::invalid_argument("large reference requires <=" + std::to_string(max_qubits) +
+                                " qubits and a wide enough size_t");
+  const std::uint64_t amplitudes = std::uint64_t{1} << num_qubits;
+  if (amplitudes > std::numeric_limits<std::size_t>::max() / sizeof(std::complex<double>) ||
+      amplitudes > std::vector<std::complex<double>>{}.max_size())
+    throw std::length_error("large reference state is not addressable on this platform");
+  return amplitudes * sizeof(std::complex<double>);
+}
+
+namespace ref_detail {
+
+inline void run_reference_gates(std::vector<std::complex<double>>& amps, const Circuit& circuit) {
+  for (const GateOp& op : circuit.ops) {
+    apply_reference_gate(amps, op);
+  }
+  if (circuit.global_phase != 0.0) {
+    const std::complex<double> factor = std::polar(1.0, circuit.global_phase);
+    #pragma omp parallel for schedule(static) if(amps.size() >= (std::size_t{1} << 12))
+    for (std::size_t i = 0; i < amps.size(); ++i) {
+      amps[i] *= factor;
+    }
+  }
+}
+
+}  // namespace ref_detail
+
 // 返回电路的完整复振幅（末尾测量前、应用 global_phase 后），自 |0...0> 起。
 inline std::vector<std::complex<double>> reference_statevector(const Circuit& circuit) {
   ref_check_qubits(circuit.num_qubits);
   const std::size_t dim = std::size_t{1} << circuit.num_qubits;
   std::vector<std::complex<double>> amps(dim, std::complex<double>(0.0, 0.0));
   amps[0] = std::complex<double>(1.0, 0.0);
-  for (const GateOp& op : circuit.ops) {
-    ref_detail::apply_reference_gate(amps, op);
-  }
-  if (circuit.global_phase != 0.0) {
-    const std::complex<double> factor = std::polar(1.0, circuit.global_phase);
-    for (auto& amp : amps) {
-      amp *= factor;
-    }
-  }
+  ref_detail::run_reference_gates(amps, circuit);
   return amps;
 }
 
@@ -178,15 +213,22 @@ inline std::vector<std::complex<double>> reference_statevector(
     throw std::invalid_argument("reference_statevector: initial state size must equal 2^num_qubits");
   }
   std::vector<std::complex<double>> amps = initial;
-  for (const GateOp& op : circuit.ops) {
-    ref_detail::apply_reference_gate(amps, op);
-  }
-  if (circuit.global_phase != 0.0) {
-    const std::complex<double> factor = std::polar(1.0, circuit.global_phase);
-    for (auto& amp : amps) {
-      amp *= factor;
-    }
-  }
+  ref_detail::run_reference_gates(amps, circuit);
+  return amps;
+}
+
+// 大规模配置（benchmark 冻结电路导出）：高度上限与字节预算显式参数化，
+// 超限在分配前抛错（invalid_argument 超高度、length_error 超预算）。
+inline std::vector<std::complex<double>> reference_statevector(
+    const Circuit& circuit, std::uint64_t max_state_bytes,
+    unsigned max_qubits = kLargeRefMaxQubits) {
+  const auto required = checked_state_bytes(circuit.num_qubits, max_qubits);
+  if (required > max_state_bytes)
+    throw std::length_error("large reference exceeds explicit --max-state-bytes budget");
+  const std::size_t dim = std::size_t{1} << circuit.num_qubits;
+  std::vector<std::complex<double>> amps(dim, std::complex<double>(0.0, 0.0));
+  amps[0] = std::complex<double>(1.0, 0.0);
+  ref_detail::run_reference_gates(amps, circuit);
   return amps;
 }
 

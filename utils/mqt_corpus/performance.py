@@ -49,7 +49,9 @@ from common import (  # noqa: E402  (同目录脚本式 import)
     BASIS_GATES,
     DEFAULT_SEED,
     assert_subset,
+    deterministic_params,
     pkg_version,
+    write_sha256_manifest,
 )
 
 from mqt.bench import BenchmarkLevel, get_benchmark  # noqa: E402
@@ -122,7 +124,7 @@ def bind_parameters(qc, args):
         return qc, []
     count = qc.num_parameters
     if args.param_mode == "deterministic":
-        values = [0.1 + 0.037 * i for i in range(count)]
+        values = deterministic_params(count)
     else:
         import numpy as np
         rng = np.random.default_rng(args.param_seed)
@@ -298,12 +300,7 @@ def main(argv=None) -> None:
         f"- 再生成: {command}", "",
     ]
     (dst / "PROVENANCE.md").write_text("\n".join(provenance))
-    sha_lines = []
-    for path in sorted(dst.iterdir()):
-        if path.name == "MANIFEST.sha256":
-            continue
-        sha_lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
-    (dst / "MANIFEST.sha256").write_text("\n".join(sha_lines) + "\n")
+    write_sha256_manifest(dst)
     print(f"wrote {len(manifest_lines)} instances + manifest to {dst}")
 
 

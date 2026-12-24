@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "core/types.hpp"
+
 namespace compqsim {
 
 class BlockPlacement {

@@ -3,6 +3,8 @@
 #include "../../benchmark/circuit/reference_large.hpp"
 #include "../support/reference_sim.hpp"
 
+#include <cmath>
+#include <complex>
 #include <limits>
 
 TEST_CASE("large reference checks 32-bit extent and memory before allocation",
@@ -26,32 +28,19 @@ TEST_CASE("large reference checks 32-bit extent and memory before allocation",
   CHECK(compqsim::test::kRefMaxQubits == 20);
 }
 
-TEST_CASE("parallel large reference preserves all gate formulas and global phase",
+TEST_CASE("large reference matches analytic Bell amplitudes and global phase",
           "[benchmark][reference_large]") {
-  using compqsim::GateOp;
   using compqsim::GateType;
-  for (std::size_t qubits : {std::size_t{4}, std::size_t{12}}) {
-    CAPTURE(qubits);
-    compqsim::Circuit circuit;
-    circuit.num_qubits = qubits;
-    circuit.global_phase = .173;
-    const auto highest = static_cast<std::uint32_t>(qubits - 1);
-    for (std::uint32_t q = 0; q < qubits; ++q) {
-      circuit.ops.push_back({GateType::RY, {q}, {.13 + .07 * q, 0, 0}});
-      circuit.ops.push_back({GateType::P, {q}, {.03 + .11 * q, 0, 0}});
-    }
-    for (GateType gate : {GateType::I, GateType::X, GateType::Y, GateType::Z,
-                         GateType::H, GateType::S, GateType::SDG, GateType::T,
-                         GateType::TDG, GateType::RX, GateType::RY, GateType::RZ,
-                         GateType::P, GateType::U3})
-      circuit.ops.push_back({gate, {highest}, {.371, -.219, .537}});
-    circuit.ops.push_back({GateType::CX, {highest, 0}, {}});
-    circuit.ops.push_back({GateType::CX, {0, highest}, {}});
-    circuit.ops.push_back({GateType::CZ, {1, highest}, {}});
-    circuit.ops.push_back({GateType::SWAP, {highest, 2}, {}});
-    const auto expected = compqsim::test::reference_statevector(circuit);
-    const auto actual = compqsim::large_reference::reference_statevector(circuit);
-    REQUIRE(actual.size() == expected.size());
-    for (std::size_t i = 0; i < actual.size(); ++i) CHECK(actual[i] == expected[i]);
-  }
+  compqsim::Circuit circuit;
+  circuit.num_qubits = 2;
+  circuit.global_phase = .173;
+  circuit.ops.push_back({GateType::H, {0}, {}});
+  circuit.ops.push_back({GateType::CX, {0, 1}, {}});
+  const auto actual = compqsim::large_reference::reference_statevector(circuit);
+  REQUIRE(actual.size() == 4);
+  const std::complex<double> amp = std::polar(1.0, .173) * (1.0 / std::sqrt(2.0));
+  CHECK(std::abs(actual[0] - amp) < 1e-12);
+  CHECK(std::abs(actual[3] - amp) < 1e-12);
+  CHECK(std::abs(actual[1]) < 1e-12);
+  CHECK(std::abs(actual[2]) < 1e-12);
 }

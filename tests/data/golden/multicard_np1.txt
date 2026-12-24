@@ -1,0 +1,370 @@
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=ffd745f450a68237b617a6983ed84db077566f48dbfe174c11a2b49b845a2fa9
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=1 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=917504,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=10 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=11 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=12 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=13 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=14 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=15 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=2 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=3 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=4 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=5 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=6 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=7 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=8 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=9 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=0 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=bfa571dcfe654e5d5cabb920b468a213e66bb5a44d0e9f10122a70be6a67e069
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=1 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=786432,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=10 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=11 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=12 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=13 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=14 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=15 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=bfa571dcfe654e5d5cabb920b468a213e66bb5a44d0e9f10122a70be6a67e069
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=3 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=786432,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=4 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=5 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=6 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=7 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=8 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 block=9 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=1 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=10 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=11 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=12 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=13 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=14 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=15 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=2 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=3 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=6 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=7 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=8 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 block=9 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=2 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=10 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=11 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=4 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=11,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=5 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=10,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=6 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=9,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=7 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=8,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=8 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 block=9 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=3 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=10 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=11 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=6 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=7 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=8 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=7,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 block=9 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=6,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=4 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=10 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=11 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=6 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=7 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=8 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=7,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 block=9 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=6,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=5 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=10 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=11 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=6 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=7 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=8 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=7,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 block=9 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=6,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=6 gain=1
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=10 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=11 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=4 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=11,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=5 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=10,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=6 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=9,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=7 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=8,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=8 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 block=9 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-rss rank=0 stage=7 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=ffd745f450a68237b617a6983ed84db077566f48dbfe174c11a2b49b845a2fa9
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=1 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=917504,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=10 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=11 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=12 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=13 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=14 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=15 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=2 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=3 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=4 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=5 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=6 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=7 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=8 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=9 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=0 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=bfa571dcfe654e5d5cabb920b468a213e66bb5a44d0e9f10122a70be6a67e069
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=1 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=786432,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=10 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=11 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=12 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=13 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=14 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=15 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=bfa571dcfe654e5d5cabb920b468a213e66bb5a44d0e9f10122a70be6a67e069
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=3 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=786432,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=4 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=5 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=6 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=7 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=8 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 block=9 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=1 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=10 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=11 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=12 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=13 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=14 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=15 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=2 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=3 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=06267ffe10b62cf4db11e5ee0f13b8095ac2288069997423e6f53fadf01453c6
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=6 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=7 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=524288,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=8 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 block=9 codec=zero fv=5 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=2 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=10 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=11 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=4 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=11,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=5 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=10,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=6 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=9,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=7 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=8,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=8 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 block=9 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=3 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=10 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=11 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=6 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=7 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=8 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=7,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 block=9 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=6,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=4 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=10 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=11 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=6 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=7 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=8 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=7,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 block=9 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=6,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=5 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=10 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=5,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=11 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=4,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=4 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=5 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=6 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=7 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=8 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=7,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 block=9 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=6,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=6 gain=1
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=0 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=1 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=10 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=11 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=12 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=3,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=13 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=2,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=14 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=1,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=15 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=0,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=2 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=3 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=4 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=11,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=5 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=10,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=6 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=9,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=7 codec=orbit_alias fv=5 scalar=4 amps=65536 plen=0 params=own=8,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=8 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 block=9 codec=index_template fv=5 scalar=4 amps=65536 plen=24 params=structural digest=287926281e33a741c0f1a789b9406ad0a0ffec06a476fe14174a9f4d9cb28303
+GOLDEN1 scenario=alias-tri rank=0 stage=7 gain=1
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=0 codec=native fv=5 scalar=4 amps=1024 plen=180 params=err=0.0014213348040357232 digest=0249ba2a4e5695658fb638e31a15cf3d67cbe4013c580d12ec87e5acf4c4f655
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=1 codec=native fv=5 scalar=4 amps=1024 plen=180 params=err=0.0014213348040357232 digest=0249ba2a4e5695658fb638e31a15cf3d67cbe4013c580d12ec87e5acf4c4f655
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=2 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=3 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=4 codec=native fv=5 scalar=4 amps=1024 plen=180 params=err=0.0014213348040357232 digest=0249ba2a4e5695658fb638e31a15cf3d67cbe4013c580d12ec87e5acf4c4f655
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=5 codec=native fv=5 scalar=4 amps=1024 plen=180 params=err=0.0014213348040357232 digest=0249ba2a4e5695658fb638e31a15cf3d67cbe4013c580d12ec87e5acf4c4f655
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=6 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=7 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=0 gain=0.99057787656784058
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=0 codec=native fv=5 scalar=4 amps=1024 plen=142 params=err=0.0027704709209501743 digest=84dd0bbb0ff5a3b938b02e34d8d2cbbd507503dc453bc3f18268a6862e56c4c5
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=1 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=2 codec=native fv=5 scalar=4 amps=1024 plen=142 params=err=0.0027704709209501743 digest=84dd0bbb0ff5a3b938b02e34d8d2cbbd507503dc453bc3f18268a6862e56c4c5
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=3 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=4 codec=native fv=5 scalar=4 amps=1024 plen=142 params=err=0.0027704709209501743 digest=84dd0bbb0ff5a3b938b02e34d8d2cbbd507503dc453bc3f18268a6862e56c4c5
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=5 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=6 codec=native fv=5 scalar=4 amps=1024 plen=142 params=err=0.0027704709209501743 digest=84dd0bbb0ff5a3b938b02e34d8d2cbbd507503dc453bc3f18268a6862e56c4c5
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=7 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-rss rank=0 stage=1 gain=0.98862320184707642
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=0 codec=native fv=5 scalar=4 amps=1024 plen=174 params=err=0.0010051772696897388 digest=504ecf642fc36eaf27918f982a6c0d37bd0a58d2ae823133edfad9127875def6
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=1 codec=native fv=5 scalar=4 amps=1024 plen=174 params=err=0.0010051772696897388 digest=504ecf642fc36eaf27918f982a6c0d37bd0a58d2ae823133edfad9127875def6
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=2 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=3 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=4 codec=native fv=5 scalar=4 amps=1024 plen=174 params=err=0.0010051772696897388 digest=504ecf642fc36eaf27918f982a6c0d37bd0a58d2ae823133edfad9127875def6
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=5 codec=native fv=5 scalar=4 amps=1024 plen=174 params=err=0.0010051772696897388 digest=504ecf642fc36eaf27918f982a6c0d37bd0a58d2ae823133edfad9127875def6
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=6 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=7 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=0 gain=0.99588465690612793
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=0 codec=native fv=5 scalar=4 amps=1024 plen=158 params=err=0.0025796378031373024 digest=84f4bff41d64ddcfa125cc2ec4958daf460642a8674feae42ca0b333c5679ec0
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=1 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=2 codec=native fv=5 scalar=4 amps=1024 plen=158 params=err=0.0025796378031373024 digest=84f4bff41d64ddcfa125cc2ec4958daf460642a8674feae42ca0b333c5679ec0
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=3 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=4 codec=native fv=5 scalar=4 amps=1024 plen=158 params=err=0.0025796378031373024 digest=84f4bff41d64ddcfa125cc2ec4958daf460642a8674feae42ca0b333c5679ec0
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=5 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=6 codec=native fv=5 scalar=4 amps=1024 plen=158 params=err=0.0025796378031373024 digest=84f4bff41d64ddcfa125cc2ec4958daf460642a8674feae42ca0b333c5679ec0
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=7 codec=zero fv=5 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+GOLDEN1 scenario=generic-tri rank=0 stage=1 gain=1.0054407119750977
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=0 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=00bfe86d6aad0eedadd4c2f4d3acffb4ed78055f22163dfc2ddb3616a54fae2d
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=1 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=b16e7c103786ae0c088cd0e79c72eb92ce41e09c3679cc7ccaaacb752eaca0c7
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=10 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=10ccad09ead842cfa9d0f2881f6b4800e342c129c2cc7e8ae2007ce940b30f5a
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=11 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=f488dae558dad5b4c7e49036a81f12846f15edd410b5feacc6356df85b57a9eb
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=12 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=465bc654adb4f76b06867da1bf2cff48d9fc0ab450da87baceccb4d430a347c5
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=13 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=9b3a9b6e46ef768bbfad0730357681f8fe93044b8b343e5eda582346c652773f
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=14 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=5bb1bd3896639485e377d6dcddade7713c4985d73fb65f8a5606bdb11f1d8bfe
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=15 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=21cacbcf489ce65413d8a093bbd0278d0d7e4bfcbe40142144e1a0522d231f36
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=2 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=8aaa447c3cf8075fff2f6656b477b41dc9b8cf763b4e15d9ee49cac78780fb5d
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=3 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=970ead2d014b72acd6346fbc9beaaf6559423ddebee9e6a6ea485552f6581831
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=4 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=cf40f6b1a27f9698d673b33e8f28744dcb6c17098714b12876495306a0b38b3b
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=5 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=6c3d47aa722820886daffe5c0c9ba9aaf70a30e79c4a79ec77c07b23710e8af2
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=6 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=8876561cda716f96aeae509047661f2fb998d3927c3d120690856a8aff11a21b
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=7 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=7958c4d531cfd3e96998998c44f2d1f15f95c9cd81d49a55d12b01cb04dc786b
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=8 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=e45870817ef81af086a3e84190087eda241905f2eaa3320b71e5c838ff64d80e
+GOLDEN1 scenario=real-rss rank=0 stage=0 block=9 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=a6e2ad608bd130098b996bc566c47d637483466ad0206b377292ca099ed5f5f1
+GOLDEN1 scenario=real-rss rank=0 stage=0 gain=1
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=0 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=00bfe86d6aad0eedadd4c2f4d3acffb4ed78055f22163dfc2ddb3616a54fae2d
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=1 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=b16e7c103786ae0c088cd0e79c72eb92ce41e09c3679cc7ccaaacb752eaca0c7
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=10 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=10ccad09ead842cfa9d0f2881f6b4800e342c129c2cc7e8ae2007ce940b30f5a
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=11 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=f488dae558dad5b4c7e49036a81f12846f15edd410b5feacc6356df85b57a9eb
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=12 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=465bc654adb4f76b06867da1bf2cff48d9fc0ab450da87baceccb4d430a347c5
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=13 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=9b3a9b6e46ef768bbfad0730357681f8fe93044b8b343e5eda582346c652773f
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=14 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=5bb1bd3896639485e377d6dcddade7713c4985d73fb65f8a5606bdb11f1d8bfe
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=15 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=21cacbcf489ce65413d8a093bbd0278d0d7e4bfcbe40142144e1a0522d231f36
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=2 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=8aaa447c3cf8075fff2f6656b477b41dc9b8cf763b4e15d9ee49cac78780fb5d
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=3 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=970ead2d014b72acd6346fbc9beaaf6559423ddebee9e6a6ea485552f6581831
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=4 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=cf40f6b1a27f9698d673b33e8f28744dcb6c17098714b12876495306a0b38b3b
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=5 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=6c3d47aa722820886daffe5c0c9ba9aaf70a30e79c4a79ec77c07b23710e8af2
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=6 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=8876561cda716f96aeae509047661f2fb998d3927c3d120690856a8aff11a21b
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=7 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=7958c4d531cfd3e96998998c44f2d1f15f95c9cd81d49a55d12b01cb04dc786b
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=8 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=e45870817ef81af086a3e84190087eda241905f2eaa3320b71e5c838ff64d80e
+GOLDEN1 scenario=real-tri rank=0 stage=0 block=9 codec=lossy_product fv=5 scalar=4 amps=65536 plen=164 params=structural digest=a6e2ad608bd130098b996bc566c47d637483466ad0206b377292ca099ed5f5f1
+GOLDEN1 scenario=real-tri rank=0 stage=0 gain=1
+GOLDENSTATS scenario=alias-rss rank=0 aliases=47 native_calls=94
+GOLDENSTATS scenario=alias-tri rank=0 aliases=47 native_calls=94
+GOLDENSTATS scenario=generic-rss rank=0 aliases=0 native_calls=8
+GOLDENSTATS scenario=generic-tri rank=0 aliases=0 native_calls=8
+GOLDENSTATS scenario=real-rss rank=0 aliases=0 native_calls=16
+GOLDENSTATS scenario=real-tri rank=0 aliases=0 native_calls=16
+GOLDENTRIAL scenario=alias-rss rank=0 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=365
+GOLDENTRIAL scenario=alias-rss rank=0 stage=1 l2=0 angle=0 lognorm=0 exact=0 stored=410
+GOLDENTRIAL scenario=alias-rss rank=0 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=500
+GOLDENTRIAL scenario=alias-rss rank=0 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-rss rank=0 stage=4 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-rss rank=0 stage=5 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-rss rank=0 stage=6 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-rss rank=0 stage=7 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-tri rank=0 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=365
+GOLDENTRIAL scenario=alias-tri rank=0 stage=1 l2=0 angle=0 lognorm=0 exact=0 stored=410
+GOLDENTRIAL scenario=alias-tri rank=0 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=500
+GOLDENTRIAL scenario=alias-tri rank=0 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-tri rank=0 stage=4 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-tri rank=0 stage=5 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-tri rank=0 stage=6 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=alias-tri rank=0 stage=7 l2=0 angle=0 lognorm=0 exact=0 stored=680
+GOLDENTRIAL scenario=generic-rss rank=0 stage=0 l2=0.014023167831289624 angle=0.013997349137376301 lognorm=0.00022261528661707131 exact=0 stored=916
+GOLDENTRIAL scenario=generic-rss rank=0 stage=1 l2=0.02652107006809868 angle=0.013709792253964688 lognorm=0.00034513949087131924 exact=0 stored=764
+GOLDENTRIAL scenario=generic-tri rank=0 stage=0 l2=0.0069073182020408927 angle=0.0048475125180586264 lognorm=0.00022263866226783047 exact=0 stored=892
+GOLDENTRIAL scenario=generic-tri rank=0 stage=1 l2=0.011394679945675534 angle=0.0074284148377663289 lognorm=0.00034514905633817555 exact=0 stored=828
+GOLDENTRIAL scenario=real-rss rank=0 stage=0 l2=1.4404600631219291e-07 angle=1.4394918374026536e-07 lognorm=1.0561121921179937e-08 exact=0 stored=2944
+GOLDENTRIAL scenario=real-tri rank=0 stage=0 l2=1.4404600631219291e-07 angle=1.4394918374026536e-07 lognorm=1.0561121921179937e-08 exact=0 stored=2944

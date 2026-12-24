@@ -7,14 +7,18 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+
 #include <vector>
 
 #include "communication/exchange.hpp"
 #include "communication/loopback_exchange.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/memory_payload_port.hpp"
+#include "support/block_fixture.hpp"
 #include "state/compressed_state.hpp"
 
 namespace comm = compqsim::communication;
@@ -25,13 +29,16 @@ using comm::OutboundBlocks;
 
 namespace {
 
-cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = len / 8;
-  meta.payload_len = len;
-  return mem::make_block(id, meta, fill, len);
-}
+// ExchangeOperation 只能移动构造接管:移动赋值会绕过 abandon() 直接销毁
+// 旧 Impl(pending 语义状态机被跳过),故编译期禁止。
+static_assert(!std::is_move_assignable_v<comm::ExchangeOperation>,
+              "ExchangeOperation must not be move-assignable");
+static_assert(std::is_move_constructible_v<comm::ExchangeOperation>,
+              "ExchangeOperation must stay move-constructible");
+
+using compqsim::test::raw_block;
+
+compqsim::runtime::MemoryPayloadPort loopback_port;
 
 // 模拟一个 Stage 的输入交换形态:num_blocks 块按 owner=id%R 分片,
 // 每组 blocks_per_group 块,executor=group%R;owner 把组内自己持有的块
@@ -39,7 +46,7 @@ cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t le
 std::vector<std::vector<cf::CompressedBlock>> run_input_exchange(
     int R, std::uint64_t num_blocks, std::uint64_t blocks_per_group,
     std::uint64_t block_len) {
-  LoopbackNetwork net(R);
+  LoopbackNetwork net(R, {}, &loopback_port);
   // 发送意图持非拥有指针:块本体由本函数持有至 begin() 打包完成。
   std::vector<std::deque<cf::CompressedBlock>> storage(static_cast<std::size_t>(R));
   std::vector<std::vector<OutboundBlocks>> outbound(static_cast<std::size_t>(R));
@@ -124,6 +131,32 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
   }
 }
 
+TEST_CASE("loopback duplicate outbound dst entries are all delivered in order", "[loopback]") {
+  // 与生产交换同一契约:同一 dst 的多个发送条目全体投递、保持发送序。
+  LoopbackNetwork net(2, {}, &loopback_port);
+  std::deque<cf::CompressedBlock> store;
+  std::vector<OutboundBlocks> outbound0;
+  std::uint64_t next_id = 200;
+  for (const int n : {2, 1}) {
+    OutboundBlocks out;
+    out.dst = 1;
+    for (int i = 0; i < n; ++i) {
+      store.push_back(raw_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
+      out.blocks.push_back(&store.back());
+      ++next_id;
+    }
+    outbound0.push_back(std::move(out));
+  }
+  auto op0 = net.endpoint(0).begin(std::move(outbound0));
+  auto op1 = net.endpoint(1).begin({});
+  static_cast<void>(op0.complete());
+  const std::vector<cf::CompressedBlock> received = op1.complete();
+  REQUIRE(received.size() == 3);
+  for (std::size_t i = 0; i < received.size(); ++i) {
+    CHECK(received[i].id == 200 + i);
+  }
+}
+
 TEST_CASE("loopback sharding invariant: shards exactly partition the block space",
           "[loopback][state]") {
   // 归属公式(holder(b) = b mod R)由 distribution_tests 权威断言;本用例
@@ -151,8 +184,15 @@ TEST_CASE("loopback sharding invariant: shards exactly partition the block space
   }
 }
 
+TEST_CASE("ExchangeOperation::completed is a local no-wire operation", "[loopback][exchange]") {
+  comm::ExchangeOperation op = comm::ExchangeOperation::completed();
+  CHECK(op.poll());
+  CHECK(op.complete().empty());
+  CHECK_THROWS_AS(op.complete(), std::invalid_argument);
+}
+
 TEST_CASE("loopback detects protocol misuse", "[loopback]") {
-  LoopbackNetwork net(3);
+  LoopbackNetwork net(3, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(1, std::byte{1}, 32);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;
@@ -187,7 +227,7 @@ TEST_CASE("loopback detects protocol misuse", "[loopback]") {
 }
 
 TEST_CASE("loopback abandoned operation poisons its endpoint", "[loopback]") {
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   {
     auto op = net.endpoint(0).begin({});
     auto op1 = net.endpoint(1).begin({});
@@ -212,7 +252,7 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   struct JobAbortMarker : std::runtime_error {
     using std::runtime_error::runtime_error;
   };
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   bool hook_called = false;
   net.set_abort_hook([&hook_called] {
     hook_called = true;
@@ -220,38 +260,39 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   });
   net.set_fail_after_post(true);
 
-  auto op0 = net.endpoint(0).begin({});
+  std::optional<comm::ExchangeOperation> op0;
+  op0.emplace(net.endpoint(0).begin({}));
   auto op1 = net.endpoint(1).begin({});
-  REQUIRE_THROWS_AS(op0.complete(), JobAbortMarker);
+  REQUIRE_THROWS_AS(op0->complete(), JobAbortMarker);
   CHECK(hook_called);
   // op0 未完成也未进入可清理失败态;异常路径析构(毒化)是唯一后继。
-  op0 = comm::ExchangeOperation{};  // 丢弃 = 异常展开语义
+  op0.reset();  // 析构 = 异常展开语义(移动赋值已被编译期禁止)
   CHECK_THROWS_AS(net.endpoint(0).begin({}), std::runtime_error);
   // 对端 op1 已"贴出"等待消费:其 complete 仍可推进(锁步投递已完成)。
   CHECK(op1.complete().empty());
 }
 
-// 契约负例:消息超界检查与就绪协同失败仅契约构建。
+// 契约负例:重复块 id 的就绪协同失败仅契约构建(RCL1 目录严格递增)。
 #if COMPQSIM_CONTRACT_CHECKS
-TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopback]") {
-  comm::ExchangeConfig cfg;
-  cfg.message_bound = 100;  // 13+21+32=66 可过;13+21+256=290 不可
-  LoopbackNetwork net(3, cfg);
+TEST_CASE("loopback readiness fails collectively on duplicate block ids", "[loopback]") {
+  LoopbackNetwork net(3, {}, &loopback_port);
   auto op0 = net.endpoint(0).begin({});
   auto op1 = net.endpoint(1).begin({});
-  cf::CompressedBlock bad_block = raw_block(5, std::byte{5}, 256);
+  cf::CompressedBlock a = raw_block(5, std::byte{5}, 32);
+  cf::CompressedBlock b = raw_block(5, std::byte{6}, 32);
   std::vector<OutboundBlocks> bad;
   OutboundBlocks ob;
   ob.dst = 0;
-  ob.blocks.push_back(&bad_block);
+  ob.blocks.push_back(&a);
+  ob.blocks.push_back(&b);
   bad.push_back(std::move(ob));
   auto op2 = net.endpoint(2).begin(std::move(bad));
-  // 与 MPI 实现一致:本地失败延迟到就绪确认,全体端点在 complete 处
-  // 协同失败(可清理失败:槽位释放,交换器可复用 —— 锁步网络中"复用"
-  // = 各端点可开启并完成新一轮)。
+  // 与生产实现一致:本地失败延迟到就绪确认,全体端点在 complete 处
+  // 协同失败(可清理失败:槽位释放,交换器可复用)。
   CHECK_THROWS_AS(op2.complete(), std::runtime_error);
   CHECK_THROWS_AS(op0.complete(), std::runtime_error);
   CHECK_THROWS_AS(op1.complete(), std::runtime_error);
+  CHECK(net.unsubmitted() == 3);
   auto r0 = net.endpoint(0).begin({});
   auto r1 = net.endpoint(1).begin({});
   auto r2 = net.endpoint(2).begin({});
@@ -262,7 +303,7 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
 #endif  // COMPQSIM_CONTRACT_CHECKS
 
 TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]") {
-  LoopbackNetwork net(1);
+  LoopbackNetwork net(1, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(42, std::byte{0x5A}, 48);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;
@@ -275,11 +316,97 @@ TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]"
   CHECK(mem::block_payload_read(got[0])[0] == std::byte{0x5A});
 }
 
+TEST_CASE("loopback pure self edges bypass waves and arena capacity", "[loopback]") {
+  // 自边大于 arena:若计入波次需多波经 arena;与生产一致应直达且波次为 0。
+  comm::ExchangeConfig cfg;
+  cfg.arena_capacity = 256;
+  LoopbackNetwork net(3, cfg, &loopback_port);
+  std::deque<cf::CompressedBlock> storage(3);
+  std::vector<comm::ExchangeOperation> ops;
+  for (int r = 0; r < 3; ++r) {
+    storage[static_cast<std::size_t>(r)] =
+        raw_block(static_cast<std::uint64_t>(100 + r), static_cast<std::byte>(0x10 + r), 4096);
+    OutboundBlocks ob;
+    ob.dst = r;
+    ob.blocks.push_back(&storage[static_cast<std::size_t>(r)]);
+    ops.push_back(net.endpoint(r).begin({ob}));
+  }
+  for (int r = 0; r < 3; ++r) {
+    auto got = ops[static_cast<std::size_t>(r)].complete();
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].id == static_cast<std::uint64_t>(100 + r));
+    CHECK(got[0].meta.payload_len == 4096);
+    CHECK(mem::block_payload_read(got[0])[0] == static_cast<std::byte>(0x10 + r));
+    CHECK(mem::block_payload_read(got[0])[4095] == static_cast<std::byte>(0x10 + r));
+  }
+  CHECK(net.endpoint(0).waves_submitted() == 0);
+}
+
+TEST_CASE("loopback mixed self and remote edges deliver byte-exact", "[loopback]") {
+  comm::ExchangeConfig cfg;
+  cfg.arena_capacity = 256;
+  LoopbackNetwork net(2, cfg, &loopback_port);
+  cf::CompressedBlock self0 = raw_block(1, std::byte{0x11}, 4096);
+  cf::CompressedBlock remote01 = raw_block(2, std::byte{0x22}, 128);
+  cf::CompressedBlock remote10 = raw_block(3, std::byte{0x33}, 128);
+  OutboundBlocks out0;
+  out0.dst = 0;
+  out0.blocks = {&self0};
+  OutboundBlocks out0r;
+  out0r.dst = 1;
+  out0r.blocks = {&remote01};
+  OutboundBlocks out1;
+  out1.dst = 0;
+  out1.blocks = {&remote10};
+  auto op0 = net.endpoint(0).begin({out0, out0r});
+  auto op1 = net.endpoint(1).begin({out1});
+  auto got0 = op0.complete();
+  auto got1 = op1.complete();
+  REQUIRE(got0.size() == 2);
+  REQUIRE(got1.size() == 1);
+  // 自边(id 1,4KiB 0x11)与远端(id 3,128B 0x33)同达端点 0(源升序:1 先于 2?目录序按源)。
+  bool saw_self = false, saw_remote = false;
+  for (const auto& b : got0) {
+    if (b.id == 1) {
+      saw_self = true;
+      CHECK(b.meta.payload_len == 4096);
+      CHECK(mem::block_payload_read(b)[4095] == std::byte{0x11});
+    }
+    if (b.id == 3) {
+      saw_remote = true;
+      CHECK(b.meta.payload_len == 128);
+      CHECK(mem::block_payload_read(b)[0] == std::byte{0x33});
+    }
+  }
+  CHECK(saw_self);
+  CHECK(saw_remote);
+  CHECK(got1[0].id == 2);
+  CHECK(mem::block_payload_read(got1[0])[127] == std::byte{0x22});
+  CHECK(net.endpoint(0).waves_submitted() == 1);
+}
+
+TEST_CASE("loopback null outbound block is rejected without crashing", "[loopback]") {
+  LoopbackNetwork net(2, {}, &loopback_port);
+  OutboundBlocks ob;
+  ob.dst = 1;
+  ob.blocks = {nullptr};
+  // 协同失败:begin(或 complete,取决于构建契约档)抛错而非解引用空指针。
+  bool threw = false;
+  try {
+    auto op0 = net.endpoint(0).begin({ob});
+    auto op1 = net.endpoint(1).begin({});
+    (void)op0.complete();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 TEST_CASE("loopback begin snapshots payloads; caller storage is free after begin",
           "[loopback]") {
   // 与 MPI 实现同一快照契约(exchange_tests 的无 MPI 对应):begin()
   // 返回前完成打包,此后源块修改不影响传输内容。
-  LoopbackNetwork net(2);
+  LoopbackNetwork net(2, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(9, std::byte{0x9}, 32);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;

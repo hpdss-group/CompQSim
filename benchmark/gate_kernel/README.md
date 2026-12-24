@@ -9,7 +9,7 @@ ctest**）。
 ```bash
 LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib \
   ./build/dtk-hip-release/compqsim_gate_bench \
-    --reps 20 --exp all --out build/gate_bench_p1.csv   # A|B|D|all
+    --reps 20 --exp all --out build/gate_bench_p1.csv   # A|B|B2|D|G|all
 ```
 
 参数：`--reps`（≥5，默认 20）、`--exp`（默认 all）、`--n 8,12,...`（默认
@@ -35,6 +35,8 @@ LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib \
 |---|---|---|
 | A | 生产路径基线（`apply_gates` 真实路径，256×2）：门类 {H,RX,RZ,P,U3,X,CX,CZ,SWAP} × n{8..28} × 位置 {0,1,4,5,6,7,n−1} | production |
 | B | 两比特门索引策略：insert-zero（生产）vs 条件判断（本文件对照 kernel），覆盖控制位低位/高位、相邻/非相邻 | insert-zero / conditional |
+| B2 | 候选变体：H 条件对、P select、CZ select（本文件变体 kernel） | h-conditional / select |
+| G | PreparedGateGroup 路径：X/Scale/CX 组提交（生产 group 路径基线） | prepared-group |
 | C | 低位 wave/shuffle 候选：**仅当 A/B 显示低位(t<6)明确瓶颈差距时另行触发**，本程序不预置 | — |
 | C2 | 实验 C 的后续（bit0 病理定位与修复）：消融用独立 repro（本机 `build/opt-bit0/`：`repro_2q.hip`/`lx.hip`/`sweep.hip`/`vec3.hip` + hipprof PMC 产物），采纳后以实验 A 生产路径复测 | chunk/line/vec/grid/伙伴距离扫描 + lx（LDS 交换） |
 | D | 线程配置：代表性 kernel（X/P/CX）× 块 {128,256} × 每线程工作项 {1,2,4} × 位置 {0,n−1} | template |

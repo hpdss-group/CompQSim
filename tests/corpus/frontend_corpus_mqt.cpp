@@ -8,13 +8,10 @@
 // 设置后语料缺失或不完整则明确失败。生成入口 utils/mqt_corpus/generate.sh correctness。
 #include <catch2/catch_test_macros.hpp>
 
-#include <cmath>
+
 #include <complex>
-#include <cstdint>
-#include <cstdlib>
-#include <fstream>
+
 #include <map>
-#include <sstream>
 #include <string>
 #include <vector>
 

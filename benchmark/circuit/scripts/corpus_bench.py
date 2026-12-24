@@ -21,12 +21,8 @@ import subprocess
 import sys
 import time
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+from _bench_common import last_json_record, sha256_file
+
 
 def read_runner_record(out_json: Path, stdout_text: str) -> dict | None:
     """优先读 runner 落盘记录;否则从 stdout 提取(UCX 等可能污染 stdout,
@@ -37,16 +33,7 @@ def read_runner_record(out_json: Path, stdout_text: str) -> dict | None:
             return json.loads(lines[-1])
         except Exception:
             pass
-    for line in reversed(stdout_text.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                rec = json.loads(line)
-                if isinstance(rec, dict) and "run" in rec:
-                    return rec
-            except Exception:
-                continue
-    return None
+    return last_json_record(reversed(stdout_text.splitlines()), ("run",))
 
 def classify(rc: int, stderr_text: str, runner_record: dict | None,
              timed_out: bool) -> tuple:
@@ -79,9 +66,12 @@ def classify(rc: int, stderr_text: str, runner_record: dict | None,
     return "runtime_error", reason or f"mpirun exit {rc}"
 
 ROOT = Path(__file__).resolve().parents[3]
-PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
-CODEC = "pcodec"
+PROFILES = ("triangle-aos", "rss-aos")
+CODEC = "native"
+ARCHIVED_PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
+ARCHIVED_CODECS = ("pfpl_raw", "pcodec")
 GOOD_STATUSES = {"success", "accuracy_failed"}
+OUTCOME_RETURN_CODES = {"success": 0, "accuracy_failed": 3}
 
 
 def utc():
@@ -269,7 +259,7 @@ def benchmark_command(job, config, args, reference, output, meta):
     command.extend(args.mpirun_arg)
     command += [str(Path(args.runner).resolve()), "--qasm", job["absolute_qasm"],
                 "--meta", str(meta), "--fidelity-profile", config["id"], "--codec", CODEC,
-                "--abs-budget", repr(args.abs_budget), "--warmup", str(args.warmup),
+                "--fidelity-budget", repr(args.fidelity_budget), "--warmup", str(args.warmup),
                 "--repeats", str(args.repeats), "--verify", "ref-h",
                 "--state-format", "binary-fp64", "--state-file", str(reference),
                 "--label", f"{job['case']}.{config['id']}", "--out", str(output)]
@@ -284,16 +274,34 @@ def classify_outcome(rc, stderr, runner_record, timed_out):
     return classify(rc, stderr, runner_record, timed_out)
 
 
-def validate_config(record, config, args, plan):
+def runner_compression_config(args):
+    """读取 runner 探针的结构化输出;不经 mpirun,不启动 MPI/HIP 会话。"""
+    command = [str(Path(args.runner).resolve()), "--print-compression-config"]
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise ValueError(f"runner compression-config probe failed rc={proc.returncode}: "
+                         f"{proc.stderr.strip()[-500:]}")
+    description = last_json_record(reversed(proc.stdout.splitlines()), ("entries",))
+    if description is None:
+        raise ValueError("runner compression-config probe emitted no structured description")
+    if not description.get("ok"):
+        raise ValueError(f"runner compression configuration is invalid: "
+                         f"{description.get('error', '')}")
+    return description
+
+
+def validate_config(record, config, args, plan, compression_config=None):
     actual = record["config"]
-    expected = {"codec": CODEC, "fidelity_profile": config["id"], "abs_budget": args.abs_budget,
-                "fidelity_target": 1.0 - args.abs_budget,
+    if compression_config is not None and actual.get("compression_config") != compression_config:
+        raise ValueError("runner compression configuration differs from the frozen run identity "
+                         "(missing or changed effective compression switches)")
+    expected = {"codec": CODEC, "fidelity_profile": config["id"], "fidelity_budget": args.fidelity_budget,
+                "fidelity_target": 1.0 - args.fidelity_budget,
                 "fidelity_accumulation": "rss_empirical" if config["id"].startswith("rss-") else "triangle",
                 "fidelity_layout": "planar" if config["id"].endswith("-soa") else "interleaved",
                 "workspace_layout": "soa" if config["id"].endswith("-soa") else "aos",
                 "block_qubits": plan["block_qubits"], "group_qubits": plan["group_qubits"],
                 "requested_block_qubits": 0, "requested_group_qubits": 0,
-                "aggregate_blocks": 8, "aggregate_bytes": 4 << 20,
                 "device_memory_budget_mb": 0, "host_memory_budget_mb": 0,
                 "window_host_budget_mb": 0, "warmup": args.warmup, "repeats": args.repeats,
                 "queries": 0, "verify_mode": "ref-h", "fidelity_min": None, "norm_tol": None}
@@ -309,9 +317,13 @@ def extract_samples(record, expected_repeats, qubits, h_min, expected_stages=Non
     if len(reps) != expected_repeats:
         raise ValueError("runner did not emit all timed repeats")
     result = []
+    def is_number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     for index, rep in enumerate(reps):
         store, quality = rep["storage"], rep["verification"]
-        if quality.get("mode") != "ref-h" or not quality.get("ran") or not quality.get("evaluated"):
+        if (quality.get("mode") != "ref-h" or quality.get("ran") is not True
+                or quality.get("evaluated") is not True
+                or type(quality.get("passed")) is not bool):
             raise ValueError("complete H-only verification was not executed")
         # Runtime records the exact initial seed first, then one entry per
         # committed planner stage. The seed is not a post-gate stage.
@@ -319,12 +331,17 @@ def extract_samples(record, expected_repeats, qubits, h_min, expected_stages=Non
             raise ValueError("execution changed native planner stage count")
         raw, stored, payload = (store["raw_state_bytes"], store["serialized_state_bytes"],
                                 store["payload_bytes"])
+        if any(type(value) is not int for value in (raw, stored, payload)):
+            raise ValueError("non-integer FP32 final storage accounting")
         wall, h = rep["wall_ms"], quality["H"]
         if raw != 8 * (1 << qubits) or not (0 <= payload < stored):
             raise ValueError("invalid FP32 final storage accounting")
-        if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (wall, h)) or wall <= 0:
-            raise ValueError("nonfinite or nonpositive timing/quality value")
-        passed = bool(quality["passed"])
+        # Runner H = 1 - |overlap^2 - 1| is mathematically at most 1 and may
+        # be finite and negative for an unnormalised state; preserve that
+        # value (the threshold check below marks it accuracy_failed).
+        if not (is_number(wall) and is_number(h)) or wall <= 0 or h > 1.0:
+            raise ValueError("nonfinite, out-of-range or nonpositive timing/quality value")
+        passed = quality["passed"]
         if passed != (h >= h_min):
             raise ValueError("H-only result disagrees with declared quality threshold")
         result.append({"rep": index, "wall_ms": wall, "H": h, "quality_eligible": passed,
@@ -332,6 +349,120 @@ def extract_samples(record, expected_repeats, qubits, h_min, expected_stages=Non
                        "storage_fraction": stored / raw, "compression_ratio": raw / stored,
                        "storage": store})
     return result
+
+
+def validate_runner_samples(runner_record, job, config_id, plan, reference_sha256,
+                            repeats, fidelity_budget, warmup, compression_config):
+    """Validate a completed runner record and recompute its samples from the
+    raw reps. Shared by fresh runs, resume and independent summarization so
+    all three paths apply exactly the same checks: frozen runner config,
+    both source hashes, rep count, stage count and the H verdict."""
+    if runner_record is None:
+        raise ValueError("runner emitted no structured result")
+    validate_config(runner_record, {"id": config_id},
+                    argparse.Namespace(fidelity_budget=fidelity_budget,
+                                       warmup=warmup, repeats=repeats),
+                    plan, compression_config)
+    if runner_record["source"]["qasm_sha256"] != job["qasm_sha256"]:
+        raise ValueError("runner input hash mismatch")
+    if runner_record["source"]["reference_sha256"] != reference_sha256:
+        raise ValueError("runner reference hash mismatch")
+    samples = extract_samples(runner_record, repeats, job["qubits"],
+                              1.0 - fidelity_budget, expected_stages=plan["stages"])
+    derived = "success" if all(sample["quality_eligible"] for sample in samples) else "accuracy_failed"
+    if runner_record["run"]["status"] != derived:
+        raise ValueError(f"runner status {runner_record['run']['status']!r} "
+                         f"contradicts recomputed status {derived!r}")
+    return samples
+
+
+def validate_record(record, job, *, plan, reference_sha256, repeats, fidelity_budget,
+                    warmup, compression_config, expected_config_id=None, path=None):
+    """Validate one persisted native corpus record against its job, the frozen
+    manifest identity and the reference metadata.
+
+    Completed records (success/accuracy_failed) must carry a runner record
+    whose raw reps recompute exactly the cached outer samples and whose
+    derived status matches the outer status; any hash, stage-count, rep-count
+    or cache mismatch makes the record invalid (ValueError naming the path).
+    Other statuses are countable experiment failures: they must carry no
+    samples, but their runner payload (if any) is not re-litigated, so a
+    fatal/data_error record still summarizes as a failure instead of being
+    conflated with a corrupt completed record. Returns the validated
+    samples ([] for failures). The record file itself is never modified.
+    """
+    where = f"{path}: " if path else ""
+    try:
+        if record.get("schema") != "compqsim.corpus-point/2":
+            raise ValueError("unexpected corpus record schema")
+        if record.get("codec") != CODEC:
+            raise ValueError("record codec is not the native corpus codec")
+        if record.get("case") != job["case"]:
+            raise ValueError(f"record case {record.get('case')!r} != job case {job['case']!r}")
+        if "family" in job and record.get("family") != job["family"]:
+            raise ValueError(f"record family {record.get('family')!r} != job family {job['family']!r}")
+        config_id = record.get("config_id")
+        if config_id not in PROFILES:
+            raise ValueError(f"record config_id {config_id!r} is not a native profile")
+        if expected_config_id is not None and config_id != expected_config_id:
+            raise ValueError(f"record config_id {config_id!r} != expected {expected_config_id!r}")
+        if record.get("qasm_sha256") != job["qasm_sha256"]:
+            raise ValueError("record qasm hash differs from the selected job")
+        if record.get("reference_sha256") != reference_sha256:
+            raise ValueError("record reference hash differs from the reference metadata")
+        status = record["status"]
+        if status in GOOD_STATUSES:
+            expected_rc = OUTCOME_RETURN_CODES[status]
+            rc = record.get("rc")
+            if type(rc) is not int or rc != expected_rc:
+                raise ValueError(f"record status {status!r} requires return code "
+                                 f"{expected_rc}, got {rc!r}")
+            samples = validate_runner_samples(record.get("runner_record"), job, config_id,
+                                              plan, reference_sha256, repeats,
+                                              fidelity_budget, warmup, compression_config)
+            if json.dumps(record.get("samples"), sort_keys=True) != json.dumps(samples, sort_keys=True):
+                raise ValueError("cached samples differ from the raw runner reps")
+            derived = "success" if all(s["quality_eligible"] for s in samples) else "accuracy_failed"
+            if status != derived:
+                raise ValueError(f"record status {status!r} contradicts recomputed status {derived!r}")
+            return samples
+        if record.get("samples", []) != []:
+            raise ValueError("failed record must not carry samples")
+        return []
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError(f"{where}invalid record: missing or malformed field: {exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"{where}{exc}") from exc
+
+
+def load_run_manifest(results):
+    """Read the frozen run manifest from a results directory (None if absent)."""
+    path = Path(results) / "run_manifest.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: unreadable run manifest: {exc}") from exc
+    if not isinstance(data.get("identity"), dict):
+        raise ValueError(f"{path}: run manifest has no identity object")
+    return data
+
+
+def load_reference_metadata(case, results, reference_dir=None):
+    """Read one case's reference metadata (identity must already exist on disk;
+    summarization never regenerates references)."""
+    directory = Path(reference_dir) if reference_dir else Path(results) / "references"
+    path = directory / f"{case}.json"
+    if not path.exists():
+        raise ValueError(f"missing reference metadata for {case}")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: unreadable reference metadata: {exc}") from exc
+    if not data.get("sha256") or not isinstance(data.get("plan"), dict):
+        raise ValueError(f"{path}: reference metadata lacks sha256/plan")
+    return data
 
 
 def hierarchical_weights(jobs):
@@ -362,18 +493,54 @@ def summarize(args, jobs):
     by_case = {j["case"]: j for j in jobs}
     records, sample_rows, detail = [], [], []
     codecs = set()
+    seen_points = set()
+    manifest = load_run_manifest(root)
+    reference_cache = {}
     for path in sorted((root / "records").glob("*.json")):
         rec = json.loads(path.read_text())
         codec = rec.get("codec", "pfpl_raw")  # The original protocol fixed Raw implicitly.
-        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in PROFILES
-                or codec not in ("pfpl_raw", CODEC)):
+        profiles = PROFILES if codec == CODEC else ARCHIVED_PROFILES
+        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in profiles
+                or (codec != CODEC and codec not in ARCHIVED_CODECS)):
             raise ValueError("different corpus schema/profile/codec requires its matching archived summarizer")
         codecs.add(codec)
         if len(codecs) != 1:
             raise ValueError("mixed corpus codecs require separate result directories")
         rec["codec"] = codec
         if rec["case"] not in by_case:
-            raise ValueError("record outside selected corpus")
+            raise ValueError(f"{path}: record outside selected corpus")
+        point = (rec["case"], rec["config_id"])
+        if point in seen_points:
+            raise ValueError(f"{path}: duplicate record for (case, config_id)={point}")
+        seen_points.add(point)
+        if codec == CODEC:
+            # Native records are re-validated against the frozen manifest and
+            # the case's reference metadata (read-only; files are preserved).
+            # Archived codecs keep the legacy lightweight path above.
+            if manifest is None:
+                raise ValueError(f"{path}: native record without a run manifest in {root}")
+            identity = manifest["identity"]
+            try:
+                repeats = identity["repeats"]
+                fidelity_budget = identity["fidelity_budget"]
+                warmup = identity["warmup"]
+                compression_config = identity["compression_config"]
+            except KeyError as exc:
+                raise ValueError(f"{path}: run manifest identity lacks {exc}") from exc
+            if rec["case"] not in reference_cache:
+                try:
+                    reference_cache[rec["case"]] = load_reference_metadata(
+                        rec["case"], root, getattr(args, "reference_dir", None))
+                except ValueError as exc:
+                    raise ValueError(f"{path}: {exc}") from exc
+            ref_meta = reference_cache[rec["case"]]
+            validate_record(rec, by_case[rec["case"]], plan=ref_meta["plan"],
+                            reference_sha256=ref_meta["sha256"], repeats=repeats,
+                            fidelity_budget=fidelity_budget, warmup=warmup,
+                            compression_config=compression_config, path=path)
+        if codec != CODEC and any(key in rec for key in
+                                  ("runner_record", "qasm_sha256", "reference_sha256")):
+            raise ValueError(f"{path}: native record cannot be relabeled as archived codec")
         records.append(rec)
         row = {key: rec.get(key) for key in ("case", "family", "config_id", "codec",
                                             "status", "failure_reason", "qasm_sha256", "duration_s")}
@@ -402,15 +569,18 @@ def summarize(args, jobs):
     groups = defaultdict(list)
     for job in jobs:
         groups[(job["family"], job["view"], job["parameter_status"])].append(job)
+    summary_codec = next(iter(codecs), CODEC)
+    profiles = PROFILES if summary_codec == CODEC else ARCHIVED_PROFILES
+    expected = len(jobs)*len(profiles)
     summaries = []
     for key, members in sorted(groups.items()):
         cases = {j["case"] for j in members}
-        for config in configurations():
-            rows = [lookup[(c, config["id"])] for c in cases if (c, config["id"]) in lookup]
+        for profile in profiles:
+            rows = [lookup[(c, profile)] for c in cases if (c, profile) in lookup]
             measured = [r for r in rows if "storage_fraction_mean" in r]
             eligible = [r for r in measured if r["quality_eligible"]]
             summary = {"family": key[0], "view": key[1], "parameter_status": key[2],
-                       "config_id": config["id"], "expected": len(members),
+                       "config_id": profile, "expected": len(members),
                        "recorded": len(rows), "measured": len(measured), "quality_eligible": len(eligible),
                        "missing": len(members)-len(rows),
                        "statuses": dict(Counter(r["status"] for r in rows)),
@@ -418,7 +588,7 @@ def summarize(args, jobs):
                        "eligible_only": aggregate(eligible, by_case)}
             summaries.append(summary)
     atomic_json(root / "summary.json", {"schema": "compqsim.corpus-summary/2",
-                "generated_utc": utc(), "codec": next(iter(codecs), CODEC), "expected_points": len(jobs)*len(PROFILES),
+                "generated_utc": utc(), "codec": summary_codec, "expected_points": expected,
                 "recorded_points": len(records), "statuses": dict(Counter(r["status"] for r in records)),
                 "groups": summaries})
     for name, rows in (("per-run.csv", sample_rows), ("per-circuit.csv", detail)):
@@ -427,28 +597,29 @@ def summarize(args, jobs):
             writer = csv.DictWriter(stream, columns)
             writer.writeheader()
             writer.writerows(rows)
-    print(json.dumps({"recorded": len(records), "expected": len(jobs)*len(PROFILES),
+    print(json.dumps({"recorded": len(records), "expected": expected,
                       "statuses": dict(Counter(r["status"] for r in records))}), flush=True)
 
 
 def freeze_manifest(args, selection, jobs):
     results = Path(args.results)
-    pipeline = os.environ.get("COMPQSIM_S3_PIPELINE", "1")
-    if pipeline not in ("0", "1"):
-        raise ValueError("COMPQSIM_S3_PIPELINE must be 0 or 1")
     identity = {"selection_sha256": sha256_file(args.selection),
                 "runner_sha256": sha256_file(args.runner),
                 "reference_exporter_sha256": sha256_file(args.reference_exporter),
                 "driver_sha256": sha256_file(__file__),
                 "native_planner_defaults": True, "final_state_only": True,
-                "codec": CODEC, "s3_pipeline": pipeline,
-                "warmup": args.warmup, "repeats": args.repeats, "abs_budget": args.abs_budget,
+                "codec": CODEC,
+                "compression_config": runner_compression_config(args),
+                "warmup": args.warmup, "repeats": args.repeats, "fidelity_budget": args.fidelity_budget,
                 "mpirun": str(Path(args.mpirun).resolve()), "mpirun_args": args.mpirun_arg,
                 "env": {k: os.environ.get(k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
                         "OMP_NUM_THREADS", "LD_LIBRARY_PATH", "HSA_FORCE_FINE_GRAIN_PCIE")}}
     path = results / "run_manifest.json"
     if path.exists():
         saved = json.loads(path.read_text())
+        if "compression_config" not in saved.get("identity", {}):
+            raise ValueError("saved run manifest has no compression configuration evidence; "
+                             "resume requires a new result directory")
         if saved["identity"] != identity:
             raise ValueError("run identity differs; resume requires identical binaries and protocol")
         return saved
@@ -465,7 +636,8 @@ def freeze_manifest(args, selection, jobs):
 
 
 def run_matrix(args, selection, all_jobs, selected):
-    freeze_manifest(args, selection, all_jobs)
+    manifest = freeze_manifest(args, selection, all_jobs)
+    compression_config = manifest["identity"]["compression_config"]
     results = Path(args.results)
     for job in selected:
         reference, ref_meta = ensure_reference(job, args)
@@ -482,6 +654,21 @@ def run_matrix(args, selection, all_jobs, selected):
                 existing = json.loads(record_path.read_text())
                 if existing["status"] not in GOOD_STATUSES:
                     raise RuntimeError(f"previous fatal result retained: {job_id}; investigate before proceeding")
+                # Re-validate the saved record against the frozen identity:
+                # historical records lack compression configuration evidence
+                # and must not be silently resumed into a new experiment.
+                try:
+                    validate_record(existing, job, plan=plan,
+                                    reference_sha256=ref_meta["sha256"],
+                                    repeats=args.repeats,
+                                    fidelity_budget=args.fidelity_budget,
+                                    warmup=args.warmup,
+                                    compression_config=compression_config,
+                                    expected_config_id=config["id"], path=record_path)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"previous result cannot be verified against the frozen identity: "
+                        f"{job_id}: {exc}; resume requires a new result directory") from exc
                 print(f"RESUME {job_id}", flush=True)
                 continue
             attempt = unique_attempt(results / "runs" / job_id)
@@ -494,25 +681,30 @@ def run_matrix(args, selection, all_jobs, selected):
             samples = []
             if status in GOOD_STATUSES:
                 try:
-                    if runner_record is None:
-                        raise ValueError("runner emitted no structured result")
-                    validate_config(runner_record, config, args, plan)
-                    if runner_record["source"]["qasm_sha256"] != job["qasm_sha256"]:
-                        raise ValueError("runner input hash mismatch")
-                    if runner_record["source"]["reference_sha256"] != ref_meta["sha256"]:
-                        raise ValueError("runner reference hash mismatch")
-                    samples = extract_samples(runner_record, args.repeats, job["qubits"], 1.0 - args.abs_budget,
-                                              expected_stages=plan["stages"])
+                    samples = validate_runner_samples(
+                        runner_record, job, config["id"], plan, ref_meta["sha256"],
+                        args.repeats, args.fidelity_budget, args.warmup, compression_config)
                     status = "success" if all(s["quality_eligible"] for s in samples) else "accuracy_failed"
                 except (KeyError, TypeError, ValueError) as exc:
                     status, reason = "data_error", str(exc)
             record = {"schema": "compqsim.corpus-point/2", "case": job["case"], "family": job["family"],
-                      "config_id": config["id"], "codec": CODEC, "abs_budget": args.abs_budget,
+                      "config_id": config["id"], "codec": CODEC, "fidelity_budget": args.fidelity_budget,
                       "qasm_sha256": job["qasm_sha256"], "reference_sha256": ref_meta["sha256"],
                       "status": status, "failure_reason": reason, "rc": rc, "duration_s": duration,
                       "command": command, "plan": plan, "samples": samples,
                       "runner_record": runner_record, "finished_utc": utc()}
+            try:
+                validate_record(record, job, plan=plan, reference_sha256=ref_meta["sha256"],
+                                repeats=args.repeats, fidelity_budget=args.fidelity_budget,
+                                warmup=args.warmup, compression_config=compression_config,
+                                expected_config_id=config["id"], path=record_path)
+            except (KeyError, TypeError, ValueError) as exc:
+                record["status"] = "data_error"
+                record["failure_reason"] = str(exc)
+                record["samples"] = []
             atomic_json(record_path, record)
+            status = record["status"]
+            reason = record["failure_reason"]
             print(f"DONE {job_id} {status} {duration:.3f}s", flush=True)
             if status not in GOOD_STATUSES:
                 summarize(args, all_jobs)
@@ -536,15 +728,15 @@ def main():
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--abs-budget", type=float, default=.001)
+    parser.add_argument("--fidelity-budget", type=float, default=.001)
     parser.add_argument("--mpirun", default="/opt/mpi/bin/mpirun")
     parser.add_argument("--mpirun-arg", action="append", default=[])
     args = parser.parse_args()
     if args.reference_workers < 1 or args.reference_workers > 8 or args.repeats < 1 or args.warmup < 0:
         parser.error("workers must be 1..8, repeats positive and warmup nonnegative")
-    if (not math.isfinite(args.abs_budget) or not 0 <= args.abs_budget < 1 or
-            (args.abs_budget > 0 and 1.0 - args.abs_budget == 1.0)):
-        parser.error("--abs-budget must be zero or a finite value in (0,1) with representable H<1")
+    if (not math.isfinite(args.fidelity_budget) or not 0 <= args.fidelity_budget < 1 or
+            (args.fidelity_budget > 0 and 1.0 - args.fidelity_budget == 1.0)):
+        parser.error("--fidelity-budget must be zero or a finite value in (0,1) with representable H<1")
     selection, jobs = selection_jobs(args.selection)
     selected = pilot_jobs(jobs) if args.pilot else jobs
     if args.only_case:

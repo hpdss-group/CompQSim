@@ -39,7 +39,6 @@ class DeviceAmplitudeBuffer {
   DeviceAmplitudeBuffer& operator=(const DeviceAmplitudeBuffer&) = delete;
 
   float2* data() const noexcept { return device_; }
-  std::size_t size() const noexcept { return num_amplitudes_; }
   std::size_t bytes() const noexcept { return num_amplitudes_ * sizeof(float2); }
 
   void upload(const std::complex<double>* host, hipStream_t stream) {

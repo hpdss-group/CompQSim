@@ -7,7 +7,7 @@
 | 目录 | 类别 | 状态 |
 |---|---|---|
 | `gate_kernel/` | 门 kernel（单门：索引策略/线程配置/位置与规模扫描、bit0 病理消融） | P1 已交付 |
-| `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含当前 `corpus_bench` 与历史 `sweep`/汇总驱动及 `configs/`） | P0 已交付 |
+| `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含 `corpus_bench.py` 与原生运行配置） | P0 已交付 |
 
 性能基准目标需要 HIP，电路端到端基准还需要 MPI。`compqsim_reference_export` 可在 CPU 构建中生成。基准程序不作为 CTest 测试注册。
 测量协议与选型规则见 `gate_kernel/README.md`（后续类别沿用同一协议：
@@ -19,14 +19,11 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
 - 语料生成（离线、一次性，钉版本入口）：`utils/mqt_corpus/generate.sh performance`
   → `corpus/mqtbench-performance/`（10 族 × 规模档，含 SHA-256 冻结
   manifest；与正确性金值档 `corpus/mqtbench/` 完全独立）。
-- 当前生产入口：单实例 `compqsim_circuit_bench`（固定 pcodec/fidelity profile，
-  直接命令可复现）与 `benchmark/circuit/scripts/corpus_bench.py`（当前 20q
-  四配置、仅末态队列）。
-- **历史入口（不适用于当前 runner）**：`sweep.py` / `summarize.py` 与
-  `configs/` 绑定 `develop@b9188d8` 的旧版基准程序，仍会传 `--mode` /
-  `--epsilon` 并读取旧字段；当前 runner 明确拒绝这些参数。不得与当前
-  构建混用，也不提供静默兼容；需要旧口径时使用对应版本构建。
-- 对照与计时协议、验证分层、JSONL schema、profiling 导出：见
+- 当前生产入口：单实例 `compqsim_circuit_bench`（固定 native/fidelity profile，
+  直接命令可复现）与 `benchmark/circuit/scripts/corpus_bench.py`（20q 四类电路、
+  两种保真度策略的末态队列）。
+- 复跑旧 sweep 及其配置时，使用 `develop@b9188d8` 的完整源码和对应 runner。
+- 对照与计时协议、验证分层和 JSONL 结果口径见
   `circuit/README.md`。
 - 结论口径：任何一个性能数字可追溯到同一份冻结电路、明确精度状态、
   真实资源预算与可复现命令；任何一个最大 qubit 结果带完整电路完成
@@ -35,7 +32,7 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
 ## blocked_sim 迁移(已完成,2026-10-15)
 
 旧 `blocked_sim/`(内置分层电路四组对照入口)已删除:四组对照在新
-runner 的表达、查询档覆盖与数值验证条件全部满足,等价性复核数据与
-语义差异说明留档于 `circuit/MIGRATION.md`。旧口径历史结果在各构建
+runner 的表达、查询档覆盖与数值验证条件全部满足(等价性复核见提交
+历史中旧入口删除时的记录)。旧口径历史结果在各构建
 目录的既有日志中,不与新口径混表;`docs/development.md` 中对其的历史
 测量记录按当时口径保留,不回溯改写。

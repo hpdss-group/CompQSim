@@ -12,7 +12,9 @@
 #include <utility>
 #include <vector>
 
-#include "backend/executor.hpp"
+#include "backend/gate_group.hpp"
+#include "planner/execution_plan.hpp"
+#include "support/reference_sim.hpp"
 
 namespace {
 
@@ -22,8 +24,7 @@ using compqsim::PreparedGate;
 using compqsim::check_apply_args;
 using compqsim::prepare_gates;
 using C = std::complex<double>;
-
-constexpr double kPi = 3.14159265358979323846;
+using compqsim::test::kRefPi;
 
 GateOp op(GateType type, std::vector<std::uint32_t> qubits,
           std::vector<double> params = {}) {
@@ -85,6 +86,35 @@ TEST_CASE("prepared gate fields carry qubits and masks", "[executor][prepare]") 
   CHECK(cx[0].mask1 == (std::uint64_t{1} << 1));
 }
 
+TEST_CASE("U3 exact real special angles", "[executor][prepare]") {
+  const float h = static_cast<float>(1.0 / std::sqrt(2.0));
+  for (double theta : {kRefPi / 2.0, kRefPi}) {
+    const auto gates = one(GateType::U3, 2, {1}, {theta, 0.0, kRefPi});
+    REQUIRE(gates.size() == 1);
+    const auto& g = gates.front();
+    CHECK(g.type == GateType::U3);
+    CHECK(g.mask0 == 2);
+    const bool x = theta == kRefPi;
+    CHECK(compqsim::coeff_matrix_re(g, 0, 0) == (x ? 0.0f : h));
+    CHECK(compqsim::coeff_matrix_re(g, 0, 1) == (x ? 1.0f : h));
+    CHECK(compqsim::coeff_matrix_re(g, 1, 0) == (x ? 1.0f : h));
+    CHECK(compqsim::coeff_matrix_re(g, 1, 1) == (x ? 0.0f : -h));
+    for (unsigned i = 0; i < 2; ++i)
+      for (unsigned j = 0; j < 2; ++j)
+        CHECK(compqsim::coeff_matrix_im(g, i, j) == 0.0f);
+
+    const auto near_theta = one(GateType::U3, 1, {0}, {std::nextafter(theta, 0.0), 0.0, kRefPi});
+    const auto near_lambda = one(GateType::U3, 1, {0}, {theta, 0.0, std::nextafter(kRefPi, 0.0)});
+    const auto near_phi = one(GateType::U3, 1, {0}, {theta, 1e-15, kRefPi});
+    REQUIRE(near_theta.size() == 1);
+    REQUIRE(near_lambda.size() == 1);
+    REQUIRE(near_phi.size() == 1);
+    CHECK(compqsim::coeff_matrix_im(near_theta[0], 0, 1) != 0.0f);
+    CHECK(compqsim::coeff_matrix_im(near_lambda[0], 0, 1) != 0.0f);
+    CHECK(compqsim::coeff_matrix_im(near_phi[0], 1, 0) != 0.0f);
+  }
+}
+
 TEST_CASE("prepared coefficients match gate formulas", "[executor][prepare]") {
   // U3：与 [[c, -e^{iλ}s], [e^{iφ}s, e^{i(φ+λ)}c]] 逐项一致。
   const double theta = 0.7;
@@ -136,11 +166,11 @@ TEST_CASE("prepared coefficients match gate formulas", "[executor][prepare]") {
   CHECK(compqsim::coeff_phase_re(sdg[0]) == 0.0);
   CHECK(compqsim::coeff_phase_im(sdg[0]) == -1.0);
   const std::vector<PreparedGate> t = one(GateType::T, 1, {0});
-  CHECK(compqsim::coeff_phase_re(t[0]) == static_cast<float>(std::polar(1.0, kPi / 4).real()));
-  CHECK(compqsim::coeff_phase_im(t[0]) == static_cast<float>(std::polar(1.0, kPi / 4).imag()));
+  CHECK(compqsim::coeff_phase_re(t[0]) == static_cast<float>(std::polar(1.0, kRefPi / 4).real()));
+  CHECK(compqsim::coeff_phase_im(t[0]) == static_cast<float>(std::polar(1.0, kRefPi / 4).imag()));
   const std::vector<PreparedGate> tdg = one(GateType::TDG, 1, {0});
-  CHECK(compqsim::coeff_phase_re(tdg[0]) == static_cast<float>(std::polar(1.0, -kPi / 4).real()));
-  CHECK(compqsim::coeff_phase_im(tdg[0]) == static_cast<float>(std::polar(1.0, -kPi / 4).imag()));
+  CHECK(compqsim::coeff_phase_re(tdg[0]) == static_cast<float>(std::polar(1.0, -kRefPi / 4).real()));
+  CHECK(compqsim::coeff_phase_im(tdg[0]) == static_cast<float>(std::polar(1.0, -kRefPi / 4).imag()));
   const std::vector<PreparedGate> p = one(GateType::P, 1, {0}, {0.6});
   CHECK(compqsim::coeff_phase_re(p[0]) == static_cast<float>(std::polar(1.0, 0.6).real()));
   CHECK(compqsim::coeff_phase_im(p[0]) == static_cast<float>(std::polar(1.0, 0.6).imag()));
@@ -218,7 +248,38 @@ TEST_CASE("check_apply_args rejects forged prepared gates", "[executor][apply]")
   bad.q1 = 3;
   bad.mask1 = std::uint64_t{1} << 3;
   CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
-  // 单比特门未用字段（q1/mask1 == 0）合法。
+  bad = h[0];
+  bad.type = static_cast<GateType>(255);
+  CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
+  bad = h[0];
+  bad.workspace_scale = true;
+  CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
   CHECK_NOTHROW(check_apply_args(amps, 8, h.data(), h.size()));
   CHECK_NOTHROW(check_apply_args(amps, 8, cx.data(), cx.size()));
+}
+
+TEST_CASE("outer selectors keep scales and gates in one ordered batch", "[executor][prepare]") {
+  using Kind = compqsim::OpEffect::Kind;
+  compqsim::Stage stage;
+  stage.ops.resize(3);
+  stage.ops[0].effects[0] = {Kind::Gate, op(GateType::I, {0})};
+  stage.ops[1].select_bits[0] = 3;
+  stage.ops[1].effects[1] = {Kind::Scale, {}, {0., -1.}};
+  stage.ops[2].select_bits[0] = 3;
+  stage.ops[2].select_bits[1] = 4;
+  stage.ops[2].effects[3] = {Kind::Gate, op(GateType::CX, {2, 0})};
+  const compqsim::BlockGroupIterator groups({5, 3}, {});
+  const compqsim::PreparedGateGroup prepared(stage, 3);
+  for (unsigned group = 0; group < 4; ++group) {
+    unsigned calls = 0;
+    prepared.submit(groups, group, [&](const PreparedGate* gates, std::size_t n, unsigned width) {
+      ++calls;
+      CHECK(width == 3);
+      REQUIRE(n == (group == 3 ? 2u : 1u));
+      CHECK(gates[0].workspace_scale);
+      CHECK(compqsim::coeff_phase_im(gates[0]) == -1.f);
+      if (n == 2) CHECK(gates[1].type == GateType::CX);
+    });
+    CHECK(calls == (group & 1u));
+  }
 }

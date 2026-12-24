@@ -7,20 +7,17 @@
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
 // mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
-//     --codec <name>              pfpl_raw|pfpl_xor|pcodec，默认pcodec
+//     --codec native             CompQSim 原生压缩，默认
 //     --fidelity-profile <p>       triangle-aos|triangle-soa|rss-aos|rss-soa
-//     --abs-budget <budget>       H=1-budget，默认.001；0使用精确回退
+//     --fidelity-budget <budget>       H=1-budget，默认.001；原生要求正预算；精确存储用 --codec raw
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
 //     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
 //     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
 // QASM 字节仅 rank0 读取并广播;每 rank 一行 [rank R] 摘要,root 打印
 // 结果摘要(范数/统计)。
 // 退出码:0 成功;2 输入/语法/不支持功能/参数错误;1 意外内部失败。
-#include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
-#include <limits>
 #include <stdexcept>
 #include <cstdlib>
 #include <exception>
@@ -29,7 +26,7 @@
 
 #include "backend/backend_info.hpp"
 #include "compqsim/circuit.hpp"
-#include "compqsim/circuit_validation.hpp"
+#include "core/cli_values.hpp"
 #include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/qasm.hpp"
@@ -51,14 +48,15 @@ void print_help() {
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
       "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
-      "                 [--codec <name>] [--abs-budget <e>] [--block-qubits <b>]\n"
+      "                 [--codec native] [--fidelity-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Profiles: triangle-aos, triangle-soa, rss-aos, rss-soa.\n"
-      "Defaults: triangle-aos, ABS/H budget0.001; H=1-budget.\n"
-      "Codecs: pfpl_raw, pfpl_xor, pcodec (default pcodec).\n"
-      "Budget0 requests the existing exact-fallback boundary.\n"
+      "Defaults: triangle-aos, fidelity budget 0.001; H=1-budget.\n"
+      "Codec: native (default).\n"
+      "SoA profiles use the planar working layout. The direct-budget path uses AoS.\n"
+      "Native requires a positive budget; use --codec raw for exact storage.\n"
       "Retired control/epsilon/RMS/proposal/predictor selectors fail.\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
@@ -104,7 +102,6 @@ bool run_sole_option(int argc, char** argv) {
 int run_qasm(const std::string& path, const std::string& action) {
   try {
     const compqsim::Circuit circuit = compqsim::load_qasm2(path);
-    compqsim::validate_circuit(circuit);
     std::printf("%s", compqsim::frontend::format_circuit_summary(circuit).c_str());
     std::printf("validation: OK\n");
     if (action == "--dump-circuit") {
@@ -125,67 +122,62 @@ int run_qasm(const std::string& path, const std::string& action) {
 
 
 double parse_number(const std::string& flag, const std::string& value) {
-  char* end = nullptr;
-  errno = 0;
-  const double parsed = std::strtod(value.c_str(), &end);
-  if (value.empty() || end != value.c_str() + value.size() || errno == ERANGE ||
-      !std::isfinite(parsed)) {
+  double parsed = 0.0;
+  if (!compqsim::cli_parse::try_parse_finite_number(value, parsed)) {
     throw std::invalid_argument("invalid finite number for " + flag + ": " + value);
   }
   return parsed;
 }
 
 std::size_t parse_size(const std::string& flag, const std::string& value) {
-  char* end = nullptr;
-  errno = 0;
-  const auto parsed = std::strtoull(value.c_str(), &end, 10);
-  if (value.empty() || value[0] == '-' || end != value.c_str() + value.size() ||
-      errno == ERANGE || parsed > std::numeric_limits<std::size_t>::max()) {
+  std::size_t parsed = 0;
+  if (!compqsim::cli_parse::try_parse_unsigned_as(value, parsed)) {
     throw std::invalid_argument("invalid unsigned integer for " + flag + ": " + value);
   }
-  return static_cast<std::size_t>(parsed);
+  return parsed;
 }
 
 compqsim::Options parse_simulate_options(int argc, char** argv) {
   compqsim::Options options;
   bool profile_set = false, budget_set = false, codec_set = false;
+  bool block_set = false, group_set = false, window_set = false;
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag == "--mode" || flag == "--error-control" ||
-        flag == "--hipsz-layout" || flag == "--abs-error-bound" || flag == "--eb" ||
-        flag == "--epsilon" || flag == "--rms-tolerance" || flag == "--fidelity-target" ||
-        flag == "--h-min" || flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
-        flag == "--fidelity-predictor" || flag == "--fidelity-abs-bound")
-      throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --abs-budget");
+    if (compqsim::cli_parse::is_retired_compression_option(flag) || flag == "--eb")
+      throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --fidelity-budget");
     if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
     const std::string value = argv[++i];
     if (flag == "--codec") {
       if (codec_set) throw std::invalid_argument("repeated --codec");
       codec_set = true;
-      if (value != "pfpl_raw" && value != "pfpl_xor" && value != "pcodec")
+      if (value != "native" && value != "raw")
         throw std::invalid_argument("unknown --codec: " + value);
       options.codec = value;
     } else if (flag == "--fidelity-profile") {
       if (profile_set) throw std::invalid_argument("repeated --fidelity-profile");
       profile_set = true;
-      if (value != "triangle-aos" && value != "triangle-soa" && value != "rss-aos" && value != "rss-soa")
+      if (!compqsim::cli_parse::fidelity_profile_from_name(
+              value, options.fidelity_strategy, options.fidelity_layout))
         throw std::invalid_argument("unknown --fidelity-profile: " + value);
-      options.fidelity_strategy = value.rfind("rss-", 0) == 0
-          ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
-      options.fidelity_layout = value.substr(value.size() - 3) == "soa"
-          ? compqsim::FidelityLayout::kPlanar : compqsim::FidelityLayout::kInterleaved;
-    } else if (flag == "--abs-budget") {
-      if (budget_set) throw std::invalid_argument("repeated --abs-budget");
+    } else if (flag == "--fidelity-budget") {
+      if (budget_set) throw std::invalid_argument("repeated --fidelity-budget");
       budget_set = true;
       options.fidelity_error_budget = parse_number(flag, value);
-    } else if (flag == "--block-qubits") options.block_qubits = parse_size(flag, value);
-    else if (flag == "--group-qubits") options.group_qubits = parse_size(flag, value);
-    else if (flag == "--window-host-budget-mb") options.window_host_budget_mb = parse_size(flag, value);
-    else throw std::invalid_argument("unknown simulate option '" + flag + "'");
+    } else if (flag == "--block-qubits") {
+      if (block_set) throw std::invalid_argument("repeated --block-qubits");
+      block_set = true;
+      options.block_qubits = parse_size(flag, value);
+    } else if (flag == "--group-qubits") {
+      if (group_set) throw std::invalid_argument("repeated --group-qubits");
+      group_set = true;
+      options.group_qubits = parse_size(flag, value);
+    } else if (flag == "--window-host-budget-mb") {
+      if (window_set) throw std::invalid_argument("repeated --window-host-budget-mb");
+      window_set = true;
+      options.window_host_budget_mb = parse_size(flag, value);
+    } else throw std::invalid_argument("unknown simulate option '" + flag + "'");
   }
   options.validate();
-  if (options.fidelity_error_budget > 0.0 && !(options.fidelity_target() < 1.0))
-    throw std::invalid_argument("positive --abs-budget must give representable H below1");
   return options;
 }
 
@@ -233,17 +225,16 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
     const std::string text = broadcast_qasm_text(path);
     const compqsim::Circuit circuit =
         compqsim::parse_qasm2(std::string_view(text), path);
-    compqsim::validate_circuit(circuit);
 
-    const bool soa = options.fidelity_layout == compqsim::FidelityLayout::kPlanar;
-    const char* profile = options.fidelity_strategy == compqsim::FidelityStrategy::kRss
-        ? (soa ? "rss-soa" : "rss-aos") : (soa ? "triangle-soa" : "triangle-aos");
+    const char* profile = compqsim::cli_parse::fidelity_profile_name(
+        options.fidelity_strategy, options.fidelity_layout);
     std::printf("[rank %d/%d] simulating %zu-qubit circuit (profile=%s codec=%s budget=%.17g b=%zu g=%zu)\n",
                 rank, size, circuit.num_qubits, profile, options.codec.c_str(), options.fidelity_error_budget,
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 
-    // Diagnostic only: all ranks retain the same collective query obligations.
+    // Diagnostic only(CLI 墙钟类计时,见 profile_clock.hpp 三分类):
+    // all ranks retain the same collective query obligations.
     const bool timing_dump = std::getenv("COMPQSIM_TIMING") != nullptr;
     const auto t_simulate0 = std::chrono::steady_clock::now();
     compqsim::SimulationResult result = compqsim::simulate(circuit, options);
@@ -298,10 +289,10 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
                   stats.codec_compress_ms, stats.codec_validation_ms, stats.codec_decode_ms,
                   stats.compression_trials.size());
       for (const auto& trial : stats.compression_trials) {
-        std::printf("compression_trial: stage=%zu attempt=%u accepted=%d exact=%d "
+        std::printf("compression_trial: stage=%zu exact=%d "
                     "raw_bytes=%llu stored_bytes=%llu relative_l2=%.9g "
                     "certificate_lower=%.12g certificate_upper=%.12g wall_ms=%.3f\n",
-                    trial.stage, trial.attempt, trial.accepted, trial.exact,
+                    trial.stage, trial.exact,
                     static_cast<unsigned long long>(trial.raw_bytes),
                     static_cast<unsigned long long>(trial.stored_bytes), trial.relative_l2,
                     trial.certificate_lower, trial.certificate_upper, trial.wall_ms);

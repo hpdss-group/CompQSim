@@ -1,0 +1,69 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include <cfloat>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+
+#include "full_chunk_encode.hpp"
+
+namespace compqsim::backend::hip::native_codec::bit_packets {
+using detail::byte;
+using detail::CS;
+using detail::TPB;
+
+constexpr unsigned kChunkScalars = CS / sizeof(float);
+constexpr unsigned kParameterBytes = 8u;
+constexpr unsigned kEscape = 1u << 23u;
+static_assert(CS == 16384 && TPB == 512);
+
+enum Kind : unsigned { native_block, raw_block, zero_block };
+
+struct Chunk {
+  unsigned length, offset;
+};
+
+struct Block {
+  unsigned stored;
+  Kind kind;
+};
+
+inline void check(hipError_t error) {
+  if (error != hipSuccess) throw std::runtime_error(hipGetErrorString(error));
+}
+
+template <class T> struct Device {
+  T* data = nullptr;
+  explicit Device(std::size_t count) {
+    if (count) check(hipMalloc(reinterpret_cast<void**>(&data), count * sizeof(T)));
+  }
+  ~Device() { if (data) (void)hipFree(data); }
+  Device(const Device&) = delete;
+  Device& operator=(const Device&) = delete;
+};
+
+// Dense blocks omit the exact-zero tag. Escapes keep their original FP32 bits.
+__device__ inline unsigned stored_label(unsigned word, bool dense) {
+  return word - unsigned(dense && word < kEscape);
+}
+
+// Encode straight into the quoted range. A Raw chunk invalidates the
+// entire Real candidate and never needs a copy of the original plane.
+__device__ __forceinline__ bool pack_chunk_body(const unsigned* symbols, bool dense,
+    byte* packet, unsigned length, unsigned long long* work) {
+  auto* in = reinterpret_cast<byte*>(work);
+  auto* staged = reinterpret_cast<unsigned*>(in);
+  for (unsigned i = threadIdx.x; i < kChunkScalars; i += TPB)
+    staged[i] = stored_label(symbols[i], dense);
+  __syncthreads();
+  int bytes = CS;
+  const bool packed = detail::full_chunk::pack<true>(in, bytes);
+  __syncthreads();
+  if (!packed || unsigned(bytes) != length) return false;
+  for (unsigned i = threadIdx.x; i < length; i += TPB) packet[i] = in[i];
+  return true;
+}
+
+}  // namespace compqsim::backend::hip::native_codec::bit_packets

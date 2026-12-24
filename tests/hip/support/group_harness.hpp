@@ -6,10 +6,10 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "compression/block_format.hpp"
 #include "compqsim/options.hpp"
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
@@ -32,14 +32,15 @@ inline std::vector<const compqsim::compression::CompressedBlock*> group_inputs(
 
 // 构造组 g 的 GroupOperation 并轮询推进至完成,返回其输出块。
 inline std::vector<compqsim::compression::CompressedBlock> run_group_to_completion(
-    const compqsim::Stage& stage, const compqsim::StagePreparation& prep,
+    const compqsim::PreparedGateGroup& prep,
     const compqsim::BlockGroupIterator& it, std::uint64_t g,
     const compqsim::Options& options, compqsim::ExecutionContext& context,
     const compqsim::CompressedState& state) {
-  compqsim::GroupOperation op(stage, prep, it, g, options, context,
-                              group_inputs(state, it, g), {});
+  compqsim::GroupOperation op(prep, it, g, options, context,
+                              group_inputs(state, it, g), false);
   while (!op.advance()) {
   }
+  op.end_group();
   return op.take_outputs();
 }
 

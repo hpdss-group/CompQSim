@@ -7,7 +7,7 @@
 
 #include <complex>
 #include <cstddef>
-#include <cstdint>
+
 #include <vector>
 
 #include <hip/hip_runtime.h>
@@ -16,10 +16,10 @@
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/result.hpp"
-#include "compqsim/simulator.hpp"
 #include "backend/executor.hpp"
-#include "backend/hip/executor.hpp"
+#include "backend/hip/gate/executor.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
+#include "hip/support/hip_context.hpp"
 
 namespace compqsim::test {
 
@@ -31,17 +31,15 @@ inline std::vector<std::complex<double>> dense_hip(const Circuit& circuit) {
   std::vector<C> initial(dim, C(0.0, 0.0));
   initial[0] = C(1.0, 0.0);
   const auto prepared = prepare_gates(circuit.ops, circuit.num_qubits);
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  HipContext context;
   DeviceAmplitudeBuffer buffer(dim);
-  buffer.upload(initial.data(), stream);
-  backend::hip::apply_gates(buffer.data(), dim, prepared.data(), prepared.size(), stream);
-  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
+  buffer.upload(initial.data(), context.stream());
+  backend::hip::apply_gates(buffer.data(), dim, prepared.data(), prepared.size(),
+                            context.stream());
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
   std::vector<C> got(dim);
-  buffer.download(got.data(), stream);
-  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
-  REQUIRE(hipStreamDestroy(stream) == hipSuccess);
+  buffer.download(got.data(), context.stream());
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
   return got;
 }
 

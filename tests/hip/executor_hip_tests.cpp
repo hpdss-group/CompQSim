@@ -28,7 +28,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/executor.hpp"
-#include "backend/hip/executor.hpp"
+#include "backend/hip/gate/executor.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "support/amplitude_checks.hpp"
@@ -41,10 +41,10 @@ using compqsim::PreparedGate;
 using compqsim::prepare_gates;
 using compqsim::test::DeviceAmplitudeBuffer;
 using compqsim::test::HipContext;
+using compqsim::test::kRefPi;
 using C = std::complex<double>;
 
 constexpr std::uint64_t kSeed = 0x5eed1234u;
-constexpr double kPi = 3.14159265358979323846;  // -std=c++17 严格模式下自带常量
 
 std::vector<C> random_state(std::size_t dim, std::mt19937_64& rng) {
   std::normal_distribution<double> dist(0.0, 1.0);
@@ -295,6 +295,93 @@ TEST_CASE("hip_executor_bit_pattern_permutations", "[hip][executor]") {
                                  make_op(GateType::CX, {3, 0}, {0, 0, 0}),
                                  make_op(GateType::SWAP, {7, 2}, {0, 0, 0}),
                                  make_op(GateType::X, {4}, {0, 0, 0})});
+}
+
+TEST_CASE("hip_executor_long_cx_runs fuse from the first gate", "[hip][executor]") {
+  // A pure-permutation run longer than the phase lookahead (128) must
+  // still fuse from its first gate in bounded segments: no gate may fall
+  // back to single execution while the remaining run is still long.
+  // Byte-exactness against the direct-index expectation pins semantics.
+  HipContext ctx;
+  std::mt19937_64 rng(kSeed + 21);
+  const std::uint32_t n = 4;
+  const std::size_t dim = std::size_t{1} << n;
+  DeviceAmplitudeBuffer buffer(dim);
+  const std::vector<C> initial = random_state(dim, rng);
+  const auto run_counted = [&](std::size_t gates) {
+    std::vector<compqsim::GateOp> ops;
+    const GateType pattern[3] = {GateType::CX, GateType::CX, GateType::CX};
+    const std::uint32_t pattern_q[3][2] = {{0, 1}, {1, 0}, {0, 1}};
+    for (std::size_t i = 0; i < gates; ++i)
+      ops.push_back(make_op(pattern[i % 3], {pattern_q[i % 3][0], pattern_q[i % 3][1]},
+                            {0, 0, 0}));
+    buffer.upload(initial.data(), ctx.stream());
+    const std::vector<PreparedGate> prepared = prepare_gates(ops, n);
+    compqsim::backend::hip::GatePlanHitCounters hits{};
+    compqsim::backend::hip::apply_gates(buffer.data(), dim, prepared.data(), prepared.size(),
+                                        ctx.stream(), &hits);
+    REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
+    std::vector<C> got(dim);
+    buffer.download(got.data(), ctx.stream());
+    REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
+    const std::vector<C> want = permute_expectation(fp32_storage_values(initial), ops);
+    for (std::size_t i = 0; i < dim; ++i) {
+      if (std::memcmp(&got[i], &want[i], sizeof(C)) != 0) {
+        CAPTURE(gates, i);
+        FAIL("long CX run differs from direct-index expectation at byte level");
+      }
+    }
+    return std::pair{hits[compqsim::backend::hip::kHitSingle].load(),
+                     hits[compqsim::backend::hip::kHitPermutation].load()};
+  };
+  // Segment tails may leave a couple of gates unfused when the leftover
+  // prefix is not representable; the defect signature is hundreds of
+  // single executions while the remaining run is still long.
+  const auto control = run_counted(128);
+  CHECK(control.first <= 2);
+  CHECK(control.second >= 1);
+  const auto long_run = run_counted(512);
+  CHECK(long_run.first <= 16);
+  CHECK(long_run.second >= 2);
+
+  // X(q0)^n followed by Z(q1): the phase matcher cannot close a diagonal
+  // prefix over the lookahead (the Z term's row never becomes even while
+  // X flips accumulate), so after it declines the permutation prefix must
+  // fuse immediately instead of leaving the last lookahead-worth of X
+  // gates (plus Z) to single execution. Only the Z (and at most a
+  // sub-minimum tail) may execute singly.
+  const auto run_x_z = [&](std::size_t xs) {
+    std::vector<compqsim::GateOp> ops;
+    for (std::size_t i = 0; i < xs; ++i) ops.push_back(make_op(GateType::X, {0}, {0, 0, 0}));
+    ops.push_back(make_op(GateType::Z, {1}, {0, 0, 0}));
+    buffer.upload(initial.data(), ctx.stream());
+    const std::vector<PreparedGate> prepared = prepare_gates(ops, n);
+    compqsim::backend::hip::GatePlanHitCounters hits{};
+    compqsim::backend::hip::apply_gates(buffer.data(), dim, prepared.data(), prepared.size(),
+                                        ctx.stream(), &hits);
+    REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
+    std::vector<C> got(dim);
+    buffer.download(got.data(), ctx.stream());
+    REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
+    const auto stored = fp32_storage_values(initial);
+    for (std::size_t i = 0; i < dim; ++i) {
+      C want = stored[i ^ (xs & 1u)];
+      if (i & 2u) want = {-want.real(), -want.imag()};
+      if (std::memcmp(&got[i], &want, sizeof(C)) != 0) {
+        CAPTURE(xs, i);
+        FAIL("X^n+Z differs from direct-index expectation at byte level");
+      }
+    }
+    return std::pair{hits[compqsim::backend::hip::kHitSingle].load(),
+                     hits[compqsim::backend::hip::kHitPermutation].load()};
+  };
+  for (const std::size_t xs : {std::size_t{127}, std::size_t{128}, std::size_t{129},
+                               std::size_t{256}, std::size_t{512}}) {
+    CAPTURE(xs);
+    const auto hits = run_x_z(xs);
+    CHECK(hits.first <= 2);
+    CHECK(hits.second >= 1);
+  }
 }
 
 TEST_CASE("hip_executor_basis_states_exact", "[hip][executor]") {
@@ -575,7 +662,7 @@ TEST_CASE("hip_executor_long_circuit_tolerance", "[hip][executor]") {
   std::mt19937_64 rng(kSeed + 60);
   std::uniform_int_distribution<int> kind(0, 16);
   std::uniform_int_distribution<std::uint32_t> qubit(0, n - 1);
-  std::uniform_real_distribution<double> angle(-2 * kPi, 2 * kPi);
+  std::uniform_real_distribution<double> angle(-2 * kRefPi, 2 * kRefPi);
 
   const std::vector<C> initial = random_state(dim, rng);
   double norm2_before = 0.0;

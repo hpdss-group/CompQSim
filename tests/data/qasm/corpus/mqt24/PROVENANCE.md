@@ -2,8 +2,7 @@
 
 - 生成入口: utils/mqt_corpus/generate.sh correctness（本目录为其自动发布产物，勿手改）
 - 依赖: mqt.bench==2.3.0, qiskit==2.5.2, SEED=20261008
-- 作用: dist 端到端与冻结基线的 24q 规模档；无参考态向量（文本金值
-  不可行），数值验证走 tests/data/baseline/ 冻结基线只读复核。
+- 作用: dist 端到端回归的 24q 规模档；无参考态向量（文本金值不可行）。
 - 完整语料（含 ≤8q 金值档）在 corpus/mqtbench/（本地生成、不入库）。
 
 - ghz_24q.meta: sha256=6667076431c7828f9f3f342d27ac642ad1cb89dfc4a26525cb7e8b3ff1c3c5bb

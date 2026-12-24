@@ -10,8 +10,6 @@
 namespace compqsim::frontend {
 namespace {
 
-constexpr unsigned kGateTypeCount = 17;
-
 std::string format_double(double value) {
   char buffer[64];
   std::snprintf(buffer, sizeof(buffer), "%.17g", value);
@@ -38,15 +36,15 @@ std::string format_circuit_summary(const Circuit& circuit) {
   out += "global_phase: " + format_double(circuit.global_phase) + "\n";
   out += "ops: " + std::to_string(circuit.ops.size()) + "\n";
   std::string gates_line;
-  for (unsigned value = 0; value < kGateTypeCount; ++value) {
+  std::size_t counts[static_cast<unsigned>(GateType::U3) + 1] = {};
+  for (const GateOp& op : circuit.ops) {
+    (void)gate_spec(op.type);  // 非法枚举值在此抛错(与 detail 转储一致)
+    ++counts[static_cast<unsigned>(op.type)];
+  }
+  for (unsigned value = 0; value <= static_cast<unsigned>(GateType::U3); ++value) {
     const GateType type = static_cast<GateType>(value);
     const GateSpec& spec = gate_spec(type);
-    std::size_t count = 0;
-    for (const GateOp& op : circuit.ops) {
-      if (op.type == type) {
-        ++count;
-      }
-    }
+    const std::size_t count = counts[value];
     if (count > 0) {
       gates_line += " ";
       gates_line += spec.name;

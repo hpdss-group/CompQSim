@@ -1,0 +1,152 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include "compression/error_control.hpp"
+#include "compression/numeric_bound.hpp"
+
+namespace compqsim::compression::unified_window {
+
+// The guarded legacy-credit ledger is the only production accounting mode;
+// there are no alternative modes to select.
+
+struct Moments {
+  long double n=0., q=0., error=0.;
+  bool valid=true;
+
+  void add(const QualityMoments& m) {
+    n+=m.n;
+    q+=m.o;
+    error+=m.e;
+    valid=valid && !m.nonfinite && m.n>=0. && m.o>=0. && m.e>=0.;
+  }
+};
+
+
+inline long double down(long double value) {
+  return std::nextafter(value,-std::numeric_limits<long double>::infinity());
+}
+inline long double up(long double value) {
+  return std::nextafter(value,std::numeric_limits<long double>::infinity());
+}
+
+// Binary32 inputs converted to binary64, with no loss of subnormals.
+// A 16-qubit block has 2^17 real terms. Even a serial positive sum,
+// subtraction/squaring and a 4096-block host sum fit below gamma_(2^17+4104).
+// 2^-35 exceeds that bound and covers each measured nonnegative moment.
+static_assert(std::numeric_limits<double>::is_iec559 &&
+              std::numeric_limits<long double>::digits>=53);
+inline long double moment_lower(long double value, long double pad) {
+  return value==0.L ? 0.L : down(value/(1.L+pad));
+}
+inline long double moment_upper(long double value, long double pad) {
+  return value==0.L ? 0.L : up(value/(1.L-pad));
+}
+
+inline long double guarded_add(long double a,long double b) {
+  if (a==0.L) return b;
+  if (b==0.L) return a;
+  return down(a+b);
+}
+
+inline bool guarded_valid(const Moments& m) {
+  return m.valid && std::isfinite(m.n) && std::isfinite(m.q) &&
+      std::isfinite(m.error) && m.n>=0.L && m.q>=0.L && m.error>=0.L;
+}
+
+inline bool guarded_norm(const Moments& m,long double lo,long double hi,
+                          const NumericBound& bound) {
+  if (!guarded_valid(m) || !(lo>0.L && lo<=1.L && hi>=1.L && std::isfinite(hi))) return false;
+  // E is a positive reduction with no underflow in the stated domain.
+  if (m.error==0.L && m.n==m.q) return true;
+  return m.n>0.L && m.q>0.L &&
+      moment_lower(m.q,bound.energy_pad)>=up(lo*moment_upper(m.n,bound.energy_pad)) &&
+      moment_upper(m.q,bound.energy_pad)<=down(hi*moment_lower(m.n,bound.energy_pad));
+}
+
+inline long double guarded_credit(const Moments& m,long double direction,long double slope,
+                                  const NumericBound& bound) {
+  if (!guarded_valid(m) || !(direction>=0.L && slope>direction && std::isfinite(slope)))
+    return -std::numeric_limits<long double>::infinity();
+  if (m.error==0.L && m.n==m.q)
+    return m.n==0.L || direction==0.L ? 0.L : down(direction*moment_lower(m.n,bound.energy_pad));
+  const auto target=up(slope-direction);
+  const auto provided=down(slope*moment_lower(m.q,bound.energy_pad));
+  const auto required=up(up(target*moment_upper(m.n,bound.energy_pad))+
+                         moment_upper(m.error,bound.energy_pad));
+  return down(provided-required);
+}
+
+inline bool guarded_accepts(const Moments& m,long double direction,long double slope,
+                            long double lo,long double hi,long double incoming,
+                            const NumericBound& bound) {
+  return std::isfinite(incoming) && incoming>=0.L && guarded_norm(m,lo,hi,bound) &&
+      guarded_add(incoming,guarded_credit(m,direction,slope,bound))>=0.L;
+}
+
+
+inline constexpr long double stage_gain_ratio_pad=0x1p-21L;
+inline constexpr long double stage_gain_sine_pad=0x1p-22L;
+
+inline long double stage_gain_target(long double hi) {
+  // Use only part of the original norm room. Leave multiplication headroom
+  // even if the window offer has very little positive room left.
+  return down(std::min(1.L+(hi-1.L)*.5L,hi/(1.L+stage_gain_ratio_pad)));
+}
+
+inline long double stage_gain_residual_cap(long double direction,long double slope,long double hi) {
+  const auto target=up(slope-direction);
+  const auto lower=down(stage_gain_target(hi)*(1.L-stage_gain_ratio_pad));
+  return std::max(0.L,down(down(slope-up(target/lower))-stage_gain_sine_pad));
+}
+
+inline long double guarded_stage_gain_cap(long double direction,long double slope,long double hi) {
+  if (!(direction>=0.L && slope>direction && std::isfinite(slope) &&
+        hi>=1.L && std::isfinite(hi)))
+    return -std::numeric_limits<long double>::infinity();
+  return stage_gain_residual_cap(direction,slope,hi);
+}
+
+inline long double guarded_proposal_credit(const Moments& m,long double stage_gain_cap,
+                                           const NumericBound& bound) {
+  if (!guarded_valid(m) || !(stage_gain_cap>=0.L))
+    return -std::numeric_limits<long double>::infinity();
+  if (m.error==0.L && !m.n) return 0.L;
+  const auto allowance=down(stage_gain_cap*moment_lower(m.n,bound.energy_pad));
+  return (m.error==0.L && allowance<=0.L) ? 0.L
+      : down(allowance-moment_upper(m.error,bound.energy_pad));
+}
+
+struct GuardedCreditUpdate {
+  long double earned=0.L;
+  long double balance=0.L;
+};
+
+inline bool guarded_proposal_accepts(const Moments& m,long double incoming,
+                                     long double stage_gain_cap,GuardedCreditUpdate* update,
+                                     const NumericBound& bound) {
+  if (!std::isfinite(incoming) || incoming<0.L) return false;
+  const auto earned=guarded_proposal_credit(m,stage_gain_cap,bound);
+  const auto balance=guarded_add(incoming,earned);
+  if (!(balance>=0.L)) return false;
+  if (update) *update={earned,balance};
+  return true;
+}
+
+// Taylor remainders for |x|<=1/2. exp tail after degree four is at
+// most exp(1/2)*|x|^5/120 < |x|^5/60.
+inline long double exp_polynomial(long double x) {
+  return 1.L+x*(1.L+x*(.5L+x*(1.L/6.L+x/24.L)));
+}
+inline long double exp_tail(long double x) {
+  const auto a=std::abs(x);
+  return a*a*a*a*a/60.L;
+}
+
+inline long double allowance(long double direction, long double n, long double available_credit) {
+  return direction*n+std::max(0.L, available_credit);
+}
+
+}  // namespace compqsim::compression::unified_window

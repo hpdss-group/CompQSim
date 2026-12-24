@@ -4,14 +4,46 @@
 
 | 当前契约 | 入口 |
 | --- | --- |
-| H 预算、两种控制策略、重试与精确回退、增益和无效候选恢复 | compqsim_tests |
-| FP32 SoA 门与缓冲边界、原生包往返及错误、codec 替换保留 encoded-input 所有权 | hip_executor_kernel |
-| 双工作集拒绝重放、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
+| H 预算、两种控制策略、精确回退（含证书包络不可构造时的精确阶段）、增益与阶段接受/拒绝判定 | compqsim_tests |
+| FP32 SoA 门与缓冲边界 | hip_executor_kernel |
+| 组质量绑定与结算、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
+| 多节点执行（拓扑块/交错映射、np16 数值矩阵、通信隔离/借用会话、RCCL 故障、GHZ/别名跨节点解析与存储闭合） | `multinode_*` ctest 腿（`COMPQSIM_MULTINODE_HOSTS` 注入端点，未配置时 SKIP）与 `scripts/run_dist_multinode.sh` 完整验收矩阵 |
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
+| AoS-only v5 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `rccl_directory_tests`、`bulk_wave_plan_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*`、`rccl_exchange_np*` |
+| 数值界与阶段 `Bmax` 矩阵、20/30/40 MiB 内存单调性 | `numeric_bound_tests`、`memory_device_tests` |
+| 启动失败全体一致可达 + 会话复用、Raw/Native 混用、预算/准入参与不一致 | `dist_exec_np2` 的 startup 负例、`collective_probe_tests` |
+| 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
+| 电路先验 Product 传播（17 门/随机电路 FP64 核对）与单项拟合/有损准入/残差直测、驻留模板异步重载 | `product_prior_tests`、`hip_codec_operators`（structure/product 用例）、`dist_exec_np*` 的 phase 电路用例 |
+| >28q 解析参考（GHZ/Clifford 与均匀态） | `dist_exec_np1` 的 30q analytic 用例 |
+| 同卡配对 Alias（任意块宽/布局，np1/2/4，精确复用+解码后 GPU 实测+整组信用、全局表与远程 owner 退休/复用）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例、`orbit_alias_trial` 设备用例 |
+| 20q 多卡验收流程（synth b16/g18、np1/2/4、两种策略、30 次） | `benchmark/circuit/scripts/multicard_acceptance.py` |
+| 逐 stage 逐块包字节/codec/参数/增益的字节级回归（黄金基线，确定性 dither 重放） | `dist_golden_np1` / `dist_golden_np2`（extended）、`tests/data/golden/` |
 
-冻结基线资产与工具按原版保留，配套使用 develop@b9188d8 的构建。
+## 多卡压缩分支（feat/multicard-compression）
+
+- 风险→测试：AoS-only v5/子包目录 → `tests/unit/wire_format_tests.cpp` 的
+  b>16 目录/边界拒绝与 `tests/hip/planar_codec_tests.cpp` 的 b<16、SoA、
+  b>16 多子包往返；几何能力矩阵与启动拒绝 → `dist_exec_np2` startup 负例；
+  数值界/阶段上界 → `tests/unit/numeric_bound_tests.cpp`（含 >25,000 组合）；
+  设备内存估算一致性/单调性 → `tests/hip/memory_device_tests.cpp`；
+  范数分解 → `simulate_public_tests.cpp` norm-audit；同卡配对 Alias 查询 →
+  `dist_exec_tests.cpp` alias 用例；20q 验收 → 脚本产物。
+- 说明：跨组 Alias 由 StageSchedule 分块访问序同卡配对执行（代表组窗后紧跟
+  配对组窗，缩窗不跨相位边界），资格不成立时普通调度且不建跨组 Alias。
+  Trial 在配对组逐点比较：精确相等复用 Owner 质量矩，非精确解码最终 Owner
+  包后于设备端实测并整组重认证；组内 Alias 同路径仅替换 mate 槽。下一阶段
+  开始执行全阶段 alias→owner 表收集（allreduce 计数 + allgatherv 形态；
+  空表同样执行集合），Owner 包定向取包去重并登记，普通窗口输入命中登记
+  时直接引用缓存副本（内存仍按阶段起始增量计价）。全局 alias 表同时驱动
+  owner 延迟退休：本地读由 SourceRetirement 门限，远程读由阶段起始传输
+  discharged。创建恒同卡，`aliases_cross_rank_committed` 已删除。
+  Alias 按实际块几何运行（本地试探覆盖 b=12–18 × AoS/SoA）。
+- 删除/替代：平面 `PlanarParams`/`PayloadLayout` 及其 47 B 信封被 v3
+  AoS 载荷替代；Raw/Zero 语义不变。
+
+下方归档记录对应 develop@b9188d8 的原版测试覆盖，仅供历史追溯。
 
 <details>
 <summary>develop@b9188d8 的原版测试覆盖记录</summary>
@@ -22,8 +54,8 @@
 
 - fast ≈ 16 s（Release 构建，仅必要目标 + 138 项；第 4 轮净 -2 删重
   /+5 补 backend_info/errors 覆盖）
-- premerge 两构建全绿（Release 154 / Debug 157 项；Debug 含契约门控
-  wire_fault 等 3 项，np5 注册已删）
+- premerge 两构建全绿（Release 421 / Debug 423 项注册；RCCL 迁移后
+  注册数以 run_tests.sh 注册数核验行/fixture 日志为准，np5 注册已删）
 - extended 全档 160 项注册（其中 legacy 冻结基线腿单独复跑 522.9 s 全绿。
   首轮 extended 中基线 release 遍 3 例超时 rc=124——三分法"资源类"失败：
   当时 release 分片慢 ~10×（系统态 37%）而 profiling 分片正常、单例直跑正常，
@@ -148,7 +180,8 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   z_expectation 越界/重复抛 invalid_argument、空 Z 串期望恒 1。
 - stats() root 本地读取契约(统计专项,profiling 断言):读取走归约缓存,
   退化为集体则在 np≥2 挂起/超时即失败;collective_probe 精确计数单列
-  extended(“正式构建无诊断通信”仍按明示承诺保留验证)。
+  extended(“正式构建无诊断通信”仍按明示承诺保留验证;仅双关皆关的
+  正式构建构建并运行探针,Debug/统计构建不含探针目标)。
 
 ## 真实缺陷回归清单（必须保留）
 
@@ -157,9 +190,11 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   (缓存窗口重复使用已耗额度)、R3 失败(容量类 OOM 未进恢复)由
   `unit/memory_admission_contract_tests.cpp`
   17 用例承载(FakeAllocator 注入,反例输入沿自探索轮;计数恒等式仅约束
-  正常返回路径);受限 best-fit(≤2×)契约由同文件 B1-B6 承载(恰好 2× 可借、超 2×
-  不借、精确优先、跨设备不借、准入-租出一致、变尺寸连续生命周期配额
-  不变量),真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result
+  正常返回路径);两级 best-fit(一线 ≤2× 恒借、余量不足时二级复用已入账
+  大槽)契约由同文件 B1-B6 与"tight device budget"回归承载(恰好 2× 可借、
+  常规路径超 2× 不借、紧预算兑现 Raw 准入槽、精确优先、跨设备不借、
+  准入-租出一致、变尺寸连续生命周期配额不变量),RCCL staging 峰值/读租约与
+  工作区扩容峰值由同文件 scratch 回归承载,真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result
   共存,双向断言不超卖/不误拒)由 `memory_device_tests.cpp` "best-fit
   borrow across block sizes" 承载。真机边界由 `memory_device_tests.cpp` "incompatible idle
   under tight user budget"(配额不被物理突破)与 "external registration
@@ -186,7 +221,9 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
 | unit simulate 的 Bell/identity-barrier 用例（真实 simulate 调用） | 3b | Bell 为 simulate_public 纯重复（吸收 real/imag 拆分断言后删除）;identity/barrier 迁入 simulate_public（E2E 档）;CPU-only stub 负例保留原位 |
-| wire_fault 四类本地解码变异（bad-length/unknown-codec/truncated/bad-magic） | 3d | 与 unit/wire_format_tests 恶意报文逐字节相同,回归单元层;MPI 可执行只留 corrupt-transfer 真线增量;生产 exchange 协同失败由 exchange_tests 覆盖 |
+| RCL1 目录恶意输入（截断/坏魔数/版本/条数/重复/乱序/长度和/尾随） | Step1 | `tests/unit/rccl_directory_tests.cpp` 逐前缀与变异回归;生产交换协同失败由 `mpi_rccl_bad-directory` 故障驱动覆盖（准备失败一致清理+复用） |
+| RCCL 故障矩阵（staging 预算耗尽、异步提交错误、提交后放弃、占用中重建） | Step4 | `mpi_rccl_staging-budget` / `mpi_rccl_async-error` / `mpi_rccl_abandon` / `mpi_rccl_rebuild`（tests/mpi/rccl_fault_driver.cpp） |
+| 大块溢出边界（256MiB 组件级、2GiB 驱动级） | Step2/4 | `rccl_exchange_np2` 256MiB 用例、`mpi_rccl_large_2gib`（extended） |
 
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
@@ -238,5 +275,16 @@ resolve_plan_config/resolve_device_id 封闭站点具体类型），两模块此
 hipsz_contract 六处样板归一）。同轮入口事实修复：run_dist_checks.sh
 幽灵引用 ×5、语料生成器路径、development.md 标签词汇对齐、
 untrack Testing/、删除 baseline/ 占位与空占位 skill。
+
+架构收敛轮新增（88fe71e 后）：tests/unit/distribution_tests.cpp 增质量
+直索引等价扫掠（单卡 XOR 独立逆置换 oracle、多卡物理序、生产
+executor_rank/local_ordinal 对照）；tests/unit/group_operation_tests.cpp
+异步写回故障注入（Bank 配对，修复前红）；tests/unit/alias_selection_tests.cpp
+整组认证原子性、非法零修改、reserve 重认证与跨组余额双向区分；
+tests/hip/group_quality_tests.cpp 组绑定契约（exact 漏写、空 rank、零写
+重复/偏移、关 alias 两组配对、缺快照拒绝）；tests/dist golden 采集用例
+（env 门控，阶段提交后逐包 SHA-256，real_projection 因基线 dither
+非确定性掩码 plen/digest）。脚手架：group_harness 与 result_gain 的手工
+GroupOperation 驱动补 end_group 配对。
 
 </details>

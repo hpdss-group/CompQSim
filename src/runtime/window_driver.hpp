@@ -17,11 +17,19 @@
 //     simulate 装配层转 MPI_Abort。
 #pragma once
 
+#include <complex>
+#include <optional>
+#include <cstddef>
+#include <string>
+
 #include "backend/execution_context.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/distribution.hpp"
+#include "state/orbit_alias_table.hpp"
+#include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
@@ -29,13 +37,39 @@ namespace compqsim {
 
 // 集体入口:所有 rank 以相同 plan/state 分片身份调用。state 的
 // shard_rank/shard_size 即 MPI rank/size(由 simulate 装配层保证)。
-// exchange 必须是与会话一致端点(MpiBlockExchange)。scheduler 提供
+// exchange 必须是与会话一致端点(BlockExchange)。scheduler 提供
 // executor 分配(装配层构造,测试可注入非默认策略;SPMD 前提:各 rank
 // 一致)。窗口内阶段(输入交换/组计算/发布)共用同一份 WindowSchedule
 // 不可变快照。
+// 阶段边界采集回调(仅测试):每阶段认证提交后、下一阶段开始前以当前
+// state 回调一次。默认空 = 生产路径不触发。
+using StageCaptureFn = void (*)(void* user, std::size_t stage,
+                                const CompressedState& state);
+
 StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
-                         const WindowScheduler& scheduler);
+                         const WindowScheduler& scheduler,
+                         const RuntimeSwitches& switches,
+                         const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr,
+                         std::complex<double>* common_phase = nullptr,
+                         StageCaptureFn stage_capture = nullptr,
+                         void* stage_capture_user = nullptr,
+                         std::optional<StageDistribution> seed = std::nullopt);
+
+// Window admission result: the collectively admitted common window plus
+// whether the next window's input exchange may coexist with current compute.
+// Declared here (defined beside execute_distributed) so admission-boundary
+// regression drivers can link compqsim_dist normally instead of including
+// the driver translation unit.
+struct AdmitResult {
+  WindowSchedule window;      // 集体准入后的共同窗口
+  bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
+};
+
+AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& schedule,
+                         std::uint64_t cursor, const WindowScheduler& scheduler,
+                         const AdmissionInputs& in, std::size_t stage_index,
+                         const char* trace_path = nullptr);
 
 }  // namespace compqsim

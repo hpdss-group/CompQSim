@@ -10,10 +10,11 @@
 #   COMPQSIM_MPI_SSH_AGENT(跨节点 ssh 启动代理,默认由 env.sh(→cluster.env)
 #     的端口/选项拼装;经 --prtemca plm_ssh_agent 传递 —— OpenMPI 5/PRRTE 实测入口)
 #   COMPQSIM_MPI_MCA_EXTRA(可选,追加的 --mca 参数,原样展开)
-#   COMPQSIM_MPI_PML(默认:单节点 ob1[绕开 UCX ABI 缺陷];
-#     跨节点 "none" = 不固定 pml,走默认 UCX —— 本机 OpenMPI 5.0.3 的
-#     pml ob1 跨节点在 MPI_Init 挂起[与网卡选择无关],数据面实测 UCX
-#     32 GB/s 且 16MiB 校验和一致。设为其他值则原样传递。)
+#   COMPQSIM_MPI_PML(仅单节点有效,默认 ob1[绕开单节点 UCX ABI 缺陷])。
+#     跨节点仅支持 IB 一条路径:强制不固定 pml(默认 UCX;pml ob1 跨节点在
+#     MPI_Init 挂起),且每个 rank 经同目录 ib_wrap.sh 按本节点 IB 网卡
+#     自动钉死 UCX 设备为对应 IB 设备;无可用 IB 设备时 rank 直接报错
+#     退出,绝不回退 RoCE/管理网/默认设备枚举。
 # 单节点默认行为与历史版本完全一致。
 set -u
 
@@ -35,15 +36,24 @@ mca_extra="${COMPQSIM_MPI_MCA_EXTRA:-}"
 _cq_env="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" && pwd)/env.sh"
 multi=0
 [[ -n "$hostfile" || -n "$hosts" ]] && multi=1
+# scripts/env.sh unsets the legacy RCCL/HSA variables below as hygiene.
+# Capture caller-explicit values first so that sourcing env.sh cannot
+# silently erase an explicit override; they are restored (and marked
+# _COMPQSIM_KEEP_* for the remote-side ib_wrap.sh) after the source.
+_keep_gdr_level="${NCCL_NET_GDR_LEVEL:-}"
+_keep_net_ch="${NCCL_NCHANNELS_PER_NET_PEER:-}"
+_keep_fine_grain="${HSA_FORCE_FINE_GRAIN_PCIE:-}"
 if [[ "$multi" == 1 && -f "${_cq_env}" ]]; then
   . "${_cq_env}"
 fi
+[[ -n "$_keep_gdr_level" ]] && export NCCL_NET_GDR_LEVEL="$_keep_gdr_level"
+[[ -n "$_keep_net_ch" ]] && export NCCL_NCHANNELS_PER_NET_PEER="$_keep_net_ch"
+[[ -n "$_keep_fine_grain" ]] && export HSA_FORCE_FINE_GRAIN_PCIE="$_keep_fine_grain"
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
 # 置空的 COMPQSIM_MPI_PML 视同未设(避免透传空值给 --mca pml)。
 pml="${COMPQSIM_MPI_PML:-ob1}"
-[[ -z "$pml" ]] && pml="ob1"
-if [[ "$multi" == 1 && "$pml" == "ob1" ]]; then
-  # 跨节点默认不走 ob1(见上方注释);显式 COMPQSIM_MPI_PML=ob1 仍可强制。
+if [[ "$multi" == 1 ]]; then
+  # 跨节点仅 IB/UCX 一条路径(见上方注释):强制 pml 不固定,不接受覆盖。
   pml="none"
 fi
 if [[ "$multi" == 1 && -z "${COMPQSIM_MPI_SSH_AGENT}" && -z "${COMPQSIM_SSH_PORT:-}" ]]; then
@@ -98,15 +108,36 @@ if [[ "$multi" == 1 ]]; then
   if [[ -n "${ASAN_OPTIONS:-}" ]]; then
     args+=(-x ASAN_OPTIONS)
   fi
-  # env.sh 引入的运行时变量(影响 HIP/OpenMP 行为):不会自动传播到远端
-  # rank,而各 rank 环境必须一致 —— 有值则经 -x 对齐(仅 CompQSim 可读的
-  # 两项;NCCL/RCCL 变量 MPI/UCX 不消费,不传)。
-  for _v in HSA_FORCE_FINE_GRAIN_PCIE OMP_NUM_THREADS; do
+  # env.sh 引入的运行时变量:不会自动传播到远端 rank,而各 rank 环境
+  # 必须一致 —— 有值则经 -x 按名对齐(HSA/OMP 影响 HIP/OpenMP;RCCL
+  # 数据面已启用,§② 的 NCCL_/RCCL_ 调优变量由 librccl 在远端 rank
+  # 的 communicator 初始化时消费,值唯一来自 scripts/env.sh,本脚本
+  # 不硬编码调优值,NCCL_NCHANNELS_PER_NET_PEER 仅在 env.sh 导出时传)。
+  for _v in OMP_NUM_THREADS UCX_TLS UCX_WARN_UNUSED_ENV_VARS \
+            HSA_FORCE_FINE_GRAIN_PCIE COMPQSIM_IB_SUBNET COMPQSIM_OOB_SUBNET \
+            NCCL_IB_HCA NCCL_SOCKET_IFNAME NCCL_NET_GDR_LEVEL \
+            NCCL_PXN_DISABLE NCCL_P2P_PXN_LEVEL RCCL_PXN_GPU_BALANCE \
+            NCCL_NCHANNELS_PER_PEER NCCL_MIN_P2P_NCHANNELS \
+            NCCL_MAX_P2P_NCHANNELS NCCL_NCHANNELS_PER_NET_PEER; do
     [[ -n "${!_v:-}" ]] && args+=(-x "$_v")
   done
+  # 远端容器可能预设旧值:显式传递保持标记,让 ib_wrap.sh 把未导出项同步 unset。
+  # (基于 source env.sh 之前捕获的调用方值,而非 env.sh 已 unset 的结果。)
+  [[ -n "$_keep_gdr_level" ]] && args+=(-x _COMPQSIM_KEEP_GDR_LEVEL=1)
+  [[ -n "$_keep_net_ch" ]] && args+=(-x _COMPQSIM_KEEP_NET_CH=1)
+  [[ -n "$_keep_fine_grain" ]] && args+=(-x _COMPQSIM_KEEP_FINE_GRAIN=1)
 fi
 
-timeout "${timeout_s}" mpirun "${args[@]}" "${exe}" "$@"
+# 跨节点:每个 rank 先经 ib_wrap.sh 按本节点 IB 网卡钉死 UCX 设备再 exec
+# 真实可执行(IB 唯一路径;垫片与真实 exe 同在共享文件系统上可达)。
+launch=()
+if [[ "$multi" == 1 ]]; then
+  wrap_sh="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ib_wrap.sh"
+  [[ -x "$wrap_sh" ]] || { echo "mpi wrapper: 跨节点启动缺少 IB 包装脚本 $wrap_sh" >&2; exit 2; }
+  launch=("$wrap_sh")
+fi
+
+timeout "${timeout_s}" mpirun "${args[@]}" "${launch[@]}" "${exe}" "$@"
 rc=$?
 if [[ $rc -ne 0 ]]; then
   echo "mpi wrapper: np=${np} exe=${exe} failed rc=${rc}" >&2

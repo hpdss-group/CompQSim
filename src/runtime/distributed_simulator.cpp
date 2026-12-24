@@ -489,11 +489,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     if (limits && first_bad >= ranks) {
       try {
         limits->usable = first_bad - ranks;
-        std::optional<Circuit> reoriented;
-        execution_plan = schedule_cost::select_native(
-            *effective_circuit, options, R, *limits, reoriented);
-        if (reoriented) {
-          simplified_circuit = std::move(*reoriented);
+        auto selected = schedule_cost::select_native(
+            *effective_circuit, options, R, *limits);
+        execution_plan = std::move(selected.plan);
+        if (selected.reordered) {
+          simplified_circuit = std::move(*selected.reordered);
           effective_circuit = &*simplified_circuit;
         }
         check_plan();

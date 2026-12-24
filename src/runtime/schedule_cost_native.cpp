@@ -528,8 +528,9 @@ TouchScore touch_score(const Circuit& circuit, const ExecutionPlan& p,
 }  // namespace
 
 void consider_first_touch(const Circuit& circuit, const Options& options, int ranks,
-                          const NativePlanLimits& limits, ExecutionPlan& best,
-                          std::optional<Circuit>& replacement) {
+                          const NativePlanLimits& limits, SelectedPlan& target) {
+  auto& best = target.plan;
+  auto& replacement = target.reordered;
   const auto n = best.stages.size();
   if (!can_search_pairs(options, ranks, limits, best) || n > 32 ||
       best.stage_decisions.size() != n || !has_pair_trial(best))

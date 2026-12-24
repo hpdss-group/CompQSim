@@ -366,4 +366,17 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& pla
                                        const NativePlanLimits& limits, const Options& options,
                                        unsigned ranks, TrafficCache& quotes);
 
+// 执行计划与可选重排电路的绑定交付值类型:
+// - 无指向自身成员的裸指针,天然移动安全;
+// - 无重排时 reordered 为空,不复制原始电路;
+// - 无额外动态分配或 shared_ptr。
+struct SelectedPlan {
+  ExecutionPlan plan;
+  std::optional<Circuit> reordered;
+
+  const Circuit& effective_circuit(const Circuit& original) const noexcept {
+    return reordered ? *reordered : original;
+  }
+};
+
 }  // namespace compqsim::schedule_cost

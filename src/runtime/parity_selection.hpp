@@ -94,11 +94,12 @@ inline bool cheaper_block(const Cost& next, double value, const Cost& base, doub
 
 // Rebuild stage decisions, including alias mode and placement, for each
 // candidate. Only a winning reorientation replaces the execution circuit.
-inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options& options, int ranks,
-                                   const NativePlanLimits& limits,
-                                   std::optional<Circuit>& replacement) {
-  auto best = select(circuit, options, ranks, limits);
-  if (!automatic_layout(options) || best.stages.empty()) return best;
+inline SelectedPlan select_native_layout(const Circuit& circuit, const Options& options, int ranks,
+                                          const NativePlanLimits& limits) {
+  SelectedPlan selected{select(circuit, options, ranks, limits), std::nullopt};
+  auto& best = selected.plan;
+  auto& replacement = selected.reordered;
+  if (!automatic_layout(options) || best.stages.empty()) return selected;
   TrafficCache circuit_cache(circuit);
   const auto quote = [&](const Circuit& c, const ExecutionPlan& p) {
     if (&c == &circuit) return estimate(c, p, limits, options, ranks, circuit_cache, true);
@@ -112,14 +113,16 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
   if (best.stages.size() == 1) {
     const auto shape = workspace_shape(best);
     if (shape.max_groups != 1 || shape.qubits <= kDefaultGroupQubits + 2 ||
-        shape.qubits <= best.layout.block_qubits + 3) return best;
+        shape.qubits <= best.layout.block_qubits + 3) return selected;
     Options split = options;
     split.group_qubits = shape.qubits - 2;
     auto trial = select(circuit, split, ranks, limits);
     const auto prev = quote(circuit, best);
     const auto next = quote(circuit, trial);
-    if (prefer_split(trial, next, best, prev)) return trial;
-    return best;
+    if (prefer_split(trial, next, best, prev)) {
+      best = std::move(trial);
+    }
+    return selected;
   }
   std::optional<Cost> cost;
   if (probe_narrower(best)) {
@@ -140,17 +143,18 @@ inline ExecutionPlan select_native_layout(const Circuit& circuit, const Options&
     // a shorter prefix can never leave fewer gates for the next cut.
     // Reject futile alternatives before asking for a second fusion search.
     const auto peak = workspace_shape(best).qubits;
-    if (plan(*alt, options, ranks, {}, peak, limits.topology).stages.size() >= best.stages.size()) return best;
+    if (plan(*alt, options, ranks, {}, peak, limits.topology).stages.size() >= best.stages.size()) return selected;
     auto trial = select(*alt, options, ranks, limits);
     if (trial.stages.size() < best.stages.size()) {
       if (!cost) cost = quote(circuit, best);
       if (prefer_orientation(trial, quote(*alt, trial), best, *cost)) {
         replacement = std::move(*alt);
-        return trial;
+        best = std::move(trial);
+        return selected;
       }
     }
   }
-  return best;
+  return selected;
 }
 
 struct PricedPlan {
@@ -178,8 +182,9 @@ inline unsigned balanced_width(unsigned qubits, unsigned block) {
 }
 
 inline void consider_layers(const Circuit& circuit, const Options& options, int ranks,
-                            const NativePlanLimits& limits, ExecutionPlan& best,
-                            std::optional<Circuit>& replacement) {
+                            const NativePlanLimits& limits, SelectedPlan& selected) {
+  auto& best = selected.plan;
+  auto& replacement = selected.reordered;
   if (!automatic_layout(options) || best.stages.size() < 2) return;
   const unsigned b = best.layout.block_qubits;
   const unsigned peak = workspace_shape(best).qubits;
@@ -336,8 +341,9 @@ inline bool has_pair_trial(const ExecutionPlan& p) {
 // ranks idle. Rebuild the order from the original DAG, never from an
 // already reordered circuit with a different source-index map.
 inline void consider_pairable_width(const Circuit& circuit, const Options& options, int ranks,
-                                    const NativePlanLimits& limits, ExecutionPlan& best,
-                                    std::optional<Circuit>& replacement) {
+                                    const NativePlanLimits& limits, SelectedPlan& selected) {
+  auto& best = selected.plan;
+  auto& replacement = selected.reordered;
   if (!can_search_pairs(options, ranks, limits, best)) return;
   const unsigned peak = workspace_shape(best).qubits;
   const unsigned b = best.layout.block_qubits;
@@ -386,8 +392,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
 }
 
 void consider_first_touch(const Circuit& circuit, const Options& options, int ranks,
-                          const NativePlanLimits& limits, ExecutionPlan& best,
-                          std::optional<Circuit>& replacement);
+                          const NativePlanLimits& limits, SelectedPlan& selected);
 
 // Fraction of one full state visited by each stage, summed over the plan.
 // Only a cost estimate. Execution still needs certified zero inputs to skip.
@@ -419,8 +424,9 @@ inline bool prefer_balanced(const Cost& next, double value, const Cost& base, do
 // the high bits evenly can add a short middle stage while keeping most work
 // in the last stage, with a smaller allocation even after adding a bank.
 inline void consider_balanced_cut(const Circuit& circuit, const Options& options, int ranks,
-                                  const NativePlanLimits& limits, ExecutionPlan& best,
-                                  std::optional<Circuit>& replacement) {
+                                  const NativePlanLimits& limits, SelectedPlan& selected) {
+  auto& best = selected.plan;
+  auto& replacement = selected.reordered;
   if (!automatic_layout(options) || best.stages.size() != 2 ||
       best.config.alias_mode != AliasMode::kOff || ranks < 1 ||
       !detail::is_power_of_two_u32(ranks)) return;
@@ -472,20 +478,19 @@ void consider_wide_blocks(const Circuit& active, const Options& options, int ran
 
 // Only reconsider the final bank count, after cuts, aliasing, placement
 // and any circuit rewrite are settled. Admission still checks the result.
-inline ExecutionPlan select_native(const Circuit& circuit, const Options& options, int ranks,
-                                   const NativePlanLimits& limits,
-                                   std::optional<Circuit>& replacement) {
-  auto best = select_native_layout(circuit, options, ranks, limits, replacement);
-  consider_layers(circuit, options, ranks, limits, best, replacement);
-  consider_balanced_cut(circuit, options, ranks, limits, best, replacement);
-  consider_pairable_width(circuit, options, ranks, limits, best, replacement);
-  consider_first_touch(circuit, options, ranks, limits, best, replacement);
-  if (allow_block_search(options, ranks, best))
-    consider_wide_blocks(replacement ? *replacement : circuit, options, ranks, limits, best);
-  if (ranks > 1 && best.config.workspace == WorkspaceMode::kPipeline &&
-      !pipeline_fits_handoffs(replacement ? *replacement : circuit, best, limits, options, ranks))
-    best.config.workspace = WorkspaceMode::kSingle;
-  return best;
+inline SelectedPlan select_native(const Circuit& circuit, const Options& options, int ranks,
+                                  const NativePlanLimits& limits) {
+  auto selected = select_native_layout(circuit, options, ranks, limits);
+  consider_layers(circuit, options, ranks, limits, selected);
+  consider_balanced_cut(circuit, options, ranks, limits, selected);
+  consider_pairable_width(circuit, options, ranks, limits, selected);
+  consider_first_touch(circuit, options, ranks, limits, selected);
+  if (allow_block_search(options, ranks, selected.plan))
+    consider_wide_blocks(selected.effective_circuit(circuit), options, ranks, limits, selected.plan);
+  if (ranks > 1 && selected.plan.config.workspace == WorkspaceMode::kPipeline &&
+      !pipeline_fits_handoffs(selected.effective_circuit(circuit), selected.plan, limits, options, ranks))
+    selected.plan.config.workspace = WorkspaceMode::kSingle;
+  return selected;
 }
 
 }  // namespace compqsim::schedule_cost

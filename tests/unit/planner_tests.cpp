@@ -782,18 +782,20 @@ TEST_CASE("Repacking at the rank limit restores orbit pairs after a layer rewrit
   using compqsim::ClusterTopology;
   limits.topology = std::make_shared<ClusterTopology>(
       ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
-  std::optional<Circuit> rewritten;
-  auto before = select_native_layout(c, o, ranks, limits, rewritten);
-  consider_layers(c, o, ranks, limits, before, rewritten);
+  auto before_sel = select_native_layout(c, o, ranks, limits);
+  consider_layers(c, o, ranks, limits, before_sel);
+  auto& before = before_sel.plan;
+  auto& rewritten = before_sel.reordered;
   REQUIRE(rewritten.has_value());
   REQUIRE(compqsim::workspace_shape(before).qubits == 24);
   REQUIRE(before.config.alias_mode == compqsim::AliasMode::kOff);
 
   SECTION("Automatic search can pair groups without starving any rank") {
-    std::optional<Circuit> replacement;
-    auto after = select_native(c, o, ranks, limits, replacement);
+    auto after_sel = select_native(c, o, ranks, limits);
+    const auto& after = after_sel.plan;
+    const auto& replacement = after_sel.reordered;
     REQUIRE(replacement.has_value());
-    validate_plan_against_circuit(*replacement, after);
+    validate_plan_against_circuit(after_sel.effective_circuit(c), after);
     CHECK(compqsim::workspace_shape(after).qubits == 23);
     CHECK(after.stages.size() <= before.stages.size() + 1);
     CHECK(after.config.alias_mode == compqsim::AliasMode::kFull);
@@ -812,9 +814,10 @@ TEST_CASE("Repacking at the rank limit restores orbit pairs after a layer rewrit
     CHECK(next.remote[1] <= prev.remote[1]);
   }
   SECTION("Explicit width disables the same repack opportunity") {
-    auto keep = before;
+    auto keep_sel = before_sel;
     o.group_qubits = 24;
-    consider_pairable_width(c, o, ranks, limits, keep, rewritten);
+    consider_pairable_width(c, o, ranks, limits, keep_sel);
+    const auto& keep = keep_sel.plan;
     CHECK(compqsim::workspace_shape(keep).qubits == 24);
     CHECK(keep.config.alias_mode == before.config.alias_mode);
     CHECK(keep.source_indices == before.source_indices);
@@ -861,9 +864,10 @@ TEST_CASE("Only the final bank choice is revised for a costly handoff",
     limits.exchange_multiplier = exchange;
     const auto before = compqsim::schedule_cost::select(circuit, options, ranks, limits);
     REQUIRE(before.config.workspace == compqsim::WorkspaceMode::kPipeline);
-    std::optional<Circuit> replacement;
-    auto chosen = compqsim::schedule_cost::select_native(circuit, options, ranks, limits, replacement);
-    CHECK_FALSE(replacement.has_value());
+    auto chosen_sel = compqsim::schedule_cost::select_native(circuit, options, ranks, limits);
+    const auto& chosen = chosen_sel.plan;
+    CHECK_FALSE(chosen_sel.reordered.has_value());
+    CHECK(&chosen_sel.effective_circuit(circuit) == &circuit);
     CHECK(chosen.config.workspace == expected);
     CHECK(chosen.config.alias_mode == before.config.alias_mode);
     CHECK(chosen.config.codec_batch_cap == before.config.codec_batch_cap);
@@ -1755,20 +1759,21 @@ TEST_CASE("Balanced workspace planning can trade one extra stage for smaller ban
   compqsim::NativePlanLimits limits{60ull << 30, 3156, 56};
   limits.topology = std::make_shared<compqsim::ClusterTopology>(
       compqsim::ClusterTopology::single_node(1));
-  std::optional<Circuit> revised;
-  auto p = select_native_layout(c, options, 1, limits, revised);
-  consider_layers(c, options, 1, limits, p, revised);
+  auto sel = select_native_layout(c, options, 1, limits);
+  consider_layers(c, options, 1, limits, sel);
+  auto& p = sel.plan;
+  auto& revised = sel.reordered;
   REQUIRE(p.stages.size() == 2);
   const auto peak = compqsim::workspace_shape(p).qubits;
   const auto storage = scratch_units(p);
   SECTION("An explicit width preserves the requested geometry") {
     options.group_qubits = peak;
-    consider_balanced_cut(c, options, 1, limits, p, revised);
+    consider_balanced_cut(c, options, 1, limits, sel);
     CHECK(p.stages.size() == 2);
     CHECK(compqsim::workspace_shape(p).qubits == peak);
   }
   SECTION("Automatic search keeps complete coverage in a narrower plan") {
-    consider_balanced_cut(c, options, 1, limits, p, revised);
+    consider_balanced_cut(c, options, 1, limits, sel);
     REQUIRE(revised.has_value());
     validate_plan_for_execute(p, p.layout, options);
     validate_plan_against_circuit(*revised, p);
@@ -1801,16 +1806,16 @@ TEST_CASE("Distributed beam search can widen one bit to reach a balanced cut",
   compqsim::NativePlanLimits limits{60ull << 30, 3156, 56};
   limits.topology = std::make_shared<compqsim::ClusterTopology>(
       compqsim::ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
-  std::optional<Circuit> revised;
-  auto p = select_native_layout(c, options, 8, limits, revised);
+  auto sel = select_native_layout(c, options, 8, limits);
+  auto& p = sel.plan;
   // The initial peak is one bit below the balanced split of 18 high bits.
   REQUIRE(compqsim::workspace_shape(p).qubits == 24);
   REQUIRE(p.stages.size() == 5);
-  consider_layers(c, options, 8, limits, p, revised);
+  consider_layers(c, options, 8, limits, sel);
   CHECK(compqsim::workspace_shape(p).qubits == 25);
   CHECK(p.stages.size() == 3);
   validate_plan_for_execute(p, p.layout, options);
-  validate_plan_against_circuit(revised ? *revised : c, p);
+  validate_plan_against_circuit(sel.effective_circuit(c), p);
 }
 
 TEST_CASE("Distributed layer planning can extend a promising frontier within the rank cap",
@@ -1831,13 +1836,13 @@ TEST_CASE("Distributed layer planning can extend a promising frontier within the
   limits.topology = std::make_shared<compqsim::ClusterTopology>(
       compqsim::ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
 
-  std::optional<Circuit> revised;
-  auto p = select_native_layout(circuit, opts, ranks, limits, revised);
+  auto sel = select_native_layout(circuit, opts, ranks, limits);
+  auto& p = sel.plan;
   const auto peak = compqsim::workspace_shape(p).qubits;
   REQUIRE(p.stages.size() >= 4);
-  consider_layers(circuit, opts, ranks, limits, p, revised);
-  REQUIRE(revised.has_value());
-  validate_plan_against_circuit(*revised, p);
+  consider_layers(circuit, opts, ranks, limits, sel);
+  REQUIRE(sel.reordered.has_value());
+  validate_plan_against_circuit(sel.effective_circuit(circuit), p);
   CHECK(p.stages.size() <= 3);
   CHECK(compqsim::workspace_shape(p).qubits <= peak + 2);
   CHECK(compqsim::workspace_shape(p).qubits <= n - 3);
@@ -1845,12 +1850,11 @@ TEST_CASE("Distributed layer planning can extend a promising frontier within the
 
   // An explicit width must bypass the entire automatic search.
   opts.group_qubits = peak;
-  revised.reset();
-  auto fixed = select_native_layout(circuit, opts, ranks, limits, revised);
-  const auto count = fixed.stages.size();
-  consider_layers(circuit, opts, ranks, limits, fixed, revised);
-  CHECK_FALSE(revised);
-  CHECK(fixed.stages.size() == count);
+  auto fixed_sel = select_native_layout(circuit, opts, ranks, limits);
+  const auto count = fixed_sel.plan.stages.size();
+  consider_layers(circuit, opts, ranks, limits, fixed_sel);
+  CHECK_FALSE(fixed_sel.reordered.has_value());
+  CHECK(fixed_sel.plan.stages.size() == count);
 }
 
 TEST_CASE("first-touch planning narrows the last stage of a paired ring",
@@ -1875,14 +1879,15 @@ TEST_CASE("first-touch planning narrows the last stage of a paired ring",
       compqsim::ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1}));
 
   // Stop immediately before the first-touch search to isolate its effect.
-  std::optional<Circuit> prior, revised;
-  auto base = select_native_layout(circuit, opts, ranks, limits, prior);
-  consider_layers(circuit, opts, ranks, limits, base, prior);
-  consider_pairable_width(circuit, opts, ranks, limits, base, prior);
-  const auto best = select_native(circuit, opts, ranks, limits, revised);
-  REQUIRE(prior.has_value());
-  REQUIRE(revised.has_value());
-  validate_plan_against_circuit(*revised, best);
+  auto base_sel = select_native_layout(circuit, opts, ranks, limits);
+  consider_layers(circuit, opts, ranks, limits, base_sel);
+  consider_pairable_width(circuit, opts, ranks, limits, base_sel);
+  const auto best_sel = select_native(circuit, opts, ranks, limits);
+  const auto& base = base_sel.plan;
+  const auto& best = best_sel.plan;
+  REQUIRE(base_sel.reordered.has_value());
+  REQUIRE(best_sel.reordered.has_value());
+  validate_plan_against_circuit(best_sel.effective_circuit(circuit), best);
   validate_plan_for_execute(best, best.layout, opts);
   // Charging the payload evenly over both visits misses this cut.
   // The last boundary moves, but the already reordered gates stay intact.
@@ -1890,19 +1895,19 @@ TEST_CASE("first-touch planning narrows the last stage of a paired ring",
   REQUIRE(best.stages.size() == base.stages.size());
   CHECK(best.stages.back().inner.size() < base.stages.back().inner.size());
   CHECK(best.source_indices == base.source_indices);
-  CHECK(compqsim::test::circuits_exactly_equal(*prior, *revised));
-  TrafficCache prev_cache(*prior), next_cache(*revised);
-  const auto prev = estimate(*prior, base, limits, opts, ranks, prev_cache, true);
-  const auto now = estimate(*revised, best, limits, opts, ranks, next_cache, true);
+  CHECK(compqsim::test::circuits_exactly_equal(*base_sel.reordered, *best_sel.reordered));
+  TrafficCache prev_cache(*base_sel.reordered), next_cache(*best_sel.reordered);
+  const auto prev = estimate(*base_sel.reordered, base, limits, opts, ranks, prev_cache, true);
+  const auto now = estimate(*best_sel.reordered, best, limits, opts, ranks, next_cache, true);
   CHECK(now.remote[1] <= prev.remote[1]);
   for (unsigned k : {0u, 1u}) CHECK(now.movement[k] <= prev.movement[k]);
 
   // The same profitable rewrite must stay disabled under a caller's quota.
   opts.window_host_budget_mb = 65536;
-  auto keep = base;
-  consider_first_touch(circuit, opts, ranks, limits, keep, prior);
-  REQUIRE(keep.stages.size() == base.stages.size());
-  CHECK(keep.stages.back().first_op == base.stages.back().first_op);
+  auto keep_sel = base_sel;
+  consider_first_touch(circuit, opts, ranks, limits, keep_sel);
+  REQUIRE(keep_sel.plan.stages.size() == base.stages.size());
+  CHECK(keep_sel.plan.stages.back().first_op == base.stages.back().first_op);
 }
 
 TEST_CASE("schedule_cost::select handles wide native blocks and tight device budgets",
@@ -2323,4 +2328,33 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
   CHECK(price(rebuilt_a) == price(cost_a));
   CHECK(price(rebuilt_b) == price(cost_b));
 #endif
+}
+
+TEST_CASE("SelectedPlan is move-safe and avoids copying when not reordered",
+          "[planner][selected-plan-binding]") {
+  using compqsim::schedule_cost::SelectedPlan;
+  static_assert(std::is_move_constructible_v<SelectedPlan>);
+  static_assert(std::is_move_assignable_v<SelectedPlan>);
+
+  compqsim::CircuitBuilder cb(6);
+  for (std::uint32_t q = 0; q < 6; ++q) cb.h(q);
+  cb.cnot(0, 1).rz(0.2, 1).cnot(0, 1);
+  const compqsim::Circuit orig = cb.build();
+  compqsim::Options opt;
+  opt.block_qubits = 4;
+  opt.group_qubits = 5;
+
+  SelectedPlan plain{compqsim::plan(orig, opt, 1), std::nullopt};
+  CHECK_FALSE(plain.reordered.has_value());
+  CHECK(&plain.effective_circuit(orig) == &orig);
+  SelectedPlan moved_plain = std::move(plain);
+  CHECK(&moved_plain.effective_circuit(orig) == &orig);
+
+  SelectedPlan with_reordered{compqsim::plan(orig, opt, 1), orig};
+  REQUIRE(with_reordered.reordered.has_value());
+  const auto* ops_before_move = with_reordered.reordered->ops.data();
+  SelectedPlan moved_reordered = std::move(with_reordered);
+  REQUIRE(moved_reordered.reordered.has_value());
+  CHECK(&moved_reordered.effective_circuit(orig) == &*moved_reordered.reordered);
+  CHECK(moved_reordered.reordered->ops.data() == ops_before_move);
 }

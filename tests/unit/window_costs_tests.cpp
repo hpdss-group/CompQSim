@@ -896,3 +896,156 @@ TEST_CASE("PrefetchController enforces 5-state transitions and atomic single han
     CHECK_THROWS(ctrl.prepare_group(88));
   }
 }
+
+TEST_CASE("PrefetchController enters terminal failed state and releases resources cleanly on exceptions",
+          "[window-costs][prefetch-state-machine][fault-injection]") {
+  struct Counters {
+    int op_live = 0;
+    int op_destroys = 0;
+    int complete_calls = 0;
+    int inputs_live = 0;
+    int inputs_destroys = 0;
+    int group_live = 0;
+  };
+  struct TrackedExchange {
+    Counters* c = nullptr;
+    bool throw_on_complete = false;
+    bool moved_from = false;
+    TrackedExchange(Counters* counters, bool fail) : c(counters), throw_on_complete(fail) {
+      ++c->op_live;
+    }
+    TrackedExchange(TrackedExchange&& o) noexcept
+        : c(o.c), throw_on_complete(o.throw_on_complete), moved_from(o.moved_from) {
+      o.moved_from = true;
+    }
+    TrackedExchange& operator=(TrackedExchange&&) = delete;
+    TrackedExchange(const TrackedExchange&) = delete;
+    ~TrackedExchange() {
+      if (!moved_from && c) {
+        --c->op_live;
+        ++c->op_destroys;
+      }
+    }
+    bool poll() const { return true; }
+    int complete() {
+      ++c->complete_calls;
+      if (throw_on_complete) throw std::runtime_error("injected exchange complete failure");
+      return 77;
+    }
+  };
+  struct TrackedInputs {
+    Counters* c = nullptr;
+    int value = 0;
+    bool moved_from = false;
+    TrackedInputs(Counters* counters, int v) : c(counters), value(v) { ++c->inputs_live; }
+    TrackedInputs(TrackedInputs&& o) noexcept
+        : c(o.c), value(o.value), moved_from(o.moved_from) {
+      o.moved_from = true;
+    }
+    TrackedInputs& operator=(TrackedInputs&&) = delete;
+    TrackedInputs(const TrackedInputs&) = delete;
+    ~TrackedInputs() {
+      if (!moved_from && c) {
+        --c->inputs_live;
+        ++c->inputs_destroys;
+      }
+    }
+  };
+  struct TrackedGroup {
+    Counters* c = nullptr;
+    TrackedGroup(Counters* counters, bool fail) : c(counters) {
+      if (fail) throw std::runtime_error("injected group prepare failure");
+      ++c->group_live;
+    }
+    TrackedGroup(TrackedGroup&& o) noexcept : c(o.c) { o.c = nullptr; }
+    TrackedGroup(const TrackedGroup&) = delete;
+    ~TrackedGroup() {
+      if (c) --c->group_live;
+    }
+  };
+
+  using Controller =
+      compqsim::window_detail::BasicPrefetchController<TrackedExchange, TrackedInputs, TrackedGroup>;
+  const auto make_window = [] {
+    const auto sched = ordinary_stage_schedule(4, 2, ExecutorPolicy::kRoundRobin);
+    return WindowSchedule(sched, 0, 2);
+  };
+
+  SECTION("complete() throws: terminal kFailed, single exchange destroy, no re-completion") {
+    Counters c;
+    {
+      Controller ctrl;
+      ctrl.submit(make_window(), WindowFlow{}, {64}, TrackedExchange(&c, true));
+      CHECK(c.op_live == 1);
+      CHECK_THROWS_AS(
+          ctrl.complete_receive([&](int v, const WindowFlow&) { return TrackedInputs(&c, v); }),
+          std::runtime_error);
+      CHECK(ctrl.is_failed());
+      CHECK(c.complete_calls == 1);
+      CHECK(c.op_live == 0);
+      CHECK(c.op_destroys == 1);
+      CHECK(c.inputs_live == 0);
+      CHECK_FALSE(ctrl.poll_inflight());
+      CHECK(ctrl.prepared_group() == nullptr);
+      CHECK_THROWS(ctrl.window());
+      CHECK_THROWS(ctrl.flow());
+      CHECK_THROWS(ctrl.ready_inputs());
+      CHECK_THROWS(ctrl.adopt());
+      CHECK_THROWS(ctrl.complete_receive(
+          [&](int v, const WindowFlow&) { return TrackedInputs(&c, v); }));
+      CHECK_THROWS(ctrl.submit(make_window(), WindowFlow{}, {64}, TrackedExchange(&c, false)));
+      CHECK(c.complete_calls == 1);
+    }
+    CHECK(c.op_live == 0);
+    CHECK(c.inputs_live == 0);
+  }
+
+  SECTION("collect() throws: terminal kFailed, exchange completed once and released") {
+    Counters c;
+    {
+      Controller ctrl;
+      ctrl.submit(make_window(), WindowFlow{}, {64}, TrackedExchange(&c, false));
+      CHECK_THROWS_AS(
+          ctrl.complete_receive([&](int, const WindowFlow&) -> TrackedInputs {
+            throw std::runtime_error("injected collect failure");
+          }),
+          std::runtime_error);
+      CHECK(ctrl.is_failed());
+      CHECK(c.complete_calls == 1);
+      CHECK(c.op_live == 0);
+      CHECK(c.op_destroys == 1);
+      CHECK(c.inputs_live == 0);
+      CHECK_THROWS(ctrl.adopt());
+      CHECK_THROWS(ctrl.ready_inputs());
+      CHECK_THROWS(ctrl.complete_receive(
+          [&](int v, const WindowFlow&) { return TrackedInputs(&c, v); }));
+      CHECK(c.complete_calls == 1);
+    }
+    CHECK(c.op_live == 0);
+    CHECK(c.inputs_live == 0);
+  }
+
+  SECTION("prepare_group() throws: terminal kFailed, materialized inputs released cleanly") {
+    Counters c;
+    {
+      Controller ctrl;
+      ctrl.submit(make_window(), WindowFlow{}, {64}, TrackedExchange(&c, false));
+      ctrl.complete_receive([&](int v, const WindowFlow&) { return TrackedInputs(&c, v); });
+      CHECK(c.op_live == 0);
+      CHECK(c.inputs_live == 1);
+      CHECK_THROWS_AS(ctrl.prepare_group(&c, true), std::runtime_error);
+      CHECK(ctrl.is_failed());
+      CHECK(c.inputs_live == 0);
+      CHECK(c.inputs_destroys == 1);
+      CHECK(c.group_live == 0);
+      CHECK(ctrl.prepared_group() == nullptr);
+      CHECK_THROWS(ctrl.adopt());
+      CHECK_THROWS(ctrl.ready_inputs());
+      CHECK_THROWS(ctrl.mark_zero());
+      CHECK_THROWS(ctrl.prepare_group(&c, false));
+    }
+    CHECK(c.op_live == 0);
+    CHECK(c.inputs_live == 0);
+    CHECK(c.group_live == 0);
+  }
+}

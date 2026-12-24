@@ -1,10 +1,23 @@
 // 门执行核分节片段:单门/相位/双比特派发(launch_*)。
 // 由 executor.hip 在匿名命名空间内按序包含,不可独立包含。
-unsigned int full_blocks(std::uint64_t dim) {
-  // 平均每线程约 2 个振幅：总线程 = dim/2。
-  const std::uint64_t blocks = dim / (2 * kBlockThreads);
-  return static_cast<unsigned int>(blocks == 0 ? 1 : blocks);
+// Keep every 1-D launch below 2^32 work items. Wider workspaces use the
+// 64-bit grid-stride kernels, including single gates left after fusion.
+constexpr unsigned fusion_blocks(std::uint64_t workers) {
+  const auto count = std::min(workers, std::uint64_t{1} << 31);
+  return static_cast<unsigned>((count + kBlockThreads - 1) / kBlockThreads);
 }
+static_assert(fusion_blocks(std::uint64_t{1} << 34) * std::uint64_t{kBlockThreads} ==
+              (std::uint64_t{1} << 31));
+
+constexpr unsigned full_blocks(std::uint64_t dim) {
+  return std::max(1u, fusion_blocks(dim / 2));
+}
+
+constexpr bool covers_lx_spans(std::uint64_t dim) {
+  return std::uint64_t{full_blocks(dim)} * kLxSpanAmps >= dim;
+}
+static_assert(covers_lx_spans(std::uint64_t{1} << 32));
+static_assert(!covers_lx_spans(std::uint64_t{1} << 33));
 
 template <bool Streaming, WorkspaceLayout Layout, typename Op>
 void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
@@ -287,8 +300,10 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
     hip_check(hipGetLastError(), "compact two-bit gate launch");
     return;
   }
+  // The LDS exchange processes one span per block and has no grid-stride loop.
+  const bool use_lx = low == 0 && upper_mask < kLxSpanAmps && covers_lx_spans(dim);
   if (g.type == GateType::CX) {
-    if (g.q0 == 0 && g.mask1 < kLxSpanAmps) {
+    if (use_lx && g.q0 == 0) {
       exchange_lx_kernel<Layout, false><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask1);
       hip_check(hipGetLastError(), "CX-lx kernel launch");
@@ -314,7 +329,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
       hip_check(hipGetLastError(), "CZ kernel launch");
     }
   } else {
-    if (low == 0 && upper_mask < kLxSpanAmps) {
+    if (use_lx) {
       exchange_lx_kernel<Layout, true><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, upper_mask);
       hip_check(hipGetLastError(), "SWAP-lx kernel launch");
@@ -326,13 +341,3 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
-
-// Use a 64-bit grid stride for large inputs. Keep each 1-D launch below 2^32
-// work items even when a caller materializes a 32-bit or larger workspace.
-constexpr unsigned fusion_blocks(std::uint64_t workers) {
-  const auto count = std::min(workers, std::uint64_t{1} << 31);
-  return static_cast<unsigned>((count + kBlockThreads - 1) / kBlockThreads);
-}
-static_assert(fusion_blocks(std::uint64_t{1} << 34) * std::uint64_t{kBlockThreads} ==
-              (std::uint64_t{1} << 31));
-

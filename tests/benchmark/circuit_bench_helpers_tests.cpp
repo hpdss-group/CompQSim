@@ -193,8 +193,6 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   CHECK(base.codec == "native");
   CHECK(defaults.block_qubits == 0);
   CHECK(defaults.group_qubits == 0);
-  CHECK(defaults.aggregate_blocks == 8);
-  CHECK(defaults.aggregate_bytes == (std::uint64_t{4} << 20));
   for (const auto* profile : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
     CAPTURE(profile);
     compqsim_bench::Args args;
@@ -267,8 +265,6 @@ TEST_CASE("benchmark numeric options reject malformed values instead of becoming
            {"--window-budget-mb", "12x"},
            {"--block-qubits", "-1"},
            {"--group-qubits", "3.0"},
-           {"--aggregate-blocks", ""},
-           {"--aggregate-bytes", "99999999999999999999999"},
            {"--warmup", "abc"},
            {"--repeats", "-2"},
            {"--queries", "1e3"},

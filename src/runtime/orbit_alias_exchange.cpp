@@ -1,46 +1,55 @@
 #include "runtime/orbit_alias_exchange.hpp"
 
-#include <stdexcept>
+#include <algorithm>
+#include <iterator>
+#include <map>
+#include <utility>
+#include <vector>
 
 #include "communication/mpi_session.hpp"
+#include "compqsim/execution_session.hpp"
 
 namespace compqsim {
-namespace {
 
-using orbit_alias_table::append_u64;
-using orbit_alias_table::read_u64;
-
-// Length-prefixed gather to root plus broadcast: every rank receives the
-// concatenation of all ranks' byte strings in rank order.
-std::vector<std::byte> gather_bytes(const std::vector<std::byte>& local) {
-  std::vector<std::byte> prefixed;
-  prefixed.reserve(8 + local.size());
-  append_u64(prefixed, local.size());
-  prefixed.insert(prefixed.end(), local.begin(), local.end());
-  std::vector<std::byte> gathered = communication::gather_bytes_root(prefixed);
-  communication::broadcast_bytes(gathered, 0);
-  std::vector<std::byte> out;
-  std::size_t position = 0;
-  while (position + 8 <= gathered.size()) {
-    const auto length = read_u64(gathered.data() + position);
-    position += 8;
-    if (length > gathered.size() - position)
-      throw std::invalid_argument("compqsim: orbit alias table truncation");
-    out.insert(out.end(), gathered.begin() + position,
-               gathered.begin() + position + length);
-    position += length;
+std::vector<orbit_alias_table::Record> route_orbit_alias_records(
+    const std::vector<orbit_alias_table::Record>& local,
+    const std::function<std::vector<int>(const orbit_alias_table::Record&)>& targets_fn) {
+  std::map<int, std::vector<orbit_alias_table::Record>> per_target;
+  for (const auto& rec : local) {
+    std::vector<int> targets = targets_fn(rec);
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    for (const int dst : targets) {
+      per_target[dst].push_back(rec);
+    }
   }
-  if (position != gathered.size())
-    throw std::invalid_argument("compqsim: orbit alias table trailing bytes");
-  return out;
-}
 
-}  // namespace
+  if (!execution_session_active() || execution_session_info().size <= 1) {
+    const auto own = per_target.find(0);
+    if (own == per_target.end()) return {};
+    return std::move(own->second);
+  }
 
-std::vector<orbit_alias_table::Record> gather_orbit_alias_records(
-    const std::vector<orbit_alias_table::Record>& local) {
-  const auto bytes = gather_bytes(orbit_alias_table::serialize(local));
-  return orbit_alias_table::parse(bytes.data(), bytes.size());
+  std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
+  outgoing.reserve(per_target.size());
+  for (auto& [dst, recs] : per_target) {
+    outgoing.emplace_back(dst, orbit_alias_table::serialize(recs));
+  }
+  const auto incoming = communication::exchange_bytes_sparse(outgoing);
+  std::vector<orbit_alias_table::Record> result;
+  std::size_t est = 0;
+  for (const auto& [src, bytes] : incoming) {
+    static_cast<void>(src);
+    est += bytes.size() / 29;
+  }
+  result.reserve(est);
+  for (const auto& [src, bytes] : incoming) {
+    static_cast<void>(src);
+    auto recs = orbit_alias_table::parse(bytes.data(), bytes.size());
+    result.insert(result.end(), std::make_move_iterator(recs.begin()),
+                  std::make_move_iterator(recs.end()));
+  }
+  return result;
 }
 
 }  // namespace compqsim

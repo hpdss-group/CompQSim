@@ -10,7 +10,7 @@ std::size_t longest_admissible_prefix(const std::vector<std::uint64_t>& cand,
   std::uint64_t used = 0;
   std::size_t prefix = 0;
   for (const std::uint64_t demand : cand) {
-    if (used + demand > budget_bytes) {
+    if (demand > budget_bytes - used) {
       break;
     }
     used += demand;

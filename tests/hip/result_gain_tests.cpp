@@ -29,7 +29,9 @@
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
-#include "runtime/result_factory.hpp"
+#include "runtime/result_parts.hpp"
+using compqsim::detail::SimulationResultParts;
+using compqsim::detail::make_simulation_result;
 
 namespace {
 using namespace compqsim;
@@ -67,7 +69,7 @@ CompressedState mixed_state(const StateLayout& layout,
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = meta;
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
@@ -102,8 +104,8 @@ SimulationResult retained_result(const StateLayout& layout,
   options.codec = native ? "native" : "raw";
   auto state = mixed_state(layout, values, options);
   state.set_reconstruction_gain(gain);
-  return make_simulation_result(std::move(state), StageDistribution::initial(layout, session.size),
-      phase, RunStats{}, options, communication::allocate_run_id());
+  return make_simulation_result(SimulationResultParts{std::move(state), StageDistribution::initial(layout, session.size),
+      phase, RunStats{}, options, communication::allocate_run_id(), options.device_id});
 }
 
 void check_queries(SimulationResult& result, const std::vector<StateAmplitude>& source,
@@ -178,7 +180,7 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));
     while (!op.advance()) {}
-    context.end_group();
+    op.end_group();
     for (auto& block : op.take_outputs()) destination.publish(std::move(block));
   }
   return destination;
@@ -230,9 +232,9 @@ TEST_CASE("host query cache and decode scratch are admitted and released",
   options.codec = "raw";
   options.host_memory_budget_mb = 64;
   auto state = mixed_state(layout, source, options);
-  auto result = make_simulation_result(
+  auto result = make_simulation_result(SimulationResultParts{
       std::move(state), StageDistribution::initial(layout, session.size), 0.0,
-      RunStats{}, options, communication::allocate_run_id());
+      RunStats{}, options, communication::allocate_run_id(), session.local_rank});
 
   auto& manager = memory::MemoryManager::instance();
   const std::uint64_t before = manager.external_host_bytes();
@@ -293,7 +295,7 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
       compression::CompressedBlock alias;
       alias.id = id;
       alias.meta = raw_meta(layout);
-      alias.meta.codec = compression::kCodecOrbitAlias;
+      alias.meta.representation = compqsim::compression::Representation::kAlias;
       alias.meta.payload_len = 0;
       alias.meta.params = compression::OrbitAliasParams{0, 0, 0, 0};
       state.publish(std::move(alias));
@@ -301,7 +303,7 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = raw_meta(layout);
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
@@ -313,13 +315,19 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
   const std::uint64_t cache_bytes =
       layout.block_amplitudes() * sizeof(StateAmplitude);
   {
-    auto result = make_simulation_result(
+    auto result = make_simulation_result(SimulationResultParts{
         std::move(state), StageDistribution::initial(layout, session.size), 0.0,
-        RunStats{}, options, communication::allocate_run_id());
+        RunStats{}, options, communication::allocate_run_id()});
     // Construction charges only the remote-alias index (no cache yet);
     // the first alias query must add exactly the retained cache on top.
     const std::uint64_t before = manager.external_host_bytes();
-    CHECK(before > before_construct);
+    // Per-owner remote-alias index: only the owner rank (rank 0 holds block 0)
+    // retains the remote-alias index; non-owner ranks store 0 remote records.
+    if (session.rank == 0) {
+      CHECK(before > before_construct);
+    } else {
+      CHECK(before == before_construct);
+    }
     // First-ever query is the remote alias block (identity rotation of the
     // owner block): the retained cache must be charged immediately.
     CHECK(result.amplitude(layout.block_amplitudes()) ==
@@ -346,7 +354,7 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
   const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
-  auto context = create_execution_context(options, planned, {}, compression::RuntimeSwitches{});
+  auto context = create_execution_context(options, planned, {}, RuntimeSwitches{});
   const auto initial = artificial_values(planned.layout, true);
   auto state = mixed_state(planned.layout, initial, options);
   state.set_reconstruction_gain(1.234567f);

@@ -11,10 +11,12 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/hip/session/batch_width_selection.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/complex_view.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "backend/workspace_layout.hpp"
 #include "compression/block_format.hpp"
 
@@ -32,9 +34,12 @@ struct ContextMemoryProfile {
   std::uint64_t pinned_host_bytes = 0;
   std::uint64_t diagnostic_device_bytes = 0;
   std::uint64_t alias_device_bytes = 0;
+  std::uint64_t alias_host_bytes = 0;
+  std::uint64_t prior_host_bytes = 0;  // frozen stage product-prior table
   std::uint64_t alias_reload_bytes = 0;
-  std::size_t alias_blocks = 0;
-  bool alias_owner_snapshot = false;
+  std::size_t alias_blocks = 0;       // 解码/快照存储容量(块数)
+  std::size_t alias_slots = 0;        // 比较/测量元数据容量(最大组槽数)
+  bool alias_owner_snapshot = false;  // 任一阶段需完整 Owner 快照(跨组)
   std::size_t structure_capacity = 0;
   std::uint64_t device_bytes(bool second_bank) const {
     return workspace_bytes * (second_bank ? 2 : 1) + io_bytes +
@@ -42,7 +47,8 @@ struct ContextMemoryProfile {
         alias_device_bytes + alias_reload_bytes;
   }
   std::uint64_t host_bytes() const {
-    return pinned_host_bytes + codec_host_bytes + structure_host_bytes;
+    return pinned_host_bytes + codec_host_bytes + structure_host_bytes +
+           alias_host_bytes + prior_host_bytes;
   }
 };
 
@@ -51,6 +57,7 @@ struct ContextMemoryProfile {
 struct ContextGeometry {
   std::uint32_t block_qubits = 0;
   std::uint64_t block_amplitudes = 0;
+  WorkspaceShape workspace{};
   std::uint32_t ws_qubits = 0;
   std::uint64_t ws_amplitudes = 0;
 };
@@ -61,133 +68,61 @@ inline ContextGeometry context_geometry(const ExecutionPlan& plan) {
   if (geometry.block_qubits >= 29)
     throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
   geometry.block_amplitudes = std::uint64_t{1} << geometry.block_qubits;
-  geometry.ws_qubits = geometry.block_qubits;
-  for (const Stage& stage : plan.stages)
-    geometry.ws_qubits = std::max(
-        geometry.ws_qubits,
-        geometry.block_qubits + static_cast<std::uint32_t>(stage.inner.size()));
+  geometry.workspace = workspace_shape(plan);
+  geometry.ws_qubits = geometry.workspace.qubits;
   if (geometry.ws_qubits >= 61)
     throw std::invalid_argument("compqsim: workspace byte size overflows");
   geometry.ws_amplitudes = std::uint64_t{1} << geometry.ws_qubits;
   return geometry;
 }
 
-// 批宽选择的唯一搜索:几何上限与回退规则单点定义;可行性谓词由调用方
-// 注入(构造器:准入物理量+Host 容量;公开估算:预算房间),两处口径不变。
-inline std::size_t select_batch_width_for(
-    bool lossy, double fidelity_budget, std::uint64_t block_amplitudes,
-    std::uint64_t ws_amplitudes, const std::function<bool(std::size_t)>& fits) {
-  using backend::hip::PlanarCodec;
-  if (!lossy || fidelity_budget == 0.0) return 0;
-  // Multichunk blocks use the dedicated directory path without batch slots.
-  if (block_amplitudes > (std::uint64_t{1} << 16)) return 0;
-  const auto limit = std::min<std::uint64_t>(ws_amplitudes / block_amplitudes,
-                                             PlanarCodec::kNativeBatchBlocks);
-  for (std::size_t width = limit; width >= 4; width /= 2)
-    if (fits(width)) return width;
-  return 2;  // 小工作集仍需至少两槽(后续分配点会干净拒绝)
-}
+constexpr unsigned kAuditThreads = 256;
+constexpr unsigned kAuditMaxBlocks = 256;
 
-inline bool plan_has_multigroup(const ExecutionPlan& plan, std::uint64_t block_qubits) {
-  return std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
-    return block_qubits + stage.inner.size() < plan.layout.num_qubits;
-  });
-}
+// 批宽选择的唯一搜索已抽到 batch_width_selection.hpp(不带设备核,
+// 宿主侧可单测);此处仅包含,不再定义。
 
-// 第二工作集决策的唯一实现:溢出保护与谓词注入同点定义。single_rank
-// 是装配层传入的会话资格(驱动仅单 rank 预计算后继组可达第二工作区),
-// 多 rank 不得分配,也不得在容量估算中计入。
-inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigroup,
-                               bool single_rank, std::uint64_t ws_bytes,
-                               std::uint64_t base_device,
-                               const std::function<bool(std::uint64_t)>& fits_total) {
-  return single_rank && lossy && fidelity_budget > 0.0 && multigroup &&
-         ws_bytes <= std::numeric_limits<std::uint64_t>::max() - base_device &&
-         fits_total(base_device + ws_bytes);
-}
+inline constexpr std::uint64_t kMaxStagingSlotBytes = std::uint64_t{32} << 20;
 
-struct AliasWorkspaceRequirement {
-  std::size_t blocks = 0;
-  bool owner_snapshot = false;
-  std::size_t reload_blocks = 0;
-};
-
-// Single source of truth for the Alias workspace covered by budget admission:
-// execution eligibility is derived from the same stage masks and scheduling
-// predicate used by prepare_stage. Without masks (standalone/query contexts)
-// retain the conservative legacy footprint.
-inline AliasWorkspaceRequirement alias_workspace_requirement(
-    const Options& options, const ExecutionPlan& plan, std::size_t rank_count,
-    const std::vector<pauli_orbit::Mask>* orbit_masks, std::uint64_t layout_b,
-    std::uint64_t ws_amplitudes, std::uint64_t block_amplitudes) {
-  AliasWorkspaceRequirement requirement;
-  if (orbit_masks == nullptr) {
-    if (layout_b != 16) return requirement;
-    requirement.blocks = static_cast<std::size_t>(ws_amplitudes / block_amplitudes);
-    requirement.owner_snapshot =
-        rank_count == 1 && plan_has_multigroup(plan, layout_b);
-    requirement.reload_blocks = requirement.blocks;
-    return requirement;
-  }
-  const bool interleaved = options.fidelity_layout == FidelityLayout::kInterleaved;
-  std::size_t first_alias_stage = plan.stages.size();
-  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
-    const pauli_orbit::Mask mask =
-        si < orbit_masks->size() ? (*orbit_masks)[si] : pauli_orbit::Mask{};
-    const auto schedule = pauli_orbit::stage_alias_schedule(
-        plan.layout, plan.stages[si].inner, mask, si, plan.stages.size(),
-        static_cast<int>(rank_count), interleaved);
-    const std::size_t blocks_per_group =
-        std::size_t{1} << plan.stages[si].inner.size();
-    const bool trial_active = layout_b == 16 && schedule.group_order &&
-                              (schedule.group_xor != 0 || schedule.slot_xor != 0);
-    if (trial_active) {
-      requirement.blocks = std::max(requirement.blocks, blocks_per_group);
-      requirement.owner_snapshot =
-          requirement.owner_snapshot || schedule.group_xor != 0;
-    }
-    if (trial_active || schedule.cross_card)
-      first_alias_stage = std::min(first_alias_stage, si);
-  }
-  // Aliases committed in a stage may be reloaded by any later stage's group.
-  if (first_alias_stage < plan.stages.size()) {
-    for (std::size_t si = first_alias_stage + 1; si < plan.stages.size(); ++si)
-      requirement.reload_blocks = std::max(
-          requirement.reload_blocks, std::size_t{1} << plan.stages[si].inner.size());
-  }
-  return requirement;
+inline constexpr std::uint64_t staging_slot_bytes(std::uint64_t raw_block_bytes) noexcept {
+  return raw_block_bytes < kMaxStagingSlotBytes ? raw_block_bytes : kMaxStagingSlotBytes;
 }
 
 inline ContextMemoryProfile estimate_context_profile(
     const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
-    bool norm_audit, std::size_t rank_count = 1,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr) {
+    bool norm_audit) {
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
   const auto geometry = context_geometry(plan);
-  const std::uint32_t layout_b = geometry.block_qubits;
   const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const std::uint64_t raw_block_bytes = block_amplitudes * sizeof(float2);
   profile.workspace_bytes = geometry.ws_amplitudes * sizeof(float2);
-  const bool lossy = compression::is_lossy_codec(options.codec);
+  const bool lossy = (options.codec == "native");
   if (lossy) {
     profile.io_bytes = raw_block_bytes * std::max<std::size_t>(1, batch_width);
     profile.codec_device_bytes = backend::hip::PlanarCodec::estimate_device_bytes(
-        block_amplitudes, workspace_layout, options.codec, batch_width);
+        block_amplitudes, workspace_layout, compression::representation_for_options_codec(options.codec), batch_width);
     profile.codec_host_bytes = backend::hip::PlanarCodec::estimate_host_bytes(
-        block_amplitudes, workspace_layout, options.codec, batch_width);
+        block_amplitudes, workspace_layout, compression::representation_for_options_codec(options.codec), batch_width);
   }
-  if (lossy && options.fidelity_error_budget > 0.0 &&
-      workspace_layout == WorkspaceLayout::kAoS && layout_b <= 16) {
-    const auto alias = alias_workspace_requirement(
-        options, plan, rank_count, orbit_masks, layout_b,
-        geometry.ws_amplitudes, block_amplitudes);
-    if (layout_b == 16) {
-      profile.alias_blocks = alias.blocks;
-      profile.alias_owner_snapshot = alias.owner_snapshot;
-      profile.alias_device_bytes = backend::hip::orbit_alias::Trial::estimate_device_bytes(
-          profile.alias_blocks, profile.alias_owner_snapshot);
-    }
+  if (lossy && options.fidelity_error_budget > 0.0) {
+    const std::size_t structure_cap =
+        backend::hip::structure_geometry_supported(block_amplitudes)
+            ? std::min<std::size_t>(backend::hip::PlanarCodec::kNativeBatchBlocks,
+                                    std::max<std::size_t>(1, batch_width))
+            : 0;
+    const std::size_t scratch =
+        std::max({batch_width, structure_cap, std::size_t{1}});
+    const auto alias = pauli_orbit::alias_workspace_requirement(
+        plan, plan.stage_decisions, geometry.workspace, scratch);
+    profile.alias_blocks = alias.storage_blocks;
+    profile.alias_slots = alias.slots;
+    profile.alias_owner_snapshot = alias.owner_snapshot;
+    profile.alias_device_bytes = backend::hip::orbit_alias::Trial::estimate_device_bytes(
+        profile.alias_slots, profile.alias_blocks,
+        static_cast<std::size_t>(block_amplitudes));
+    profile.alias_host_bytes = backend::hip::orbit_alias::Trial::estimate_host_bytes(
+        profile.alias_slots, static_cast<std::size_t>(block_amplitudes));
     if (batch_width >= 2 && alias.reload_blocks) {
       const auto reload_blocks = std::min<std::size_t>(alias.reload_blocks, batch_width);
       profile.alias_reload_bytes =
@@ -195,38 +130,86 @@ inline ContextMemoryProfile estimate_context_profile(
     }
   }
   if (lossy && options.fidelity_error_budget > 0.0 &&
-      workspace_layout == WorkspaceLayout::kAoS && layout_b == 16) {
+      backend::hip::structure_geometry_supported(block_amplitudes)) {
     profile.structure_capacity =
-        std::min<std::size_t>(32, std::max<std::size_t>(1, batch_width));
+        std::min<std::size_t>(backend::hip::PlanarCodec::kNativeBatchBlocks,
+                              std::max<std::size_t>(1, batch_width));
     profile.structure_device_bytes =
-        backend::hip::NativeStructureCodec::device_bytes(profile.structure_capacity);
+        backend::hip::NativeStructureCodec::device_bytes(
+            profile.structure_capacity, static_cast<unsigned>(block_amplitudes),
+            workspace_layout == WorkspaceLayout::kAoS);
     profile.structure_host_bytes =
-        backend::hip::NativeStructureCodec::host_bytes(profile.structure_capacity);
+        backend::hip::NativeStructureCodec::host_bytes(
+            profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
+    // The frozen stage-prior table lives exactly as long as the
+    // structure codec, so it shares this block's condition.
+    profile.prior_host_bytes = stage_product_prior_accounting_bytes(
+        plan.stages.size(), geometry.block_qubits);
   }
-  profile.pinned_host_bytes = raw_block_bytes * 4;
-  if (norm_audit) profile.diagnostic_device_bytes = sizeof(double);
+  profile.pinned_host_bytes = staging_slot_bytes(raw_block_bytes) * 4;
+  if (norm_audit) profile.diagnostic_device_bytes = kAuditMaxBlocks * sizeof(double);
   return profile;
 }
 
-constexpr unsigned kAuditThreads = 256;
+struct ContextAllocation {
+  ContextMemoryProfile profile;
+  std::size_t batch_width = 0;
+  bool second_bank = false;
+};
 
-template <WorkspaceLayout Layout>
-__global__ void audit_energy_kernel(backend::hip::ConstComplexView input,
-                                    std::uint64_t count, double* out) {
-  __shared__ double shared[kAuditThreads];
-  double local = 0.0;
-  for (std::uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
-       i += gridDim.x * blockDim.x) {
-    const auto v = backend::hip::load<Layout>(input, i);
-    local += double(v.x) * v.x + double(v.y) * v.y;
+// Preflight and construction must choose the same width and bank count for the
+// same room, while respecting plan.config.workspace across all block widths.
+template <class FitsDevice, class FitsHost>
+inline ContextAllocation select_context_allocation(
+    const Options& options, const ExecutionPlan& plan, const ContextGeometry& geometry,
+    bool norm_audit, std::size_t ranks,
+    FitsDevice fits_device, FitsHost fits_host) {
+  const bool lossy = (options.codec == "native");
+  const bool controlled = lossy && options.fidelity_error_budget > 0.0;
+  const auto mode = plan.config.workspace;
+  const bool overlap = controlled && geometry.workspace.max_groups > ranks &&
+                       mode != WorkspaceMode::kSingle;
+  if (mode == WorkspaceMode::kPipeline && !overlap)
+    throw std::invalid_argument("compqsim: pipeline requires consecutive groups per rank");
+
+  const auto fits_two_banks = [&](const ContextMemoryProfile& profile) {
+    const auto base = profile.device_bytes(false);
+    return profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+           fits_device(base + profile.workspace_bytes);
+  };
+
+  if (mode == WorkspaceMode::kPipeline) {
+    const auto fits_pipeline = [&](std::size_t width) {
+      const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+      return fits_two_banks(profile) && fits_host(profile.host_bytes());
+    };
+    const std::size_t width = select_batch_width_for(
+        lossy, options.fidelity_error_budget, geometry.block_amplitudes,
+        geometry.ws_amplitudes, fits_pipeline, plan.config.codec_batch_cap);
+    const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+    if (!fits_two_banks(profile))
+      throw std::runtime_error("compqsim: planned pipeline exceeds current device capacity");
+    return {profile, width, true};
   }
-  shared[threadIdx.x] = local;
-  __syncthreads();
-  for (unsigned stride = kAuditThreads / 2; stride; stride >>= 1) {
-    if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
-    __syncthreads();
+
+  const auto fits_single = [&](std::size_t width) {
+    const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+    return fits_device(profile.device_bytes(false)) && fits_host(profile.host_bytes());
+  };
+  const std::size_t width = select_batch_width_for(
+      lossy, options.fidelity_error_budget, geometry.block_amplitudes,
+      geometry.ws_amplitudes, fits_single, plan.config.codec_batch_cap);
+  const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+  const bool second = overlap && fits_two_banks(profile);
+  // Never trade an eligible second bank for a wider 64-block certificate over 32.
+  if (overlap && !second && width > backend::hip::PlanarCodec::kBaseBatchBlocks) {
+    const std::size_t base_width = backend::hip::PlanarCodec::kBaseBatchBlocks;
+    const auto base_profile = estimate_context_profile(options, plan, base_width, norm_audit);
+    if (fits_two_banks(base_profile) && fits_host(base_profile.host_bytes())) {
+      return {base_profile, base_width, true};
+    }
   }
-  if (!threadIdx.x) out[blockIdx.x] = shared[0];
+  return {profile, width, second};
 }
 
 }  // namespace context_planning

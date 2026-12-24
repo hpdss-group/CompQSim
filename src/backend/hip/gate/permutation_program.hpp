@@ -34,14 +34,21 @@ inline std::uint64_t xor_src(const PreparedGate& g) {
 // A wire contains its input XOR the parity of delta[q]. Bit 63 is the
 // constant one. Both permutation and phase matching need the same affine map.
 struct AffineMap {
-  std::uint64_t delta[64]{}, changed = 0;
+  std::uint64_t delta[64];
+  std::uint64_t changed = 0;
+
+  std::uint64_t get(std::uint32_t q) const {
+    return (changed & (std::uint64_t{1} << q)) ? delta[q] : 0;
+  }
 
   void append(const PreparedGate& g) {
     const bool cx = g.type == GateType::CX;
+    const auto dst_q = cx ? g.q1 : g.q0;
     const auto mask = xor_dst(g);
-    auto& row = delta[cx ? g.q1 : g.q0];
-    row ^= cx ? (delta[g.q0] ^ g.mask0) : PermutationProgram::one;
-    if (row) changed |= mask;
+    const auto cur = (changed & mask) ? delta[dst_q] : 0;
+    const auto next = cur ^ (cx ? (get(g.q0) ^ g.mask0) : PermutationProgram::one);
+    delta[dst_q] = next;
+    if (next) changed |= mask;
     else changed &= ~mask;
   }
 };

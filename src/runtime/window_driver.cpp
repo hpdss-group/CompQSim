@@ -1,11 +1,11 @@
 #include "runtime/window_driver.hpp"
+#include "runtime/runtime.hpp"
 #include "runtime/window_driver_internal.hpp"
 #include "runtime/window_costs.hpp"
+#include "runtime/window_admission.hpp"
 #include "state/orbit_alias_table.hpp"
-#include "runtime/native_orbit_schedule.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -19,12 +19,11 @@
 #include <vector>
 
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
 #include "compression/envelope_format.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "core/layout.hpp"
 #include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
@@ -34,7 +33,6 @@
 #include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "compression/stage_fidelity.hpp"
-#include "runtime/window_scheduler.hpp"
 
 
 namespace compqsim {
@@ -76,27 +74,17 @@ void verify_stage_distribution(const BlockGroupIterator& it,
 }
 
 
-// ---- Window admission: independent width and prefetch reductions ----
+// ---- Stage quality reduction ----
 
-compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks,
+compression::StageQuality reduce_quality(const StageQualityRecords& blocks, std::uint64_t expected_blocks,
                                          const compression::NumericBound& bound) {
   // Five quality moments, followed by nonfinite and total block counts.
-  std::array<double, 7> sums{};
-  sums[6] = double(blocks.size());
-  for (const auto& b : blocks) {
-    sums[0] += b.moments.n;
-    sums[1] += b.moments.o;
-    sums[2] += b.moments.d_re;
-    sums[3] += b.moments.d_im;
-    sums[4] += b.moments.e;
-    sums[5] += double(b.moments.nonfinite != 0);
-  }
+  auto sums = blocks.local_sums();
   communication::allreduce_sum_f64_span(sums.data(), sums.size());
   if (sums[6] != double(expected_blocks)) throw_protocol("incomplete stage quality summaries");
   const std::complex<double> projection = sums[0] > 0
       ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};
-  double residual = 0.0;
-  for (const auto& b : blocks) residual += compression::corrected_residual(b, projection, bound);
+  double residual = blocks.residual_sum(projection, bound);
   residual = communication::allreduce_sum_f64(residual);
   compression::QualityMoments moments;
   moments.n = sums[0]; moments.o = sums[1];
@@ -109,60 +97,17 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
 
 using window_detail::StageMode;
 using window_detail::build_alias_table;
-using window_detail::fetch_owner_blocks;
 using window_detail::run_window_pipeline;
+using window_detail::StageRunContext;
 
-StageOwnerPricing price_stage_owners(
-    const std::vector<orbit_alias_table::Record>& alias_table,
-    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
-    const Options& options, const StateLayout& layout, int me) {
-  StageOwnerPricing pricing;
-  // 请求在构造端按首次出现顺序去重一次:计价与后续定向传输读同一份
-  // 序列;窗口请求按组内互异块 id 生成,两个生成端都保证 (owner,
-  // requester) 唯一,传输端不再二次去重。
-  std::set<std::pair<BlockId, int>> seen_requests;
-  for (const auto& entry : alias_table) {
-    const int executor = next.holder(entry.alias);
-    if (current.holder(entry.owner) == executor) {
-      // Locally served read: the executor reloads the owner from the
-      // owner holder's source state, so retirement must gate on it.
-      pricing.local_refs.emplace_back(entry.alias, entry.owner);
-    } else {
-      // Remote read: discharged by the targeted transfer below.
-      if (seen_requests.insert({entry.owner, executor}).second)
-        pricing.requests.emplace_back(entry.owner, executor);
-    }
-  }
-  if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
-    const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
-    // Options.codec 经校验仅 native/raw,二者编码上界恒为整块字节数。
-    const std::uint64_t cap = layout.block_bytes();
-    std::uint64_t increment = 0;
-    for (const auto& [owner, requester] : pricing.requests) {
-      const int holder = current.holder(owner);
-      if (requester == me && holder != me) {
-        increment += cross_card_transfer_charge(cap, envelope, true, false);
-      } else if (holder == me && requester != me && state.is_held(owner)) {
-        const auto& owner_block = state.read_held(owner);
-        increment += cross_card_transfer_charge(
-            owner_block.meta.payload_len, envelope, false,
-            owner_block.payload.tier == MemoryTier::kDevice);
-      }
-    }
-    pricing.increment = increment;
-    const std::uint64_t room = host_room_bytes(options);
-    if (increment > room)
-      pricing.error = "cross-card alias owner fetch exceeds the host budget";
-  }
-  return pricing;
-}
+
 
 namespace {
 
 // 单 stage 本地准备结果(纯本地计算,无集体):模式、数值界、报价与
-// 别名调度。全局 Alias 收集、本地计价与预订、协调归约、按需取包按
+// 别名调度。分布式 Alias 路由、本地计价与预订、协调归约、按需取包按
 // execute_distributed 的显式阶段序在其后依次发生(见主循环注释);
-// cross_card.distribution 由驱动指回 next_distribution。
+// next 分布由驱动在本结果之后按 decision.schedule 构造。
 struct StagePreparation {
   compression::TrialProposal proposal;
   bool exact_fallback = false;
@@ -172,21 +117,27 @@ struct StagePreparation {
   std::uint64_t stage_bmax = 0;
   compression::NumericBound stage_numeric_bound;
   StageMode mode = StageMode::kRaw;
-  std::optional<pauli_orbit::GroupSchedule> group_order;
-  CrossCardAliasPlan cross_card;
+  pauli_orbit::StageScheduleDecision decision;
 };
 
 StagePreparation prepare_stage(
     const ExecutionPlan& plan, std::size_t si, int R,
     int me, bool native_codec, const compression::ErrorController& controller,
-    const Options& options, const BlockGroupIterator& it,
-    const pauli_orbit::Mask& orbit_mask,
+    const Options& options,
+    const pauli_orbit::StageScheduleDecision& planned_decision,
     std::chrono::steady_clock::time_point& stage_start) {
   const Stage& stage = plan.stages[si];
   const std::uint32_t b = plan.layout.block_qubits;
   StagePreparation prepared;
   auto& proposal = prepared.proposal;
   proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
+  // Unique decision source: the plan owns the stage geometry/access schedule;
+  // runtime only lowers trial_active when the codec is exact or the certified
+  // envelope falls back to exact below.
+  prepared.decision = planned_decision;
+  if (!native_codec || proposal.exact) prepared.decision.trial_active = false;
+  if (prepared.decision.schedule.ranks != R)
+    throw std::invalid_argument("compqsim: plan stage decision rank count mismatch");
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
   // instead: delta (the cumulative loss limit) is retained and only tau is
@@ -200,7 +151,8 @@ StagePreparation prepare_stage(
   // 时点与全体一致失败语义不变。
   if (native_codec) {
     try {
-      prepared.stage_bmax = stage_block_bound(plan.layout, stage.inner, R);
+      prepared.stage_bmax =
+          stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
       prepared.stage_numeric_bound =
           compression::numeric_bound(b, prepared.stage_bmax, R);
     } catch (const std::exception& error) {
@@ -215,9 +167,16 @@ StagePreparation prepare_stage(
           options.fidelity_error_budget, controller, proposal, plan.stages.size(),
           prepared.stage_numeric_bound);
       if (!prepared.stage_offers) {
+        // Exact fallback closes only the trial switch; placement/access
+        // geometry and the reserved alias workspace remain unchanged.
         prepared.exact_fallback = true;
         proposal.exact = true;
         proposal.tau = 0.0;
+        prepared.decision.trial_active = false;
+        prepared.stage_bmax =
+            stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
+        prepared.stage_numeric_bound =
+            compression::numeric_bound(b, prepared.stage_bmax, R);
         if (me == 0)
           std::fprintf(stderr,
                        "STAGE_EXACT_FALLBACK stage=%zu budget=%.17g delta=%.17g: "
@@ -231,21 +190,6 @@ StagePreparation prepare_stage(
   prepared.mode = !native_codec ? StageMode::kRaw
                                 : (proposal.exact ? StageMode::kNativeExact
                                                   : StageMode::kNativeLossy);
-  auto& cross_card = prepared.cross_card;
-  if (prepared.mode == StageMode::kNativeLossy) {
-    const auto schedule = pauli_orbit::stage_alias_schedule(
-        plan.layout, stage.inner, orbit_mask, si, plan.stages.size(), R,
-        options.fidelity_layout == FidelityLayout::kInterleaved);
-    if (schedule.group_order) {
-      prepared.group_order.emplace(it, orbit_mask.flip);
-    } else if (schedule.cross_card) {
-      cross_card.active = true;
-      cross_card.mask = orbit_mask;
-      cross_card.group_xor = schedule.group_xor;
-      cross_card.local_xor = schedule.local_xor;
-      cross_card.block_xor = orbit_mask.flip >> b;
-    }
-  }
   // 阶段计时起点保持原位:探针不计入、其后收集/计价/预订/取包计入
   // (与拆分前一致墙钟来源)。
   stage_start = std::chrono::steady_clock::now();
@@ -292,12 +236,12 @@ void commit_stage(const StageCommitParams& params) {
   {
     // 质量缓冲在本次归约期间与设备读回共存;作用域结束(含异常)即清零
     // 登记。缓存与长期索引仍由结果对象自行登记。
-    auto quality_blocks = context.take_trial_quality();
+    auto quality_blocks = context.take_quality_for_reduction();
     memory::HostLease quality_lease(
         "trial-quality:" + std::to_string(candidate.storage_set()),
-        quality_blocks.capacity() * sizeof(compression::BlockQuality));
+        quality_blocks.host_bytes());
     raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), params.stage_bound);
-    std::vector<compression::BlockQuality>().swap(quality_blocks);
+    quality_blocks = {};
   }
 
   const auto limits = context.certified_stage_limits();
@@ -363,7 +307,6 @@ void commit_stage(const StageCommitParams& params) {
 
   std::swap(state, candidate);
   controller.commit(quality);
-  communication::session_barrier();
   trial.cumulative_log_norm_lower = controller.used_log_norm_lower();
   trial.cumulative_log_norm_upper = controller.used_log_norm_upper();
   trial.certificate_lower = std::exp(controller.used_log_norm_lower()) *
@@ -380,10 +323,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const Options& options, ExecutionContext& context,
                                       communication::BlockExchange& exchange,
                                       const WindowScheduler& scheduler,
-                                      const compression::RuntimeSwitches& switches,
+                                      const RuntimeSwitches& switches,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
-                                       void* stage_capture_user) {
+                                      void* stage_capture_user, std::optional<StageDistribution> seed) {
   validate_plan_for_execute(plan, state.layout(), options);
   // 运行时开关由 simulate 启动时从单一 env 捕获派生并透传:trace 路径在
   // 整个执行期间固定,各事件不再逐次 getenv(进程外修改 env 不影响在途
@@ -407,17 +350,53 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const std::uint64_t block_bytes = plan.layout.block_bytes();
   RunStats& stats = context.stats();
 
-  // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
+  // 当前分布:首段直接生成或初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
   // Stage 内组不相交 ⇒ 窗口 N+1 的输入源仍是上一 Stage 的分布(未被本
   // Stage 更早窗口触碰),源推导因此静态可靠。
-  StageDistribution current = StageDistribution::initial(plan.layout, R);
+  const bool freshly_initialized = seed.has_value();
+  StageDistribution current = seed ? std::move(*seed) : StageDistribution::initial(plan.layout, R);
 
   // codec 合约由 Options::validate 保证仅 native/raw,故 native 与"受控"恒等;
   // 循环内每 stage 的确切语义由 StageMode 表达,不再层层派生布尔。
-  const bool native_codec = options.codec == compression::kCodecNative;
+  const bool native_codec = options.codec == "native";
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), options.fidelity_strategy);
 
+  // Unique decision source: plan.stage_decisions (validate_plan_for_execute
+  // above requires one per stage; plan() binds the session topology there).
+  const std::vector<pauli_orbit::StageScheduleDecision>& stage_decisions =
+      plan.stage_decisions;
+
+  // Compile coordinate changes once, without predicting packet lengths or
+  // allocating per-block maps. Eligibility depends only on shared plan facts.
+  std::vector<std::optional<StageRoute>> routes;
+  if (R > 1 && native_codec &&
+      !admission_participates(options.window_host_budget_mb, options.host_memory_budget_mb,
+                              kContractChecks)) {
+    routes.resize(plan.stages.size());
+    for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+      if (i == 0 ? !freshly_initialized : stage_decisions[i - 1].trial_active) continue;
+      BlockGroupIterator target(plan.layout, plan.stages[i].inner);
+      if (i == 0) {
+        routes[i] = StageRoute::compile(current, target);
+      } else {
+        auto source = stage_decisions[i - 1].schedule;
+        source.shift = scheduler.policy() == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
+        routes[i] = StageRoute::compile(
+            StageDistribution(plan.layout, plan.stages[i - 1].inner, source), target);
+      }
+    }
+  }
+
+  // Only homogeneous two-node runs use stage prefetch. Topology is global,
+  // but a single rank with an explicit memory budget must veto it for all.
+  window_detail::StagePrefetch prefetch{plan, {}, {}};
+  const auto mesh = communication::session_topology();
+  const bool may_prefetch = R > 1 && native_codec && !kContractChecks && mesh &&
+      mesh->node_count == 2 && mesh->homogeneous() &&
+      communication::allreduce_and(!options.device_memory_budget_mb &&
+                                   !options.host_memory_budget_mb &&
+                                   !options.window_host_budget_mb);
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
     const Stage& stage = plan.stages[si];
@@ -427,23 +406,29 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const std::uint64_t bpg = it.blocks_per_group();
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
-    auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     std::chrono::steady_clock::time_point stage_start;
     // Stage phase order (collectives only where noted; every rank follows
     // the same sequence, including ranks with no alias records):
     //   1 local preparation (prepare_stage, pure local; stage_start set
     //     at its end, so later phases count into the stage wall time)
-    //   2 global alias gather (build_alias_table; collective even when
-    //     this rank's table is empty, Native multi-rank stages only)
-    //   3 local pricing + reservation (price_stage_owners, then the
-    //     candidate/begin-stage checks inside the reservation try below)
+    //   2 distributed per-peer alias routing (build_alias_table;
+    //     collective even when this rank's table is empty, Native
+    //     multi-rank stages only)
+    //   3 local pricing + reservation (candidate/begin-stage checks inside
+    //     the reservation try below; window admission now prices first-visit
+    //     owner transfers together with ordinary inputs)
     //   4 coordination reduction (the reservation allreduce_and, as before)
-    //   5 on-demand owner fetch (exchange, only with remote requests)
-    //   6 window execution (run_window_pipeline) and stage commit
+    //   5 window execution (run_window_pipeline) including first-touch owner
+    //     transfers in the unified window exchange, then stage commit
     //     (commit_stage quality/audit/count reductions, unchanged)
+    auto planned_decision = stage_decisions[si];
+    planned_decision.schedule.shift =
+        scheduler.policy() == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
     StagePreparation prepared = prepare_stage(
-        plan, si, R, me, native_codec, controller, options, it, orbit_mask,
+        plan, si, R, me, native_codec, controller, options, planned_decision,
         stage_start);
+    auto next_distribution =
+        StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);
     auto& proposal = prepared.proposal;
     const bool exact_fallback = prepared.exact_fallback;
     auto& stage_offers = prepared.stage_offers;
@@ -452,50 +437,43 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const std::uint64_t stage_bmax = prepared.stage_bmax;
     const auto& stage_numeric_bound = prepared.stage_numeric_bound;
     const StageMode mode = prepared.mode;
-    auto& group_order = prepared.group_order;
-    auto& cross_card = prepared.cross_card;
-    cross_card.distribution = &next_distribution;
-    // Phase 2+3 (alias gather/pricing): the executor of an alias block's
-    // group this stage reloads it, so each remote owner is fetched only to
-    // that rank. The fetch itself happens in phase 5 after the reservation
-    // reduction succeeds; the cross-card host increment (new receive
-    // leases + frames coexist with still-held previous owners until
-    // replacement) is priced here (locally) and folded into the phase-4
-    // reservation instead of adding a new collective.
-    std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
-    std::vector<std::pair<BlockId, int>> stage_owner_requests;
-    std::string stage_owner_error;
-    std::uint64_t stage_owner_increment = 0;
-    if (mode != StageMode::kRaw && R > 1) {
-      const auto alias_table = build_alias_table(state);
-      StageOwnerPricing pricing = price_stage_owners(
-          alias_table, current, next_distribution, state, options, plan.layout, me);
-      alias_table_refs = std::move(pricing.local_refs);
-      stage_owner_requests = std::move(pricing.requests);
-      stage_owner_increment = pricing.increment;
-      stage_owner_error = std::move(pricing.error);
+    const auto& decision = prepared.decision;
+    // Phase 2 (alias routing): the stage-start route record (29 B per alias)
+    // is routed once to the owner source and alias destination. Owner packets
+    // are transferred on first visit inside the unified window exchange and
+    // kAlias metadata is synthesized locally at the destination; needs_ref
+    // entries gate source retirement through SourceRetirement.
+    StageAliasPlan alias_plan;
+    // An eligible input came from initialization or an alias-free stage.
+    // Use the old collective for every potentially dynamic owner relation.
+    const auto* route = !routes.empty() && routes[si] ? &*routes[si] : nullptr;
+    const bool alias_metadata_routed = !route && mode != StageMode::kRaw && R > 1;
+    if (alias_metadata_routed) {
+      const auto alias_table = build_alias_table(state, current, next_distribution);
+      alias_plan = build_stage_alias_plan(alias_table, current, next_distribution, it,
+                                          decision.schedule, me);
     }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
     if (mode != StageMode::kRaw) {
       candidate = std::make_unique<CompressedState>(plan.layout, me, R,
                                                     communication::allocate_run_id());
+      if (use_zero_directory(options, plan.layout))
+        candidate->enable_zero_directory();
       std::string reservation_error;
       try {
-        if (!stage_owner_error.empty())
-          throw std::logic_error(stage_owner_error);
         if (!stage_bound_error.empty())
           throw std::logic_error(stage_bound_error);
-        std::uint64_t max_held = 0;
-        for (int rank = 0; rank < R; ++rank)
-          max_held = std::max(max_held, next_distribution.held_count(rank));
+        const std::uint64_t max_held = next_distribution.schedule().max_held_groups() * bpg;
         if (stage_bmax < max_held)
           throw std::logic_error("stage block bound is below the distribution held_count");
         CompressionStageConfig stage_config;
         stage_config.stage = si;
         stage_config.held_blocks = next_distribution.held_count(me);
+        stage_config.reduce_only = true;
         stage_config.blocks_per_group = bpg;
         stage_config.rank_count = R;
+        stage_config.schedule = decision.schedule;
         stage_config.exact = proposal.exact;
         stage_config.numeric_bound = stage_numeric_bound;
         stage_config.norm_audit = norm_audit;
@@ -509,8 +487,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         }
         context.begin_compression_stage(stage_config);
-        if (!stage_owner_fetch_admissible(stage_owner_increment, options))
-          throw std::logic_error("cross-card alias owner fetch exceeds the host budget");
         if (!proposal.exact && !context.certified_stage_limits())
           throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
@@ -523,34 +499,25 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
     }
     CompressedState& destination = mode != StageMode::kRaw ? *candidate : state;
-    // Phase 5: on-demand remote owner fetch (exchange collective; every
-    // rank enters begin() with the same derived request list).
-    if (mode != StageMode::kRaw && R > 1) {
-      std::vector<compression::CompressedBlock> owners;
-      if (!stage_owner_requests.empty())
-        owners = fetch_owner_blocks(state, current, me, exchange, stage_owner_requests);
-      context.replace_remote_alias_owners(std::move(owners));
-    }
+    if (mode != StageMode::kRaw) context.replace_remote_alias_owners({});
     const auto native_before = stats.native_compress_calls;
     const auto native_planes_before = stats.native_planes;
     const auto comp_before = stats.codec_compress_ms;
     const auto validation_before = stats.codec_validation_ms;
-    const auto* attempt_order =
-        group_order && mode == StageMode::kNativeLossy ? &*group_order : nullptr;
     if (orbit_masks) {
+      const bool trial = decision.trial_active;
       context.configure_orbit_group_order(
-          attempt_order ? orbit_mask : pauli_orbit::Mask{},
-          attempt_order ? attempt_order->group_xor() : 0,
-          attempt_order ? attempt_order->slot_xor() : 0,
-          attempt_order ? attempt_order->local_xor() : 0);
+          trial ? orbit_mask : pauli_orbit::Mask{},
+          trial && decision.schedule.pair ? decision.schedule.group_xor : 0,
+          trial ? static_cast<std::uint64_t>(decision.slot_xor) : 0,
+          trial ? decision.local_xor : 0);
     }
-    context.configure_cross_card_alias(cross_card.active && mode == StageMode::kNativeLossy);
     // Phase 6: window execution, then the stage commit reductions below.
-    const auto packet_totals = run_window_pipeline(
-        it, prep, current, state, destination, options, context, exchange, scheduler,
-        si, mode, attempt_order,
-        cross_card.active && mode == StageMode::kNativeLossy ? &cross_card : nullptr,
-        mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr, trace_path);
+    StageRunContext run_ctx{prep, current, state, destination, options, context, exchange,
+                            scheduler, si, mode, decision,
+                            alias_metadata_routed ? &alias_plan : nullptr,
+                            trace_path, route, may_prefetch ? &prefetch : nullptr};
+    const auto packet_totals = run_window_pipeline(it, run_ctx);
 
     if constexpr (kContractChecks) {
       verify_stage_distribution(it, next_distribution, destination, bpg, me);
@@ -572,6 +539,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     current = std::move(next_distribution);
     if constexpr (kProfiling) stats.stages++;
   }
+
+  stats.stage_prefetch_stages_started = prefetch.stages_started;
+  stats.stage_prefetch_packets_sent = prefetch.packets_sent;
+  stats.stage_prefetch_packets_received = prefetch.packets_received;
+  stats.stage_prefetch_packets_consumed = prefetch.packets_consumed;
+  stats.stage_prefetch_duplicates_suppressed = prefetch.duplicates_suppressed;
 
   if constexpr (kProfiling) {
     stats.execute_wall_ms = ms_since(t0);

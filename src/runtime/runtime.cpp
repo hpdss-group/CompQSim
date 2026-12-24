@@ -1,4 +1,5 @@
 #include "runtime/runtime.hpp"
+#include "runtime/distribution.hpp"
 #include "core/errors.hpp"
 
 #include <cstring>
@@ -6,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/execution_context.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/host_lease.hpp"
@@ -20,10 +22,10 @@ namespace compqsim {
 // 载荷与池保留总量;触发点不变(init + 每提交安全点),失败仍归执行类 Abort。
 void check_host_budget(const Options& options,
                        std::uint64_t pending_bytes, std::uint64_t block_count) {
+  auto& manager = memory::MemoryManager::instance();
   if (options.host_memory_budget_mb == 0) {
     return;
   }
-  auto& manager = memory::MemoryManager::instance();
   const std::uint64_t meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
   const auto total_required = [&] {
     const memory::HostUsage host = manager.host_usage();
@@ -48,24 +50,34 @@ void check_host_budget(const Options& options,
 }
 
 void initialize_state(CompressedState& state, const Options& options,
-                      ExecutionContext& context) {
+                      ExecutionContext& context,
+                      const HostPressureReclaim* reclaim, const StageDistribution* first) {
+  // 实际需求预算门:先按本次待分配量由注入回收消除真实压力,再复查。
+  const auto ensure_budget = [&](std::uint64_t pending_bytes, std::uint64_t block_count) {
+    if (reclaim != nullptr) (*reclaim)(options, pending_bytes, block_count);
+    check_host_budget(options, pending_bytes, block_count);
+  };
   [[maybe_unused]] const auto t0 = profile_now();
   const auto& layout = state.layout();
+  if (layout.block_qubits > 28) {
+    throw_invalid("initialize_state: block_qubits > 28 exceeds u32 BlockMeta payload range");
+  }
   auto& manager = memory::MemoryManager::instance();
-  for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
-    const BlockId id = state.initial_block_id(k);
+  const bool bulk_zero = use_zero_directory(options, layout);
+  if (bulk_zero) state.enable_zero_directory();
+  const auto publish = [&](BlockId id) {
     compression::CompressedBlock block;
     block.id = id;
     block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
     // Initialization is exact and outside the stage budget. A zero marker avoids
     // materializing all empty blocks without introducing unbudgeted compression.
-    if (id != 0 && options.codec != compression::kCodecRaw) {
-      check_host_budget(options, 0, 1);
-      block.meta.codec = compression::kCodecZero;
+    if (id != 0 && options.codec != "raw") {
+      ensure_budget(0, 1);
+      block.meta.representation = compqsim::compression::Representation::kZero;
       block.meta.params = compression::ZeroParams{};
     } else {
       block.meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-      check_host_budget(options, layout.block_bytes(), 1);
+      ensure_budget(layout.block_bytes(), 1);
       memory::HostLease seed("seed:" + std::to_string(state.storage_set()),
                              layout.block_bytes());
       std::vector<StateAmplitude> values(layout.block_amplitudes(), {0.0f, 0.0f});
@@ -73,7 +85,7 @@ void initialize_state(CompressedState& state, const Options& options,
       block.payload = manager.try_allocate_device(layout.block_bytes(), options.device_id,
                                                    options.device_memory_budget_mb);
       if (block.payload.null()) {
-        check_host_budget(options, layout.block_bytes(), 1);
+        ensure_budget(layout.block_bytes(), 1);
         block.payload = manager.allocate_payload(layout.block_bytes());
         std::memcpy(manager.host_write(block.payload, layout.block_bytes()), values.data(),
                     layout.block_bytes());
@@ -85,8 +97,24 @@ void initialize_state(CompressedState& state, const Options& options,
       }
     }
     state.publish(std::move(block));
+  };
+  const int rank = state.shard_rank();
+  if (first) {
+    const auto& it = first->iterator();
+    for (std::uint64_t i = 0; i < first->schedule().held_groups(rank); ++i) {
+      const auto group = first->local_group(rank, i);
+      if (bulk_zero && group != 0) {
+        state.publish_zero_group(it, group);
+        continue;
+      }
+      for (std::uint64_t slot = 0; slot < it.blocks_per_group(); ++slot)
+        publish(it.block_id(group, slot));
+    }
+  } else {
+    for (std::uint64_t k = 0; k < state.initial_block_count(); ++k)
+      publish(state.initial_block_id(k));
   }
-  if (state.held_count() != state.initial_block_count())
+  if (state.held_count() != (first ? first->held_count(rank) : state.initial_block_count()))
     throw_invalid("initialization: state incomplete");
   if constexpr (kProfiling) context.stats().init_wall_ms = ms_since(t0);
   context.stats().encode_round_error_bounds.push_back(0.0);

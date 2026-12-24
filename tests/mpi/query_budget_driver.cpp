@@ -13,7 +13,9 @@
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
-#include "runtime/result_factory.hpp"
+#include "runtime/result_parts.hpp"
+using compqsim::detail::SimulationResultParts;
+using compqsim::detail::make_simulation_result;
 #include "runtime/runtime.hpp"
 #include "support/block_fixture.hpp"
 
@@ -50,9 +52,9 @@ int main(int argc, char** argv) {
   // does not. This is the exact boundary the query admission must reject.
   compqsim::check_host_budget(options, 0, 0);
 
-  compqsim::SimulationResult result = compqsim::make_simulation_result(
+  compqsim::SimulationResult result = compqsim::detail::make_simulation_result(SimulationResultParts{
       std::move(state), compqsim::StageDistribution::initial(layout, info.size),
-      0.0, compqsim::RunStats{}, options, run_id);
+      0.0, compqsim::RunStats{}, options, run_id});
 
   std::fprintf(stderr,
                "[rank %d] QUERY-BUDGET-DRIVER query needs an unadmitted cache\n",

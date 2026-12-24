@@ -81,8 +81,23 @@ std::uint64_t CompressedState::held_count() const noexcept {
   return set_ == 0 ? 0 : memory::MemoryManager::instance().block_count(set_);
 }
 
+void CompressedState::enable_zero_directory() {
+  if (layout_.block_qubits <= 28)
+    memory::MemoryManager::instance().enable_zero_directory(
+        set_, static_cast<std::uint32_t>(layout_.block_amplitudes()));
+}
+
+void CompressedState::publish_zero_group(const BlockGroupIterator& it, std::uint64_t group) {
+  if (it.layout() != layout_) throw_invalid("zero group layout mismatch");
+  memory::MemoryManager::instance().install_zero_group(set_, it, group);
+}
+
+void CompressedState::discard_zero_remainder(std::uint64_t expected) {
+  memory::MemoryManager::instance().discard_zero_remainder(set_, expected);
+}
+
 bool CompressedState::is_held(BlockId id) const noexcept {
-  return set_ != 0 && memory::MemoryManager::instance().find_block(set_, id) != nullptr;
+  return set_ != 0 && memory::MemoryManager::instance().has_block(set_, id);
 }
 
 const compression::CompressedBlock& CompressedState::read_held(BlockId id) const {
@@ -128,7 +143,7 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
 
 const std::byte* CompressedState::host_materialize(BlockId id) {
   const compression::CompressedBlock& block = read_held(id);
-  if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
+  if (!block.meta.payload_len && block.meta.representation == compqsim::compression::Representation::kZero) return nullptr;
   auto& manager = memory::MemoryManager::instance();
   if (block.payload.tier == MemoryTier::kDevice) {
     manager.demote_block(set_, id);  // Updates this record in place.

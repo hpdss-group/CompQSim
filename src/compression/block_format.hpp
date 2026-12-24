@@ -15,7 +15,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <variant>
 
@@ -26,34 +25,93 @@
 namespace compqsim {
 namespace compression {
 
-inline constexpr const char* kCodecRaw = "raw";
-inline constexpr const char* kCodecNative = "native";
-inline constexpr const char* kCodecZero = "zero";
-inline constexpr const char* kCodecOrbitAlias = "orbit_alias";
-inline constexpr const char* kCodecTemplate = "index_template";
-inline constexpr const char* kCodecReal = "real_projection";
+// 统一表示家族(封闭枚举;精确性是属性而非层级,见 exactness())。
+// Raw / Structural(Zero、Constant/Sparse/Product)/ Quantized / Alias。
+// Structural 的 Constant/Sparse/精确 Product 子类与有损 Product 由模板
+// 载荷头(kind 字节)+ 外层表示共同区分;Zero 无载荷。
+// 线格式 id 即枚举序(kLossyProduct=6 自 kFormatVersion=5 起;旧版本不读取)。
+enum class Representation : std::uint8_t {
+  kRaw = 0,
+  kZero = 1,
+  kStructural = 2,
+  kQuantized = 3,
+  kReal = 4,
+  kAlias = 5,
+  kLossyProduct = 6,
+};
 
-inline bool is_real_projection_codec(std::string_view codec) {
-  return codec == kCodecReal;
+// 精确性属性:Raw/Zero/Structural 精确重建;Quantized/Real/LossyProduct
+// 为有损(误差界 >0 或实测矩非恒等);Alias 的精确性取决于 Owner。
+enum class Exactness : std::uint8_t { kExact, kLossy, kDerived };
+
+inline constexpr Exactness exactness(Representation representation) noexcept {
+  switch (representation) {
+    case Representation::kRaw:
+    case Representation::kZero:
+    case Representation::kStructural: return Exactness::kExact;
+    case Representation::kQuantized:
+    case Representation::kReal:
+    case Representation::kLossyProduct: return Exactness::kLossy;
+    case Representation::kAlias: return Exactness::kDerived;
+  }
+  return Exactness::kLossy;
 }
 
-// 结构 codec(NativeStructureCodec 路径):模板与实数投影两类包。
-inline bool is_structure_codec(std::string_view codec) {
-  return codec == kCodecTemplate || is_real_projection_codec(codec);
+inline constexpr bool is_real_representation(Representation representation) noexcept {
+  return representation == Representation::kReal;
 }
 
-// 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
-inline constexpr std::uint16_t kFormatVersion = 3;
+// 模板族谓词:精确结构模板(Constant/Sparse/精确 Product)与有损 Product
+// 同属模板载荷,只是精确性不同;存储族与路由据此归类,不能再假设模板必精确。
+inline constexpr bool is_template_representation(Representation representation) noexcept {
+  return representation == Representation::kStructural ||
+         representation == Representation::kLossyProduct;
+}
 
-// Codec 私有参数(按 codec 解释;Raw 无参数)。
+// 编解码路由谓词:NativeStructureCodec 路径(模板结构包 + 实数投影包)。
+// Zero 不在此列，Real 在此列。
+inline constexpr bool is_native_structure_path(Representation representation) noexcept {
+  return is_template_representation(representation) || is_real_representation(representation);
+}
+
+// 诊断/统计用名称(非线格式契约;线格式只经 Representation 枚举序)。
+inline constexpr const char* representation_name(Representation representation) noexcept {
+  switch (representation) {
+    case Representation::kRaw: return "raw";
+    case Representation::kZero: return "zero";
+    case Representation::kStructural: return "index_template";
+    case Representation::kQuantized: return "native";
+    case Representation::kReal: return "real_projection";
+    case Representation::kAlias: return "orbit_alias";
+    case Representation::kLossyProduct: return "lossy_product";
+  }
+  return "unknown";
+}
+
+// Options.codec(公开配置字符串,仅 "native"/"raw")到表示的唯一映射。
+Representation representation_for_options_codec(std::string_view codec);
+
+// 当前编码格式版本(v5;v4 及更早块格式/线格式一律拒绝,不保留读取路径)。
+inline constexpr std::uint16_t kFormatVersion = 5;
+
+// 表示私有参数(按表示解释的封闭变体;Raw 无参数)。
 struct RawParams {};
 
+// Structural(模板)参数:Constant/Sparse/Product 子类在载荷头内区分,
+// 元数据侧无额外参数(精确 Structural 与有损 LossyProduct 共用)。
+struct StructuralParams {};
+
 // Native AoS packets also encode one stream of 2N FP32 scalars. The
-// codec identity is already in BlockMeta; only its effective ABS bound is extra.
+// representation identity is already in BlockMeta; only its effective ABS bound is extra.
 struct InterleavedParams {
   double error_bound = 0.0;
 };
 inline constexpr std::uint64_t kInterleavedParamsBytes = 8;
+
+// Real-projection packets(Quantized 家族的实数标量流);误差界同为 8 B。
+struct RealParams {
+  double error_bound = 0.0;
+};
 
 struct OrbitAliasParams {
   BlockId owner;
@@ -63,11 +121,12 @@ struct OrbitAliasParams {
 };
 inline constexpr std::size_t kOrbitAliasParamsBytes = 8+8+4+1;
 
-using CodecParams = std::variant<RawParams, ZeroParams, InterleavedParams, OrbitAliasParams>;
+using CodecParams = std::variant<RawParams, ZeroParams, StructuralParams, InterleavedParams,
+                                 RealParams, OrbitAliasParams>;
 
 // 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
 struct BlockMeta {
-  std::string codec = kCodecRaw;
+  Representation representation = Representation::kRaw;
   std::uint16_t format_version = kFormatVersion;
   ScalarType scalar_type = ScalarType::kFp32;
   std::uint32_t amplitude_count = 0;  // 2^b
@@ -97,7 +156,37 @@ struct CompressedBlock {
   void reset() noexcept;
 };
 
-bool is_lossy_codec(const std::string& codec) noexcept;
+// Only this canonical form may be represented by a presence bit or
+// reconstructed locally without reading the original packet.
+inline bool is_canonical_zero(const CompressedBlock& block, std::uint64_t amplitudes) noexcept {
+  const auto& m = block.meta;
+  return m.representation == Representation::kZero && m.amplitude_count == amplitudes &&
+         m.format_version == kFormatVersion && m.scalar_type == ScalarType::kFp32 &&
+         std::holds_alternative<ZeroParams>(m.params) && !m.payload_len &&
+         block.payload.null() && !block.payload.capacity;
+}
+
+// 有损表示谓词(精确性见 exactness())。
+inline bool is_lossy_representation(Representation representation) noexcept {
+  return exactness(representation) == Exactness::kLossy;
+}
+// 需要载荷编解码器的表示(非 Raw/Zero/Alias):模板族/Quantized/Real。
+// 旧 is_lossy_codec 的路由用法由此承接;明确排除 Zero,载荷解码限制用它。
+inline constexpr bool is_encoded_payload_representation(Representation representation) noexcept {
+  return is_template_representation(representation) ||
+         representation == Representation::kQuantized ||
+         representation == Representation::kReal;
+}
+inline constexpr bool is_compressed_representation(const BlockMeta& meta) noexcept {
+  return is_encoded_payload_representation(meta.representation);
+}
+
+// 批量/原生重载资格:Zero 有专门的清零路径且 refill 依赖输入序列一致,
+// 因此重载路由必须保留 Zero,不能复用载荷编解码谓词。
+inline constexpr bool is_batch_reload_representation(Representation representation) noexcept {
+  return representation == Representation::kZero ||
+         is_encoded_payload_representation(representation);
+}
 // Native streams retained in a published packet, derived from its final
 // metadata alone: generic native blocks count one stream per 2^16-amplitude
 // chunk, template/real packets count one, raw/zero/orbit-alias count zero.
@@ -113,7 +202,13 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
 
 // 最终持久载荷上界(2^b × 8 字节)。原生编码加信封不更小时选 Raw;
 // 原生编码输出和 scratch 的分配上界由 backend 独立计算。
-std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits);
+std::uint64_t max_encoded_bytes(Representation representation, std::uint32_t block_qubits);
+
+// 精确报价只对已准备包成立,等于其序列化字节(见 envelope_format 的
+// exact_packet_bytes),不得以预测/上界字节冒充。
+struct ExactQuote {
+  std::uint64_t bytes = 0;  // envelope_header_size(meta) + payload_len
+};
 
 }  // namespace compression
 }  // namespace compqsim

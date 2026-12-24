@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "backend/execution_context.hpp"
@@ -55,11 +56,19 @@ class GroupOperation {
   GroupOperation(const GroupOperation&) = delete;
   GroupOperation& operator=(const GroupOperation&) = delete;
 
+  // 后继提供器(计划 C5):编码批次安全点回调内重试,有界 poll;
+  // 未就绪返回 nullptr(不阻塞、不重入共享解码器),已构建直接复用。
+  using SuccessorProvider = std::function<GroupOperation*()>;
+
   // 推进:门提交(一次)→ 逐槽 编码推进/分配/persist 提交 → 轮询在途
   // persist → 全部落定并 fence 后返回 true(输出可发布)。不阻塞地
   // 返回 false 表示尚有未完成工作。
-  // successor 如有，须使用同一执行上下文的另一工作区，且已绑定输入。
-  bool advance(GroupOperation* successor = nullptr);
+  // successor_provider 如有，须返回使用同一执行上下文另一工作区、已绑定
+  // 输入的后继组(或 nullptr);在编码批次安全点重试(非 kPersisting)。
+  // Release validated inputs once, at first batch submission or before
+  // the first output allocation on paths without a submission callback.
+  bool advance(SuccessorProvider successor_provider = {},
+               std::function<void()> before_output = {});
   // A prepared successor may enqueue gates without consuming codec state.
   void start_gates();
   bool gates_prelaunched() const noexcept {
@@ -69,6 +78,11 @@ class GroupOperation {
 
   // 输出取走(advance 返回 true 后;租约随块转移给调用方)。
   std::vector<compression::CompressedBlock> take_outputs();
+
+  // 质量绑定收口(与 advance 内的 begin_group 成对):成功路径显式
+  // 调用,提交账本恰好一次;未 begin(全零跳过经此对象不发生)或已收口
+  // 时为 no-op。校验失败时绑定保留给析构取消,不提交余额/窗口计数。
+  void end_group();
 
  private:
   enum class Phase : std::uint8_t {
@@ -89,8 +103,11 @@ class GroupOperation {
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;
   bool prefer_device_output_;
+  bool batch_allocations_ = false;
+  bool group_open_ = false;  // begin_group 已调用且未 end_group
   std::vector<BlockId> ids_;
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
+  GroupOperation* successor_ = nullptr;  // 提供器在本组推进中启动的后继(借用)
   std::uint64_t block_bytes_ = 0;
   Phase phase_ = Phase::kMoved;
 };

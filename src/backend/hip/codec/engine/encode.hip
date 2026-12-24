@@ -1,6 +1,7 @@
 #include "batch_backend.hpp"
+#include "dither_entropy.hpp"
+#include "preview_moments.hpp"
 #include "dither_grid.hpp"
-#include "rate_probe.hpp"
 #include "full_chunk_encode.hpp"
 
 #include <cerrno>
@@ -11,54 +12,35 @@
 
 namespace compqsim::backend::hip::native_codec::detail {
 
-// The proof assumes independent uniform bytes at this entropy boundary.
-// Linux supplies bytes from its initialized kernel CSPRNG.
-static void read_dither_entropy(void* output, std::size_t size) {
-  auto* cursor = static_cast<unsigned char*>(output);
-  while (size) {
-    const auto result = ::getrandom(cursor, size, 0);
-    if (result < 0) {
-      if (errno == EINTR) continue;
-      throw std::system_error(errno, std::generic_category(), "dither getrandom");
-    }
-    if (result == 0) throw std::runtime_error("dither getrandom returned no bytes");
-    const auto read = static_cast<std::size_t>(result);
-    cursor += read;
-    size -= read;
+// 熵与重放原语统一在 dither_entropy.hpp(read_dither_entropy/
+// draw_dither_key/replay_dither_key);本 TU 只保留键对组装。
+static void draw_dither_keys(std::uint32_t (&keys)[2], std::uint64_t* replay_position) {
+  if (replay_position != nullptr) {
+    keys[0] = replay_quantized_dither_key(*replay_position);
+    keys[1] = replay_quantized_dither_key(*replay_position);
+    return;
   }
-}
-
-static void draw_dither_keys(std::uint32_t (&keys)[2]) {
-  constexpr std::uint32_t p = 0x7fffffffu;
-  read_dither_entropy(keys, sizeof(keys));
-  for (auto& key : keys) {
-    key &= p;
-    while (key == p) {
-      read_dither_entropy(&key, sizeof(key));
-      key &= p;
-    }
-  }
+  draw_dither_key_pair(keys);
 }
 
 namespace {
 
 constexpr unsigned kDitherScanTiles = 16;
 constexpr unsigned kDitherScanThreads = 256;
-constexpr unsigned kDitherPacketBytes = batch_preview_values * sizeof(float);
-static_assert(batch_preview_values % (2 * kDitherScanTiles) == 0);
-static_assert(kDitherPacketBytes % CS == 0 && kDitherPacketBytes >= kDitherScanTiles * sizeof(unsigned));
+static_assert(batch_preview_values * sizeof(float) % CS == 0);
 static_assert(kDitherScanTiles == 16);
 
 __global__ void scan_dither_tiles(const float* input, std::size_t input_stride,
-                                   unsigned char* scratch) {
-  constexpr unsigned pairs_per_tile = batch_preview_values / (2 * kDitherScanTiles);
+                                   unsigned pairs, unsigned char* scratch) {
+  const unsigned pairs_per_tile = (pairs + kDitherScanTiles - 1) / kDitherScanTiles;
   // Consecutive workgroups scan adjacent tiles of the same packet.
   const unsigned packet = blockIdx.y, tile = blockIdx.x;
   const unsigned first = pairs_per_tile * tile;
+  const unsigned bound = min(first + pairs_per_tile, pairs);
   const auto* slot = reinterpret_cast<const unsigned char*>(input) + packet * input_stride;
   const auto* aligned = static_cast<const float*>(__builtin_assume_aligned(slot, alignof(float2)));
   unsigned flags = 0;
-  for (unsigned pair = first + threadIdx.x; pair < first + pairs_per_tile; pair += blockDim.x) {
+  for (unsigned pair = first + threadIdx.x; pair < bound; pair += blockDim.x) {
     float2 value;
     __builtin_memcpy(&value, aligned + 2 * pair, sizeof(value));
     flags |= (value.x == 0.f ? 1u : 4u) | (value.y == 0.f ? 2u : 8u);
@@ -80,29 +62,39 @@ struct DitherScan {
   const unsigned char* scratch;
   unsigned char* packets;
   std::size_t packet_stride;
-  unsigned a, b;
+  unsigned a[2], b[2];
+  DitherRuns runs;
+  unsigned values = 0;  // floats per packet (actual subpacket length)
 };
 
 __device__ inline DGrid prepare_dither_header(DitherScan scan, std::size_t input_stride) {
   const unsigned packet = blockIdx.x;
-  const auto* partial = reinterpret_cast<const unsigned*>(scan.scratch + packet * input_stride);
-  unsigned flags = partial[threadIdx.x % kDitherScanTiles];
-  for (unsigned d = kDitherScanTiles / 2; d; d >>= 1)
-    flags |= __shfl_xor(flags, d, kDitherScanTiles);
+  const bool second = packet >= scan.runs.split;
+  const unsigned local = second ? packet - scan.runs.split : packet;
+  const auto support = scan.runs.flags[second];
+  unsigned flags;
+  if (support) {
+    flags = unsigned(support >> (4 * local)) & 15u;
+  } else {
+    const auto* partial = reinterpret_cast<const unsigned*>(scan.scratch + packet * input_stride);
+    flags = partial[threadIdx.x % kDitherScanTiles];
+    for (unsigned d = kDitherScanTiles / 2; d; d >>= 1)
+      flags |= __shfl_xor(flags, d, kDitherScanTiles);
+  }
   const bool any_zero_even = flags & 1u, any_zero_odd = flags & 2u;
   const bool any_active_even = flags & 4u, any_active_odd = flags & 8u;
   const unsigned zero_mode = !any_zero_even && !any_active_odd ? dgrid_odd_zero :
       !any_zero_odd && !any_active_even ? dgrid_even_zero :
       any_zero_even || any_zero_odd ? dgrid_mixed : 0u;
-  const unsigned origin = dgrid_mod(static_cast<unsigned long long>(scan.a) *
-                                    (packet * batch_preview_values) + scan.b);
+  const unsigned origin = dgrid_mod(static_cast<unsigned long long>(scan.a[second]) *
+                                    (local * scan.values) + scan.b[second]);
   if (!threadIdx.x) {
     auto* dst = reinterpret_cast<unsigned*>(scan.packets + packet * scan.packet_stride);
-    dst[0] = dgrid_on | zero_mode | kDitherPacketBytes;
-    dst[1] = scan.a;
+    dst[0] = dgrid_on | zero_mode | (scan.values * sizeof(float));
+    dst[1] = scan.a[second];
     dst[3] = origin;
   }
-  return {scan.a, origin, true, zero_mode == dgrid_mixed,
+  return {scan.a[second], origin, true, zero_mode == dgrid_mixed,
           zero_mode & (dgrid_odd_zero | dgrid_even_zero)};
 }
 
@@ -177,24 +169,26 @@ __device__ unsigned rice_qabs_sample(float input, float inv_step, float step, fl
 }
 
 __global__ void rice_nominate(const float* input, std::size_t stride, float bound,
-                              int* models, RateInputWindow direct,
-                              DitherScan scan = {}) {
+                              int* models, DitherScan scan = {}) {
   const auto dg = scan.packets ? prepare_dither_header(scan, stride) : DGrid{};
   if (!models) return;  // Header only for dithered batches without prediction.
   const unsigned lane = threadIdx.x & 31u;
   const unsigned bit = threadIdx.x / 32;
-  const unsigned group = 16 + 64 * (lane / 8);
+  unsigned group = 16 + 64 * (lane / 8);
+  {
+    const unsigned groups = unsigned(stride / (batch_rice_group * sizeof(float)));
+    if (groups) group %= groups;
+  }
   const unsigned pair = ((lane & 7u) * 13 + group) & 127u;
   const auto anchor = rice_partner_anchor(pair, bit);
   const auto partner = anchor | (1u << bit);
-  const auto* values = direct.blocks[blockIdx.x] ? direct.blocks[blockIdx.x] :
-      reinterpret_cast<const float*>(reinterpret_cast<const byte*>(input) + blockIdx.x * stride);
-  const auto* data = values + group * batch_rice_group;
+  const auto* values = reinterpret_cast<const float*>(reinterpret_cast<const byte*>(input) + blockIdx.x * stride);
   const float step = 2 * bound;
   const float inverse = 0.5f / bound;
   const auto word = [&](unsigned j) {
-    return dg.on ? dgrid_word(data[j], step, dg, group * batch_rice_group + j)
-                 : rice_qabs_sample(data[j], inverse, step, bound);
+    const float value = values[std::size_t(group) * batch_rice_group + j];
+    return dg.on ? dgrid_word(value, step, dg, group * batch_rice_group + j)
+                 : rice_qabs_sample(value, inverse, step, bound);
   };
   const RicePair a{word(2*anchor),word(2*anchor+1),true};
   const RicePair b{word(2*partner),word(2*partner+1),true};
@@ -290,6 +284,9 @@ __device__ bool rice_group_model(const unsigned* words, unsigned lane, unsigned 
 // The selected code cannot be longer. Escapes are written off-chip.
 constexpr unsigned kRiceBodyBytes = 1600;
 constexpr unsigned kQuoteBytes = TPB * sizeof(unsigned);
+// The first barrier in capture_quote retires the moment scratch before
+// stock_changes writes the second bitmap level into the same region.
+constexpr unsigned kBitmapBytes = kQuoteBytes + TPB / 8 * sizeof(unsigned);
 static_assert(batch_rice_groups * (kRiceBodyBytes + 6*batch_rice_group + 6) < (1u << 16));
 static_assert(batch_rice_groups * kRiceBodyBytes <= CS);
 
@@ -298,48 +295,6 @@ struct RicePlan {
   unsigned model_bit;
   RiceCoefficient model;
 };
-
-// Each octet OR holds one flag per bit plane. Equal adjacent bitmap
-// bytes have identical flags in all eight columns, regardless of the
-// fixed bit permutation inside a byte. Count changes without transposing.
-__device__ inline unsigned octet_or(unsigned x) {
-#if COMPQSIM_NATIVE_WAVE64 && __has_builtin(__builtin_amdgcn_mov_dpp)
-  x |= __builtin_amdgcn_mov_dpp(x, 0xb1, 15, 15, false);
-  x |= __builtin_amdgcn_mov_dpp(x, 0x4e, 15, 15, false);
-  x |= __builtin_amdgcn_mov_dpp(x, 0x141, 15, 15, false);
-#else
-  for (unsigned delta = 1; delta < 8; delta <<= 1) x |= __shfl_xor(x, delta, 8);
-#endif
-  return x;
-}
-
-__device__ inline void stock_changes(unsigned* bitmap, unsigned* wave_bytes, unsigned word) {
-  const unsigned tid = threadIdx.x;
-  // The first row follows the last row of the next higher bit plane.
-  // Shifting also supplies the initial zero at the top plane.
-  const unsigned prior = bitmap[(tid - 8) & (TPB - 1)] >> unsigned(tid < 8);
-  const auto changes = octet_or(word ^ prior);
-  // Each octet owns eight identical copies. Retire the reads of the
-  // previous row before reusing the primary masks in place.
-  __syncthreads();
-  bitmap[tid] = changes;
-  const unsigned total = rice_wave_sum(__popc(word) + (tid & 7 ? 0u : __popc(changes)));
-  if (!(tid & 63)) wave_bytes[tid / 64] = total;
-}
-
-// At the second level there are eight rows per plane; at the last, one.
-__device__ inline unsigned finish_stock(const unsigned* layer, const unsigned* wave_bytes) {
-  const unsigned lane = threadIdx.x;
-  const unsigned word = layer[8 * lane + (lane & 7)];
-  const unsigned prior = __shfl(word, (lane - 8) & 63, 64) >> unsigned(lane < 8);
-  const auto changes = octet_or(word ^ prior);
-  unsigned last = changes ^ (changes >> 1);
-  for (int delta = 8; delta < 64; delta <<= 1) last |= __shfl_xor(last, delta, 64);
-  const unsigned subtotal = lane < 8 ? wave_bytes[lane] : 0;
-  const unsigned upper = (lane & 7 ? 0u : __popc(changes)) + (lane ? 0u : __popc(last));
-  const auto total = rice_wave_sum(subtotal + upper);
-  return total ? min(unsigned(CS), total + 6) : 2;
-}
 
 // The predictor only reads partners from shared memory. Local labels
 // remain in registers from the common load through the selected emission.
@@ -483,33 +438,61 @@ __device__ RateChoice capture_quote(const unsigned* words, byte* scratch, RicePl
   return choice;
 }
 
-__global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
-    float half, const int* topology, unsigned* sampled_bytes) {
-  __shared__ long long work[(CS + kQuoteBytes) / sizeof(long long)];
-  __shared__ RicePlan plans[batch_rice_groups];
-  auto* base = reinterpret_cast<byte*>(work);
-  auto* scratch = base + CS;
-  const unsigned block = blockIdx.y;
-  const unsigned sample = blockIdx.x;
-  auto hash = 0x9e3779b9u * (1u + 17u * block + sample + 11u);
-  hash ^= hash >> 16;
-  const unsigned chunk = sample * 8u + hash % 8u;
-  constexpr int scalars = CS / sizeof(float);
-  const auto* source = inputs.blocks[block] + chunk * scalars;
-  int extent = CS;
-  d_QABS_4(extent, reinterpret_cast<const byte*>(source), base, half);
+// Only N, Q, E and the two components of D need a wave reduction.
+// The Rice quote uses the front of temp. Its first barrier protects
+// the reduction scratch behind it before packing reuses that space.
+template <bool Rice>
+__device__ inline void reduce_chunk(const Reduction& sums, double* temp, Reduction* dst) {
+  constexpr unsigned width = COMPQSIM_NATIVE_WAVE64 ? 64 : 32;
+  constexpr unsigned waves = TPB / width;
+  constexpr unsigned fields = Reduction::kCenteredFields - 2;
+  constexpr unsigned offset = Rice ? kQuoteBytes : 0;
+  static_assert(offset % sizeof(double) == 0);
+  static_assert(offset + (fields + 1) * waves * sizeof(double) <=
+                (COMPQSIM_NATIVE_WAVE64 ? full_chunk::side_bytes : CS));
+  temp += offset / sizeof(double);
+  static_assert((fields + 1) * waves <= TPB && width % waves == 0);
+  const unsigned tid = threadIdx.x;
+  double fieldsums[fields];
+#pragma unroll
+  for (unsigned i = 0; i < fields; ++i)
+    fieldsums[i] = sums.value[i < 2 ? i : i + 2];
+  unsigned bad = unsigned(sums.flags[0]);
+#pragma unroll
+  for (int d = width / 2; d; d >>= 1) {
+#pragma unroll
+    for (double& v : fieldsums) v += __shfl_down(v, d, width);
+    bad += __shfl_down(bad, d, width);
+  }
+  if (tid % width == 0) {
+#pragma unroll
+    for (unsigned j = 0; j < fields; ++j) temp[j * waves + tid / width] = fieldsums[j];
+    temp[fields * waves + tid / width] = bad;
+  }
   __syncthreads();
-  const auto* words = reinterpret_cast<const unsigned*>(base);
-  const auto bit = unsigned(topology[block]);
-  const auto near = capture_quote<true>(words, scratch, plans, bit);
-  if (!threadIdx.x) sampled_bytes[4u * block + sample] = near.bytes();
+  if (tid < waves * (fields + 1)) {
+    const unsigned field = tid / waves;
+    double part = temp[tid];
+#pragma unroll
+    for (int d = waves / 2; d; d >>= 1) part += __shfl_down(part, d, waves);
+    if (tid % waves == 0) {
+      if (field < fields) {
+        dst->value[field < 2 ? field : field + 2] = part;
+      } else {
+        dst->flags[0] = unsigned(part);
+        dst->flags[1] = dst->flags[2] = dst->flags[3] = 0;
+        dst->value[2] = dst->value[3] = 0.;
+      }
+    }
+  }
+  if constexpr (!Rice) __syncthreads();
 }
 
-template <bool Preview, bool Rice, bool Predict, bool Whole>
+template <bool Preview, bool Rice, bool Predict, bool Whole, bool Fused = false>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
     std::size_t input_stride, std::size_t packet_stride, float bound, float* preview,
-    int* stock_chunks, const int* predictor_models, bool shifted) {
+    int* stock_chunks, const int* predictor_models, bool shifted, Reduction* partials) {
   constexpr bool small = Whole && COMPQSIM_NATIVE_WAVE64;
   // Only the full BIT/RZE path has no second consumer of the labels.
   static_assert((!Preview || Whole) && (!Rice || Preview) && (!Predict || Rice));
@@ -518,9 +501,9 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
                 batch_rice_group == 512 && batch_escape == (1u << 23));
   // The final quote barrier retires all reads of the shared labels.
   // The selected labels stay in registers, so Rice can recycle that slab.
-  constexpr int side = 2472;
-  static_assert(kQuoteBytes <= side && side % 8 == 0);
-  __shared__ long long work[(small ? CS + side : 3 * CS) / sizeof(long long)];
+  constexpr int side = full_chunk::side_bytes;
+  static_assert(kBitmapBytes <= side && side % 8 == 0);
+  __shared__ long long work[(Whole ? full_chunk::work_bytes : 3 * CS) / sizeof(long long)];
   auto* out = reinterpret_cast<byte*>(work);
   auto* in = out + CS;
   auto* temp = small ? in : in + CS;
@@ -531,13 +514,20 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   const auto* source = reinterpret_cast<const byte*>(input) + packet * input_stride + base;
   const auto* source_words = reinterpret_cast<const unsigned long long*>(source);
   int stored = raw_size;
-  const auto dg = Preview && shifted ? dgrid_read(packets + packet * packet_stride) : DGrid{};
+  auto dg = Preview && (Fused || shifted) ? dgrid_read(packets + packet * packet_stride) : DGrid{};
+  // The shifted nomination kernel on this stream has already published
+  // the dither header. This path only needs moments, not a preview array.
+  if constexpr (Fused) {
+    static_assert(Preview && Rice && Predict && Whole);
+    dg.on = true;
+    preview = nullptr;
+  }
   float* preview_chunk = nullptr;
-  if constexpr (Preview)
+  if (preview)
     preview_chunk = reinterpret_cast<float*>(reinterpret_cast<byte*>(preview) + packet * input_stride + base);
+  Reduction sums{};
   if (dg.on) {
     auto* labels = reinterpret_cast<unsigned long long*>(out);
-    auto* aligned = static_cast<float*>(__builtin_assume_aligned(preview_chunk, alignof(float2)));
     const auto quantize = [&](DGrid grid) {
       // Adjacent real/imaginary slots share the first phase calculation.
       const double slope = double(grid.a);
@@ -552,7 +542,10 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
         const auto im = dgrid_quantize(__uint_as_float(unsigned(pair >> 32)), 2 * bound, grid, j + 1,
                                        dgrid_phase_offset(phase + slope), &value.y);
         labels[i] = re | (static_cast<unsigned long long>(im) << 32);
-        __builtin_memcpy(aligned + 2 * i, &value, sizeof(value));
+        if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
+        if (Fused || partials)
+          add_moment<false, true, true>(sums, make_float2(__uint_as_float(unsigned(pair)),
+                                                        __uint_as_float(unsigned(pair >> 32))), value);
       }
     };
     // The packet scan has already ruled out zeros in both components.
@@ -563,16 +556,29 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   } else if constexpr (!direct) {
     d_QABS_4(stored, source, out, bound);
   }
-  if constexpr (!direct) __syncthreads();
-
-  if (Preview && !dg.on) {
-    const auto* selected = reinterpret_cast<const int*>(out);
-    const float step = 2 * bound;
-    for (int i = threadIdx.x; i < raw_size / int(sizeof(float)); i += TPB)
-      preview_chunk[i] = dgrid_value(selected[i], step, dg,base/sizeof(float)+i);
-    __syncthreads();
+  // With dithered partials, reduce_chunk already publishes all labels
+  // before the first cross-thread label read.
+  if constexpr (!direct) {
+    if (!Fused && (!dg.on || !partials)) __syncthreads();
   }
 
+  if constexpr (Preview) {
+    if (!dg.on) {
+      const auto* selected = reinterpret_cast<const unsigned*>(out);
+      for (int i = threadIdx.x; i < raw_size / 8; i += TPB) {
+        const auto j = unsigned(base / sizeof(float)) + 2u * i;
+        const float2 value = make_float2(dgrid_value(selected[2 * i], 2 * bound, dg, j),
+                                        dgrid_value(selected[2 * i + 1], 2 * bound, dg, j + 1));
+        if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
+        if (partials) add_moment<false, true, true>(sums, reinterpret_cast<const float2*>(source)[i], value);
+      }
+      __syncthreads();
+    }
+    if (Fused || partials) {
+      reduce_chunk<Rice>(sums, reinterpret_cast<double*>(temp),
+                         partials + packet * gridDim.x + chunk);
+    }
+  }
   bool force_raw = false;
   if constexpr (Rice) {
     const auto* labels = reinterpret_cast<const unsigned*>(out);
@@ -582,7 +588,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     force_raw = choice.stock == CS;
     if (!force_raw && choice.rice < choice.stock) {
       auto* destination = scratch + packet * input_stride + base;
-      rice_emit_chunk<Predict>(labels, plans, reinterpret_cast<unsigned*>(out), destination, choice.selected);
+      rice_emit_chunk<Predict>(choice.selected, plans, reinterpret_cast<unsigned*>(out), destination);
       if (!threadIdx.x) {
         stock_chunks[packet * gridDim.x + chunk] = choice.stock | (choice.predicted ? 0x8000 : 0);
         reinterpret_cast<unsigned short*>(packets + packet * packet_stride + 16)[chunk] =
@@ -593,17 +599,8 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   }
   bool compressed = false;
   if (!force_raw) {
-#if COMPQSIM_NATIVE_WAVE64
-    if constexpr (small) {
-      compressed = full_chunk::encode<direct>(
-          out, reinterpret_cast<int*>(temp), stored, reinterpret_cast<const float*>(source), bound);
-    } else
-#endif
-    {
-      d_BIT_4(stored, out, in);
-      __syncthreads();
-      compressed = d_RZE_1(stored, in, out, temp) && stored < raw_size;
-    }
+    compressed = full_chunk::pack<Whole, direct>(
+        out, stored, reinterpret_cast<const float*>(source), bound);
     __syncthreads();
   }
 
@@ -619,7 +616,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     destination[stored - stored_tail + threadIdx.x] = staged[stored - stored_tail + threadIdx.x];
   if constexpr (Preview) {
     // The raw directory entry makes normal decompression copy the input.
-    if (!compressed) {
+    if (!compressed && preview_chunk) {
       auto* preview_words = reinterpret_cast<unsigned long long*>(preview_chunk);
       for (int i = threadIdx.x; i < raw_size / 8; i += TPB) preview_words[i] = source_words[i];
     }
@@ -635,50 +632,62 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool enable_dither_grid) {
+                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks,
+                         int* predictor_models, bool enable_dither_grid,
+                         DitherRuns support, Reduction* partials,
+                         std::uint64_t* replay_position) {
   const dim3 grid(chunks, count);
-  const bool shifted = enable_dither_grid && preview;
+  const bool shifted = enable_dither_grid && (preview || partials);
   DitherScan scan{};
   if (shifted) {
-    std::uint32_t keys[2];
-    draw_dither_keys(keys);
-    scan = {scratch, packets, packet_stride, keys[0], keys[1]};
-    scan_dither_tiles<<<dim3(kDitherScanTiles, count), kDitherScanThreads, 0, stream>>>(
-        input, input_stride, scratch);
-    checked(hipGetLastError());
+    if (support.split > DitherRuns::kPackets || count > support.split + DitherRuns::kPackets)
+      throw std::invalid_argument("compqsim: invalid compacted dither runs");
+    scan = {scratch, packets, packet_stride, {}, {}, support,
+            unsigned(bytes / int(sizeof(float)))};
+    bool need_scan = false;
+    for (unsigned run = 0; run < 2; ++run) {
+      if (run ? count <= support.split : !support.split) continue;
+      std::uint32_t keys[2];
+      draw_dither_keys(keys, replay_position);
+      scan.a[run] = keys[0];
+      scan.b[run] = keys[1];
+      need_scan |= !support.flags[run];
+    }
+    if (need_scan) {
+      scan_dither_tiles<<<dim3(kDitherScanTiles, count), kDitherScanThreads, 0, stream>>>(
+          input, input_stride, unsigned(bytes / int(2 * sizeof(float))), scratch);
+      checked(hipGetLastError());
+    }
   }
-  // BatchCodecF32 only accepts previews for full 512 KiB slots.
-  // Unpreviewed batches can also include a final partial chunk.
+  // Prediction (like Rice and the dither grid) encodes whole 16 KiB
+  // chunks, so it applies at every whole-chunk packet length; final
+  // partial chunks keep the unpreviewed stock path.
   const bool predict = stock_chunks && predictor_models &&
-                       bytes == int(batch_max_values * sizeof(float));
+                       bytes % batch_chunk_bytes == 0;
   if (predict || shifted) {
     rice_nominate<<<count, 256, 0, stream>>>(input, input_stride, bound,
-        predict ? predictor_models : nullptr, {}, scan);
+        predict ? predictor_models : nullptr, scan);
     checked(hipGetLastError());
   }
-  if (predict) {
+  if (predict && shifted && partials && !preview) {
+    encode_chunks<true, true, true, true, true><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, stock_chunks,
+        predictor_models, true, partials);
+  } else if (predict) {
     encode_chunks<true, true, true, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted, partials);
   } else if (stock_chunks)
     encode_chunks<true, true, false, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, shifted);
-  else if (preview)
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, shifted, partials);
+  else if (preview || partials)
     encode_chunks<true, false, false, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, shifted, partials);
   else if (bytes % CS == 0)
     encode_chunks<false, false, false, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted, partials);
   else
     encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
-  checked(hipGetLastError());
-}
-
-void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
-                       int* topology, unsigned* sampled_bytes, hipStream_t stream) {
-  rice_nominate<<<count, 256, 0, stream>>>(nullptr, 0, half, topology, inputs);
-  checked(hipGetLastError());
-  rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, topology, sampled_bytes);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted, partials);
   checked(hipGetLastError());
 }
 

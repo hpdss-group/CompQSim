@@ -28,7 +28,7 @@ CompQSim 的核心是构建一个 **Compressed-State-Native Quantum Simulator**�
 - 尽量让一次解压后的 working set 执行更多 gate；
 - 减少解压次数，延长数据驻留与复用时间。
 
-*现状基础：mixing 驱动的两遍规划与条件位优化已减少重复物化，有界组窗口约束工作集规模；规划目前仅以容量为成本，未建模压缩代价。*
+*现状基础：mixing 驱动的两遍规划与条件位优化已减少重复物化，有界组窗口约束工作集规模；单层执行定价 Planner 已引入通信、压缩与工作区联合成本评估（`plan_candidates` / `schedule_cost_native`），进一步与块级自适应编码和门融合的深度联合优化仍待演进。*
 
 ### 3. 优化内存调度｜Hierarchical Compressed Memory
 
@@ -47,7 +47,7 @@ CompQSim 的核心是构建一个 **Compressed-State-Native Quantum Simulator**�
 - 针对细粒度、变长、不规则通信进行 block aggregation 与通信合并；
 - accelerator-direct RDMA / GDR 优化，避免不必要的 host staging 与解压。
 
-*现状基础：编码载荷已直接上线（线格式 v3、owner→executor 描述协商式交换、聚合消息保持逻辑块边界）；块级聚合、通信合并与 GPU-direct 传输未实现。*
+*现状基础：持久块格式已演进至 `v5`，跨 rank 通信已切换为 `RCL1` 目录协商 + RCCL 双 arena GPU-direct 数据面；进一步的计算–通信微窗口重叠与细粒度通信合并仍在持续优化。*
 
 ## 与当前架构的关系
 

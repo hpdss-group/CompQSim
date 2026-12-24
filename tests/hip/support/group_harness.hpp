@@ -40,7 +40,7 @@ inline std::vector<compqsim::compression::CompressedBlock> run_group_to_completi
                               group_inputs(state, it, g), false);
   while (!op.advance()) {
   }
-  context.end_group();
+  op.end_group();
   return op.take_outputs();
 }
 

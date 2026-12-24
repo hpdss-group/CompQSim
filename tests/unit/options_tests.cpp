@@ -40,24 +40,6 @@ TEST_CASE("options validates device id sentinel range", "[options]") {
   CHECK_THROWS_AS(too_negative.validate(), std::invalid_argument);
 }
 
-TEST_CASE("options validates communication thresholds", "[options]") {
-  Options zero_blocks;
-  zero_blocks.aggregate_blocks = 0;
-  CHECK_THROWS_AS(zero_blocks.validate(), std::invalid_argument);
-
-  Options huge_blocks;
-  huge_blocks.aggregate_blocks = 70000;  // > u16 count 字段
-  CHECK_THROWS_AS(huge_blocks.validate(), std::invalid_argument);
-
-  Options tiny_bytes;
-  tiny_bytes.aggregate_bytes = 16;  // 小于消息头+信封
-  CHECK_THROWS_AS(tiny_bytes.validate(), std::invalid_argument);
-
-  Options fine;
-  fine.aggregate_bytes = 4096;
-  REQUIRE_NOTHROW(fine.validate());
-}
-
 TEST_CASE("options validates block and group widths", "[options]") {
   Options ok;
   ok.block_qubits = 4;

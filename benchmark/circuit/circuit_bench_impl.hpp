@@ -68,7 +68,7 @@
 #include "compqsim/result.hpp"
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "core/cli_values.hpp"
 #include "core/errors.hpp"
 #include "memory/memory_manager.hpp"
@@ -84,7 +84,7 @@ void force_backend_link() {
     compqsim::Options options;
     compqsim::ExecutionPlan plan;
     static_cast<void>(compqsim::create_execution_context(
-        options, plan, {}, compqsim::compression::RuntimeSwitches{}));
+        options, plan, {}, compqsim::RuntimeSwitches{}));
   }
 }
 }  // namespace

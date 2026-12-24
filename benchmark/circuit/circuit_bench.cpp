@@ -10,7 +10,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::string_view(argv[i]) == "--print-compression-config") {
       const auto description =
-          compqsim::compression::describe_compression_environment();
+          compqsim::describe_startup_environment();
       if (!description.ok) {
         std::fprintf(stderr, "circuit_bench: %s\n", description.error.c_str());
         return 2;
@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
   force_backend_link();
   // env 配置在进程启动点一次捕获;全部记录嵌入同一份,不再记录时重读。
   const std::string compression_config =
-      compression_config_json(compqsim::compression::describe_compression_environment());
+      compression_config_json(compqsim::describe_startup_environment());
 
   // ---- 会话初始化(单独计时,不计入 simulate)----
   int& argc_ref = argc;
@@ -175,8 +175,7 @@ int main(int argc, char** argv) {
     } catch (const std::invalid_argument& e) {
       return fail_uniform("config_error", std::string("options: ") + e.what());
     }
-    const std::size_t effective_b = resolved.block_qubits;
-    const std::size_t effective_g = resolved.group_qubits;
+    std::size_t effective_b = resolved.block_qubits;
     if (uses_reference && (n > 32 ||
         (n > 24 && (args.state_format != "binary-fp64" || session.size != 1)))) {
       return fail_uniform("config_error",
@@ -222,9 +221,10 @@ int main(int argc, char** argv) {
 
     if (rank == 0) {
       std::fprintf(stderr,
-                   "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu g=%zu "
+                   "[circuit_bench] profile=%s n=%zu ops=%zu requested_b=%zu requested_g=%zu "
                    "budget=%s warmup=%u repeats=%u verify=%s\n",
-                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b, effective_g,
+                   args.fidelity_profile.c_str(), n, circuit.ops.size(), args.block_qubits,
+                   args.group_qubits,
                    fmt_g(args.fidelity_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
     }
 
@@ -263,6 +263,8 @@ int main(int argc, char** argv) {
       // simulate() timer and cannot affect its compression decisions.
       const compqsim::RunStats native_stats = result.stats();
       const compqsim::StorageSummary storage = result.storage_summary();
+      // storage_summary validates the global count against the chosen layout (2^(n-b)).
+      effective_b = n - static_cast<std::size_t>(__builtin_ctzll(storage.block_count));
       if (is_last && args.queries > 0)
         query_timings = time_queries(result, n, effective_b, args.queries);
       const VerifyResult verification = verify_one(result);
@@ -380,7 +382,7 @@ int main(int argc, char** argv) {
                     args.verify == "none" ? nullptr : &verify_result,
                     have_stats ? &last_stats : nullptr,
                     effective_b,
-                    effective_g,
+                    have_stats ? last_stats.group_qubit_limit : resolved.group_qubits,
                     reference_sha,
                     reference_parse_ms};
       ctx.compression_config = compression_config;

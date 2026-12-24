@@ -4,9 +4,11 @@
 // lives in runtime/orbit_alias_exchange.hpp (state stays MPI-free).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 #include "compression/block_format.hpp"
@@ -29,7 +31,7 @@ inline std::vector<Record> records_of(const CompressedState& state) {
   std::vector<Record> records;
   state.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
     const auto* params = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
-    if (block.meta.codec != compression::kCodecOrbitAlias || !params) return;
+    if (block.meta.representation != compqsim::compression::Representation::kAlias || !params) return;
     records.push_back({id, params->owner, params->parity, params->local_xor,
                        static_cast<std::uint8_t>(params->phase)});
   });

@@ -4,7 +4,8 @@
 // Raw 恒等编解码零额外设备缓冲)、有界 pinned staging。持久块存储不在
 // 本类型 —— MemoryManager 管理编码载荷的本地存储。
 //
-// 三段完成条件(资源生命周期契约,v1 在边界同步,不实现状态机):
+// 三段完成条件(资源生命周期契约;同步 persist 返回即就绪,异步 persist
+// 经 poll_persists 的事件查询推进至落定):
 //   输入完成 = 本组全部旧载荷上传完毕(旧 Host 输入缓冲可释放);
 //   长度完成 = 本组全部新编码长度可读(Host 可按实际长度安排输出);
 //   载荷完成 = 本组全部新载荷 persist 完毕(可提交新块,设备输出缓冲可复用)。
@@ -23,21 +24,23 @@
 #include <stdexcept>
 
 #include "backend/executor.hpp"
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
+#include "compression/quality/stage_quality_state.hpp"
 #include "compression/block_format.hpp"
-#include "compression/compression_env.hpp"
+#include "core/startup_env.hpp"
 #include "compression/error_control.hpp"
 #include "compression/stage_fidelity.hpp"
 #include "compression/numeric_bound.hpp"
+#include "core/schedule_math.hpp"
 #include "planner/execution_plan.hpp"
+#include "planner/product_prior.hpp"
+#include "backend/native_plan_limits.hpp"
 
 namespace compqsim {
-
-namespace pauli_orbit { struct Mask; }
 
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
@@ -51,10 +54,13 @@ struct EncodedResult {
 
 struct CompressionStageConfig {
   std::size_t stage = 0;
-  // 本 rank 实际持有块数与组几何:质量数组按此尺寸直接索引预分配。
+  // 本 rank 实际持有块数与组几何，用于校验质量记录的逻辑覆盖。
   std::size_t held_blocks = 0;
   std::uint64_t blocks_per_group = 0;
   int rank_count = 1;
+  // 本阶段执行几何(质量切片下标公式来源);未设(ranks==0)时由上下文按
+  // 普通调度以 rank_count 合成,兼容不经驱动的直接调用方。
+  StageSchedule schedule;
   bool exact = true;
   stage_fidelity::StructureOffer offer{0., 1., 1.};
   stage_fidelity::AffineOffer affine;
@@ -62,15 +68,15 @@ struct CompressionStageConfig {
   std::uint64_t amplitudes = 0;
   compression::NumericBound numeric_bound;
   bool norm_audit = false;  // 启动时解析一次并透传(见 execute_distributed)
+  bool reduce_only = false;  // Driver consumes reductions, never a full quality vector.
 };
 
 // Compression orchestration counters, readable without parsing log output.
-// stock_*/structure_rejected count since the last take_trial_quality()
+// stock_* count since the last take_trial_quality()
 // (that call resets them); budget_windows is the stage-cumulative ledger
 // commit count.
 struct CompressionCounters {
   std::uint64_t budget_windows = 0;
-  std::uint64_t structure_rejected = 0;
   std::uint64_t stock_prepared = 0;
   std::uint64_t stock_committed = 0;
   std::uint64_t stock_discarded = 0;
@@ -88,6 +94,15 @@ class ExecutionContext : public QueryContext {
   virtual void select_group_workspace(unsigned bank) {
     if (bank != 0) throw std::invalid_argument("compqsim: group workspace is unavailable");
   }
+  // A prepared successor may still be validating a resident reload.
+  virtual bool successor_ready() const { return true; }
+  // Optional reuse of released slots for immutable local inputs. Ownership
+  // and validation stay with the ordinary window and group lifetimes.
+  virtual bool can_refill_group(std::uint64_t) const { return false; }
+  virtual void offer_refill(std::vector<const compression::CompressedBlock*>) {}
+  // Input-only lookahead for the selected bank. Defer credit and routing
+  // until the previous group has committed its quality.
+  virtual void prefetch_screen() {}
   virtual void begin_overlap_gates() {}
   virtual void end_overlap_gates() {}
   virtual void wait_overlap_gates() {}
@@ -114,6 +129,8 @@ class ExecutionContext : public QueryContext {
   // host callback runs synchronously after batch submission, before its wait.
   virtual void prepare_group_encode_batch_for_ids(std::uint64_t, std::uint64_t,
       const BlockId*, void (*)(void*) = nullptr, void* = nullptr) {}
+  // 是否存在尚未消费完毕的已准备编码批次(用于界定批前安全点)。
+  virtual bool encode_batch_pending() const { return false; }
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。
@@ -133,13 +150,6 @@ class ExecutionContext : public QueryContext {
   // staging 槽)。返回 false = 全部落定;true = 仍有在途。
   virtual bool poll_persists() = 0;
   // read_workspace 见 QueryContext。
-  // Read a bounded amplitude range for cross-card alias quality measurement.
-  virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
-                                    std::uint64_t bytes) {
-    if (first_amplitude != 0)
-      throw std::logic_error("compqsim: range workspace read is unavailable");
-    read_workspace(out, bytes);
-  }
   // synchronize 见 QueryContext。
 
   // Reserve stage quality records and install the window offer together.
@@ -161,24 +171,22 @@ class ExecutionContext : public QueryContext {
                                            std::uint64_t, std::uint64_t) {}
   virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
   // Returns the number of installed OrbitAlias replacements (Zero replacements
-  // are not aliases).
+  // are not aliases). owner_blocks(可空,executed 组恒非空)为每槽 Owner 包:
+  // 配对组取已发布 Owner、组内取本组输出,上下文据此解码实测。
   virtual std::size_t finalize_orbit_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>&) {
+      std::uint64_t, std::vector<compression::CompressedBlock>&,
+      const compression::CompressedBlock* const* = nullptr) {
     return 0;
   }
-  // Cross-card aliases created in an earlier stage keep their owner packet in
-  // this context until the aliases are consumed by the next stage.
-  virtual void configure_cross_card_alias(bool) {}
+  // First-touch owner transfers cache their packets in this context until the
+  // last actual read of (owner, me) completes. Pointer stability is guaranteed
+  // across insertions/releases of other owners; release only after all GPU
+  // reload/group work consuming the payload has completed.
   virtual void replace_remote_alias_owners(std::vector<compression::CompressedBlock>) {}
+  virtual void store_remote_alias_owner(compression::CompressedBlock) {}
+  virtual void release_remote_alias_owner(BlockId) {}
   virtual const compression::CompressedBlock* remote_alias_owner(BlockId) const {
     return nullptr;
-  }
-  // Re-certify the whole group against its saved incoming balance after
-  // replacing selected slots with measured cross-card alias candidates.
-  virtual std::size_t finalize_cross_card_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>&,
-      const std::vector<compression::AliasProposal>&) {
-    return 0;
   }
   // apply_orbit_alias 见 QueryContext。
   virtual std::size_t orbit_alias_batch_width() const { return 1; }
@@ -189,11 +197,18 @@ class ExecutionContext : public QueryContext {
   // 组质量绑定(与 begin/end 成对):实际编码组在编码前 begin_group,
   // alias 决策后、发布前 end_group(校验写全并清绑定)。默认空实现供
   // 非采集路径;全零跳过组不创建活跃组,直接 write_zero_quality 按组号写。
+  // begin_group 要么成功建立绑定,要么失败后保持进入前状态。
   virtual void begin_group(std::uint64_t /*group*/) {}
   virtual void end_group() {}
+  // Abort an active group without committing its balance/window count.
+  // Abort-only: written quality markers remain (no same-stage group retry).
+  virtual void cancel_group() noexcept {}
   // A skipped canonical-Zero group still contributes one quality record per block.
   virtual void write_zero_quality(std::uint64_t group, std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
+  virtual StageQualityRecords take_quality_for_reduction() {
+    return StageQualityRecords(take_trial_quality());
+  }
 
   virtual const RunStats& stats() const = 0;
   virtual RunStats& stats() = 0;
@@ -207,15 +222,9 @@ class ExecutionContext : public QueryContext {
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
-    const std::vector<compression::TemplateHintRecipe>& template_hints,
-    const compression::RuntimeSwitches& runtime_switches,
-    std::size_t rank_count = 1,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
-
-// 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
-// Runtime 的资源)。链接期选择语义同上。
-std::unique_ptr<QueryContext> create_query_context(const Options& options,
-                                                        const StateLayout& layout);
+    const std::vector<StageProductPrior>& stage_priors,
+    const RuntimeSwitches& runtime_switches,
+    std::size_t rank_count = 1);
 
 // Deterministic context-memory estimate for explicit budgets. Used by startup
 // validation and by the context allocator (single profile implementation).
@@ -237,8 +246,7 @@ struct ContextMemorySnapshot {
 };
 ContextMemoryEstimate estimate_context_memory(
     const Options& options, const ExecutionPlan& plan,
-    const ContextMemorySnapshot& snapshot, bool norm_audit = false,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
+    const ContextMemorySnapshot& snapshot, bool norm_audit = false);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

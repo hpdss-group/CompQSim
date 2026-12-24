@@ -91,6 +91,62 @@ void compare(unsigned n, const std::vector<GateOp>& ops, hipStream_t stream, boo
 }
 }  // namespace
 
+TEST_CASE("Fusion traffic follows mask capacity across wide workspaces",
+          "[hip][executor][fusion]") {
+  using G = GateType;
+  // The planner runs on the host. No state allocation is needed for these widths.
+  const auto traffic = [](const std::vector<GateOp>& ops, unsigned width) {
+    const auto gates = prepare_gates(ops, width);
+    return backend::hip::fused_gate_traffic(gates.data(), gates.size(), width);
+  };
+  // The unused partner bit doubles as polarity, even when bit 31 is read.
+  std::vector<GateOp> phases(9, gate(G::P, {2}));
+  phases.push_back(gate(G::H, {30}));
+  CHECK(traffic(phases, 31) == 4);
+  CHECK(traffic(phases, 32) == 4);
+  phases.front() = gate(G::P, {31});
+  CHECK(traffic(phases, 32) == 4);
+  CHECK(traffic(phases, 33) == 8);
+  // An eight-term prefix still fits one phase-mix pass without packing.
+  phases.pop_back();
+  phases.back() = gate(G::H, {32});
+  CHECK(traffic(phases, 33) == 4);
+
+  // Counted rotations have a full 32-bit control mask. Wider groups split
+  // the controlled phase and its rotation from the two trailing rotations.
+  const auto cx = gate(G::CX, {31, 6});
+  const std::vector<GateOp> counted{gate(G::H, {6}), cx, gate(G::P, {6}), cx,
+                                    gate(G::H, {7}), gate(G::H, {8})};
+  CHECK(traffic(counted, 32) == 4);
+  CHECK(traffic(counted, 33) == 8);
+
+  // A five-edge ladder uses two passes or five separate half-state CXs.
+  std::vector<GateOp> ladder;
+  for (unsigned i = 26; i < 31; ++i) ladder.push_back(gate(G::CX, {i, i + 1}));
+  CHECK(traffic(ladder, 32) == 8);
+  CHECK(traffic(ladder, 33) == 10);
+}
+
+TEST_CASE("Adjacent XOR gates preserve a closed phase suffix", "[hip][executor][fusion]") {
+  test::HipContext context;
+  using G = GateType;
+  const auto check = [&](const std::vector<GateOp>& ops, std::uint64_t traffic) {
+    const auto prepared = prepare_gates(ops, 4);
+    CHECK(backend::hip::fused_gate_traffic(prepared.data(), prepared.size(), 4) == traffic);
+    compare(4, ops, context.stream());
+    compare(4, ops, context.stream(), true, 8);
+  };
+  const auto a = gate(G::CX, {0, 3});
+  const auto b = gate(G::CX, {1, 2});
+  const auto c = gate(G::CX, {0, 2});
+  const auto rz = gate(G::RZ, {2});
+  // A single CX costs half a pass. The closed parity phases share one full pass.
+  check({a, b, rz, b}, 6);
+  check({a, b, rz, b, c, rz, c}, 6);
+  // With no closing CX the leading X and CX must still fuse (one pass + half a P).
+  check({gate(G::X, {0}), b, gate(G::P, {2})}, 6);
+}
+
 TEST_CASE("Workspace scales preserve outer phases and their FP32 rounding",
           "[hip][executor][scale]") {
   test::HipContext context;
@@ -468,6 +524,36 @@ TEST_CASE("Reflected permutations handle shears, swaps and translations",
   std::vector<GateOp> ops;
   for (unsigned i = 0; i < 6; ++i) ops.push_back(gate(G::CX, {11 - i, i}));
   check(12, ops, 1);
+}
+
+TEST_CASE("Wide reflection scheduling preserves affine bit maps", "[hip][executor][permutation]") {
+  using namespace backend::hip;
+  const auto check = [](ReflectedPass p, unsigned expected) {
+    ReflectedPass parts[3];
+    const auto count = schedule_reflected(p, parts);
+    REQUIRE(count == expected);
+    const auto apply = [](ReflectedPass pass, std::uint32_t x) {
+      auto y = (x & pass.self) ^ pass.flip;
+      for (unsigned i = 0; i < 32; ++i)
+        if ((pass.other >> i) & 1u) y ^= ((x >> (31 - pass.shift - i)) & 1u) << i;
+      return y;
+    };
+    // Zero and the unit vectors determine the entire affine map.
+    for (unsigned bit = 0; bit <= 32; ++bit) {
+      const auto x = bit == 32 ? 0u : 1u << bit;
+      auto y = x;
+      for (unsigned j = 0; j < count; ++j) {
+        CHECK(apply(parts[j], apply(parts[j], x)) == x);
+        y = apply(parts[j], y);
+      }
+      CHECK(y == apply(p, x));
+    }
+  };
+  check({0, ~0u, 0x81000081u, 0}, 3);
+  check({~0u, 0x0fff0000u, 0x08400000u, 4}, 2);
+  check({~0u, 0x07fc0000u, 0, 4}, 1);
+  check({~0u, 0x800f0000u, 0, 0}, 1);
+  check({~0u, 0xfffc0000u, 0, -1}, 1);
 }
 
 TEST_CASE("A narrow rotation tile can beat a single scattered pass", "[hip][executor][fusion]") {

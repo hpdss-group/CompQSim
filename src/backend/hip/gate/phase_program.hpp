@@ -2,8 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <hip/hip_runtime.h>
 
+#include "backend/hip/gate/complex_f32.hpp"
 #include "backend/hip/gate/permutation_program.hpp"
 
 namespace compqsim::backend::hip {
@@ -12,7 +12,7 @@ namespace compqsim::backend::hip {
 struct PhaseProgram {
   struct Term {
     std::uint64_t mask;
-    float2 lo, hi;
+    ComplexF32 lo, hi;
   };
   static constexpr unsigned capacity = 32;
   static constexpr std::size_t lookahead = 4 * capacity;
@@ -39,14 +39,14 @@ inline bool phase_rotation(GateType type) {
   }
 }
 
-inline float2 phase_low(const PreparedGate& g) {
-  return g.type == GateType::RZ ? make_float2(coeff_phase_lo_re(g), coeff_phase_lo_im(g))
-                                : make_float2(1.0f, 0.0f);
+inline ComplexF32 phase_low(const PreparedGate& g) {
+  return g.type == GateType::RZ ? ComplexF32{coeff_phase_lo_re(g), coeff_phase_lo_im(g)}
+                                : ComplexF32{1.0f, 0.0f};
 }
 
-inline float2 phase_high(const PreparedGate& g) {
-  return g.type == GateType::RZ ? make_float2(coeff_phase_hi_re(g), coeff_phase_hi_im(g))
-                                : make_float2(coeff_phase_re(g), coeff_phase_im(g));
+inline ComplexF32 phase_high(const PreparedGate& g) {
+  return g.type == GateType::RZ ? ComplexF32{coeff_phase_hi_re(g), coeff_phase_hi_im(g)}
+                                : ComplexF32{coeff_phase_re(g), coeff_phase_im(g)};
 }
 
 // Inputs have passed check_apply_args. Only closed prefixes are diagonal.
@@ -66,9 +66,9 @@ inline std::size_t prepare_phase_prefix(const PreparedGate* gates, std::size_t c
       // Parity of the empty set is zero. Other masks are nonzero rows
       // of an invertible X/CX map. The high branch is never taken.
       program.skip_hi |= std::uint32_t{1} << used;
-      program.terms[used++] = {0, make_float2(coeff_phase_re(g), coeff_phase_im(g)), {}};
+      program.terms[used++] = {0, ComplexF32{coeff_phase_re(g), coeff_phase_im(g)}, {}};
     } else if (used < PhaseProgram::capacity && phase_rotation(g.type)) {
-      const auto row = map.delta[g.q0] ^ g.mask0;
+      const auto row = map.get(g.q0) ^ g.mask0;
       const bool inverted = (row & PermutationProgram::one) != 0;
       const auto lo = phase_low(g), hi = phase_high(g);
       if (g.type != GateType::RZ && g.q0 != 0)

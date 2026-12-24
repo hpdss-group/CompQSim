@@ -272,7 +272,6 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
         "norm_identity_error": identity_error,
         "compression_ratio": rep.get("stage_compression_ratio_mean"),
         "aliases_committed": codec_work.get("aliases_committed", 0),
-        "aliases_cross_rank_committed": codec_work.get("aliases_cross_rank_committed", 0),
         "stages": len(trials),
         "checks": checks,
         "passed": all(checks.values()),
@@ -405,8 +404,6 @@ def main() -> int:
                 "repeats_ok": len(raw_reps) == args.repeats,
                 "aliases_committed": summarize(
                     [float(r["aliases_committed"]) for r in reps]),
-                "aliases_cross_rank_committed": summarize(
-                    [float(r["aliases_cross_rank_committed"]) for r in reps]),
                 "H": summarize([r["H"] for r in reps]),
                 "F": summarize([r["F"] for r in reps]),
                 "norm": summarize([r["norm"] for r in reps]),

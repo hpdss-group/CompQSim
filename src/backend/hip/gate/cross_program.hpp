@@ -20,9 +20,9 @@ struct PhaseMix {
   std::uint64_t partner;
 
   // Share predicates only if a second pair can vary a high, unused index
-  // bit. The packed selector reserves bit 31 to store its polarity.
+  // bit. This same bit is free to encode polarity in the packed mask.
   std::uint64_t shared_bit(std::size_t dim) const {
-    if (size < 3 || dim > (std::uint64_t{1} << 31)) return 0;
+    if (size < 3 || dim > (std::uint64_t{1} << 32)) return 0;
     const auto active = (1u << size) - 1;
     if (((skip_lo | skip_hi) & active) != active) return 0;
     auto free = (dim - 1) & ~std::uint64_t{63} & ~rotation.mask;
@@ -53,7 +53,7 @@ inline std::size_t extend_phase_mix(const PreparedGate* gates, std::size_t count
   if (count < 4 || p.split >= Duo::capacity || !mix_rotation(gates->type) ||
       gates->mask0 == p.left.rotation.mask) return 0;
   // A closed phase suffix excludes a second rotation or an isolated phase.
-  PhaseProgram suffix{};
+  PhaseProgram suffix;
   const auto k = prepare_phase_prefix(gates + 1, count - 1, suffix);
   if (!k || p.split + suffix.size > Duo::capacity) return 0;
   p.left.append(suffix);
@@ -157,7 +157,7 @@ struct CountedMix : MixProgram {
   struct PhaseCount {
     std::uint32_t controls, flip;
     unsigned low, size;
-    float2 factor;
+    ComplexF32 factor;
   };
   PhaseCount phases[axes];
 };
@@ -193,7 +193,7 @@ inline bool starts_phase_tile(const PreparedGate* gates) {
 // Consume one rotation and its counted suffix, or stop before this axis.
 inline std::size_t counted_axis(const PreparedGate* gates, std::size_t count,
                                 CountedMix::PhaseCount& phase) {
-  PhaseProgram suffix{};
+  PhaseProgram suffix;
   const auto n = prepare_phase_prefix(gates + 1, count - 1, suffix);
   if (n) {
     if (!make_phase_count(suffix, gates->mask0, phase)) return 0;
@@ -204,11 +204,13 @@ inline std::size_t counted_axis(const PreparedGate* gates, std::size_t count,
 }
 
 inline std::size_t prepare_counted(const PreparedGate* gates, std::size_t count, CountedMix& p) {
-  p = CountedMix{};  // 全新程序(不依赖调用方清零)
+  p.width = 0;
+  p.targets = 0;
   std::size_t used = 0;
   while (p.width < CountedMix::axes && used < count) {
     const auto& g = gates[used];
     if (!mix_rotation(g.type) || (g.mask0 & p.targets)) break;
+    p.phases[p.width] = CountedMix::PhaseCount{};
     const auto n = counted_axis(gates + used, count - used, p.phases[p.width]);
     if (!n) break;
     set_rotation(p.axis[p.width++], g);
@@ -293,7 +295,7 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
   // mixed run when a controlled phase can start inside the tile.
   if (!prefix && !first && count >= CountedMix::axes + 3 &&
       dim <= (std::uint64_t{1} << 32) && starts_phase_tile(gates)) {
-    CountedMix counted{};
+    CountedMix counted;
     if (const auto n = prepare_counted(gates, count, counted)) {
       const auto w = phase_cut(gates, count, counted, n, low_mask, dim);
       if (w == CountedMix::axes) {
@@ -311,7 +313,7 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
         return w;
       }
       if (w == 1) {
-        PhaseProgram suffix{};
+        PhaseProgram suffix;
         const auto len = prepare_phase_prefix(gates + 1, count - 1, suffix);
         if (suffix.size <= PhaseMix::capacity) count = len + 1;
         else {
@@ -322,13 +324,14 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
     }
   }
   if (!prefix && !first && count >= 4 && xor_gate(gates[1].type)) {
-    AxialMix run{};
+    AxialMix run;
     if (const auto n = prepare_axial(gates, count, run)) {
       emit(run, n);
       return n;
     }
   }
-  ExtendedMix mix{};
+  ExtendedMix mix;
+  mix.pre_control = 0;
   const auto length = prepare_mix_prefix(gates + start, count - start, mix);
   if (length) {
     if (prefix) return 0;
@@ -376,14 +379,19 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
   }
   const bool diagonal = n < left && phase_rotation(tail[n].type);
   if (prefix || (!first && diagonal)) {
-    Duo program{};
+    Duo program;
     auto& p = program.left;
+    p.before = 0;
+    p.size = 0;
+    p.partner = 0;
+    p.skip_lo = 0;
+    p.skip_hi = 0;
     p.rotation = mix.axis[0];
     if (prefix) p.append(*prefix);
     p.before = p.size;
     std::size_t used = 1;
     if (left >= 3 && diagonal && n < PhaseProgram::lookahead && p.size < PhaseMix::capacity) {
-      PhaseProgram suffix{};
+      PhaseProgram suffix;
       const auto k = prepare_phase_prefix(tail, left, suffix);
       if (k && p.size + suffix.size <= PhaseMix::capacity) {
         p.append(suffix);

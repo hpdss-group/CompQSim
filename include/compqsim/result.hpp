@@ -16,11 +16,6 @@
 
 namespace compqsim {
 
-class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 src/runtime)
-
-struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
-class CompressedState;  // src/state/(仅内部构造入口需要)
-
 // 试探记录仅在阶段成功提交后生成,故记录本身即已接受的已认证试探
 // (失败试探不生成记录,计数见 RunStats::attempted_groups)——不再设
 // attempt/accepted/feasible 恒定字段误导消费者。
@@ -96,6 +91,8 @@ struct RunStats {
   // All four profiles and internal exact fixtures, in stage order.
   // Independent of profiling; empty when the plan contains no stages.
   std::vector<StageStorageStats> stage_storage;
+  // Resolved upper limit after rank and device admission. Stages may use fewer qubits.
+  std::uint32_t group_qubit_limit = 0;
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
   std::uint64_t native_batched_encode_streams = 0;  // Physical scalar packets submitted.
@@ -104,10 +101,14 @@ struct RunStats {
   std::uint64_t native_batched_quality_blocks = 0;
   std::uint64_t native_batch_capacity_blocks = 0;
   std::uint64_t native_max_submitted_batch_blocks = 0;
-  // Orbit aliases committed this run: total, and the subset whose owner
-  // packet crossed ranks.
+  // Orbit aliases committed this run. Creation is same-rank by construction
+  // (paired groups share an executor; within-group owners are group-local).
   std::uint64_t aliases_committed = 0;
-  std::uint64_t aliases_cross_rank_committed = 0;
+  // Actual transferred payload bytes (ordinary migrations + stage-start
+  // owner fetches, receiver-counted and summed across ranks for native runs).
+  std::uint64_t transfer_payload_bytes = 0;
+  // Ordinary inputs served from the stage-start owner cache (registry hits).
+  std::uint64_t alias_owner_cache_hits = 0;
   GatePlanHits gate_plan_hits;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;
@@ -160,6 +161,11 @@ struct RunStats {
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;
+  // RCCL 交换证据(统计构建):已提交交换轮数(max 归约;各 rank 锁步相等)、
+  // RCCL 波次数(transport 累计,max)、后继组提前启动数(sum;本地推测计数)。
+  std::uint64_t comm_rounds = 0;
+  std::uint64_t comm_waves = 0;
+  std::uint64_t successor_prelaunched_groups = 0;
   // 误差记录(D3):初始化为0;记录接受候选的
   // 最大实际分量 ABS 界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;
@@ -172,6 +178,23 @@ struct RunStats {
   // 在 simulate() 集合区归约;false = stages/groups 至 device_ms 的传统
   // 性能字段未采集。文件顶部的 codec/trial/stage_storage 字段及误差界恒记录。
   bool performance_collected = false;
+  // Native block exchange, sender-counted encoded directories including frame
+  // headers. Cross-node is a subset. Excludes MPI protocol and alias discovery.
+  std::uint64_t transfer_directory_bytes = 0;
+  std::uint64_t cross_node_directory_bytes = 0;
+  std::uint64_t transfer_directory_frames = 0;
+  std::uint64_t zero_groups_skipped = 0;
+  // 跨阶段预取计数(本 rank 累计,lossy 路径跨 rank 求和):触发阶段数与
+  // 发送/接收/消费/去重抑制包数;四包数恒等是生产协议检查(重复发送/
+  // 重复接收/未匹配提前传输均抛错)之外的触发证据。
+  std::uint64_t stage_prefetch_stages_started = 0;
+  std::uint64_t stage_prefetch_packets_sent = 0;
+  std::uint64_t stage_prefetch_packets_received = 0;
+  std::uint64_t stage_prefetch_packets_consumed = 0;
+  std::uint64_t stage_prefetch_duplicates_suppressed = 0;
+  // Disjoint subsets of transfer_directory_frames, counted on the sender.
+  std::uint64_t bitmap_directory_frames = 0;
+  std::uint64_t all_zero_directory_frames = 0;
 };
 
 // Final encoded state, summed over all ranks. This is the serialized block
@@ -185,7 +208,7 @@ struct StorageSummary {
   std::uint64_t raw_blocks = 0;
   std::uint64_t zero_blocks = 0;
   std::uint64_t generic_blocks = 0;   // Native generic AoS packets.
-  std::uint64_t template_blocks = 0;
+  std::uint64_t template_blocks = 0;  // exact templates + lossy products (family count)
   std::uint64_t real_blocks = 0;
   std::uint64_t alias_blocks = 0;
   // Logical global state metadata, charged once across ranks. There is no
@@ -193,6 +216,15 @@ struct StorageSummary {
   std::uint64_t state_metadata_bytes = 0;
   float reconstruction_gain = 1.0f;
 };
+
+class SimulationResult;
+
+namespace detail {
+// 结果内部部件包(仅工厂签名引用;完整定义在 src/runtime 的实现 TU,
+// 公开头不再前向声明 StageDistribution/CompressedState 等内部类型)。
+struct SimulationResultParts;
+SimulationResult make_simulation_result(SimulationResultParts&& parts);
+}  // namespace detail
 
 class SimulationResult {
  public:
@@ -237,11 +269,8 @@ class SimulationResult {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
-  friend SimulationResult simulate(const Circuit&, const Options&);
-  friend SimulationResult make_simulation_result(CompressedState&&, StageDistribution,
-                                                 double,
-                                                 const RunStats&, const Options&,
-                                                 std::uint64_t run_id);
+  friend SimulationResult detail::make_simulation_result(
+      detail::SimulationResultParts&&);
   explicit SimulationResult(std::unique_ptr<Impl> impl);
 };
 

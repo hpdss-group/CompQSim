@@ -15,7 +15,7 @@ inline std::vector<StateAmplitude> raw_state_snapshot(CompressedState& state) {
   std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
     const auto& block = state.read_held(id);
-    REQUIRE(block.meta.codec == compression::kCodecRaw);
+    REQUIRE(block.meta.representation == compqsim::compression::Representation::kRaw);
     std::memcpy(values.data() + id * layout.block_amplitudes(),
                 state.host_materialize(id), layout.block_bytes());
   }

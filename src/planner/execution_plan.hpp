@@ -9,6 +9,7 @@
 // 步骤产生融合操作,不修改公开 Circuit)。
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <complex>
@@ -16,8 +17,33 @@
 
 #include "compqsim/circuit.hpp"
 #include "core/layout.hpp"
+#include "core/schedule_math.hpp"
 
 namespace compqsim {
+
+inline constexpr unsigned kDefaultGroupQubits = 22;
+
+// Alias optimization scope. kOff disables both within-group and cross-group
+// orbit aliases; kWithinGroupOnly allows only same-group partner aliases;
+// kFull additionally admits cross-group pairing when the stage geometry is
+// eligible. The resolved mode is part of the plan contract and startup digest.
+enum class AliasMode : std::uint8_t { kOff = 0, kWithinGroupOnly = 1, kFull = 2 };
+
+// Per-stage schedule decision: execution geometry (group/pair placement and
+// access order) plus the orbit trial parameters. This is the single source of
+// truth shared by the planner, cost model, memory reservation, startup digest,
+// and execution driver.
+struct StageScheduleDecision {
+  StageSchedule schedule;
+  std::uint64_t slot_xor = 0;
+  std::uint64_t local_xor = 0;
+  std::uint64_t block_xor = 0;  // flip >> b (block-level XOR locating the owner block)
+  bool trial_active = false;
+};
+
+// Automatic is for unpriced plans. The native planner resolves this once
+// against the common capacity, before ranks create their private contexts.
+enum class WorkspaceMode : std::uint8_t { kAuto, kSingle, kPipeline };
 
 // Resolved planning configuration (Options zero values landed here). Stored on
 // the plan so execution validation, digest, memory estimates and logging all use
@@ -25,6 +51,9 @@ namespace compqsim {
 struct PlanConfig {
   std::uint32_t block_qubits = 0;  // persistent block width b
   std::uint32_t group_qubits = 0;  // working-set width cap b+|inner|
+  WorkspaceMode workspace = WorkspaceMode::kAuto;
+  AliasMode alias_mode = AliasMode::kFull;
+  std::uint8_t codec_batch_cap = 0;  // Logical blocks per batch. Zero adds no planner limit.
 };
 
 // select_bits 哨兵:该槽不引用任何 Outer 位。
@@ -67,6 +96,35 @@ struct ExecutionPlan {
   PlanConfig config;
   StateLayout layout;
   std::vector<Stage> stages;
+  // One decision per stage, aligned with `stages` (required; plan() always
+  // fills it. Hand-built plans must call build_stage_decisions themselves).
+  std::vector<StageScheduleDecision> stage_decisions;
+  // Only for reordered plans. Maps a StageOp's execution-circuit index
+  // to its position in the simplified circuit before scheduling.
+  std::vector<std::size_t> source_indices;
 };
+
+// Shared by the first-run cost model and the context allocator. The first
+// narrower stage is safe for folding only after the last peak, not the first.
+struct WorkspaceShape {
+  std::uint32_t qubits;
+  std::size_t narrow_begin = 0;
+  std::uint64_t max_groups = 0;
+};
+
+inline WorkspaceShape workspace_shape(const ExecutionPlan& plan) {
+  WorkspaceShape shape{plan.layout.block_qubits};
+  const auto blocks = plan.layout.num_blocks();
+  for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+    const auto inner = plan.stages[i].inner.size();
+    const auto width = plan.layout.block_qubits + inner;
+    if (width >= shape.qubits) {
+      shape.qubits = static_cast<std::uint32_t>(width);
+      shape.narrow_begin = i + 1;
+    }
+    if (inner < 64) shape.max_groups = std::max(shape.max_groups, blocks >> inner);
+  }
+  return shape;
+}
 
 }  // namespace compqsim

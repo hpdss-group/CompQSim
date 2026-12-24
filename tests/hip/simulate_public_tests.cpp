@@ -130,6 +130,27 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
   CHECK(std::abs(result.probability(0) - 0.5) <= compqsim::test::kFp32Short.atol);
 }
 
+TEST_CASE("Amplitude ranges preserve order, duplicates and cache offsets", "[simulate][public]") {
+  CircuitBuilder builder(8);
+  for (unsigned q = 0; q < 8; ++q) builder.ry(.2 + .1 * q, q).rz(.3, q);
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 4;
+  options.group_qubits = 6;
+  auto result = compqsim::simulate(builder.build(), options);
+  const auto a = result.amplitude(3), b = result.amplitude(8);
+  const auto c = result.amplitude(14), d = result.amplitude(255);
+  CHECK(result.amplitudes({3, 14, 8}) == std::vector<C>{a, c, b});
+  CHECK(result.amplitudes({8, 8}) == std::vector<C>{b, b});
+  CHECK(result.amplitude(3) == a);
+  CHECK(result.amplitudes({255, 14, 255, 8}) == std::vector<C>{d, c, d, b});
+  std::vector<std::uint64_t> indices{255, 3, 14, 8};
+  indices.resize(17, 3);
+  std::vector<C> expected{d, a, c, b};
+  expected.resize(indices.size(), a);
+  CHECK(result.amplitudes(indices) == expected);
+}
+
 TEST_CASE("local RZ preserves absolute phase across multiple outer groups", "[simulate][public]") {
   // q4 is local. H on q5 and q6 forces more than one stage at this group size.
   // RZ(2*pi) contributes -1 even though P(2*pi) is the identity.
@@ -243,10 +264,11 @@ TEST_CASE("native storage summary reflects certified compression and exact fallb
               summary.alias_blocks == 4);
         CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
       } else {
-        // After geometry support the SoA compute layout packs the same AoS
-        // payload and also compresses instead of falling back to Raw.
+        // The SoA compute layout packs the same AoS payload and also
+        // compresses instead of falling back to Raw; orbit aliases now
+        // fire on the SoA view as well, so they are part of the 8 blocks.
         CHECK(summary.generic_blocks + summary.template_blocks + summary.real_blocks +
-              summary.zero_blocks == 8);
+              summary.zero_blocks + summary.alias_blocks == 8);
         CHECK(summary.serialized_state_bytes <= summary.raw_state_bytes);
       }
       CHECK(summary.state_metadata_bytes == (summary.reconstruction_gain == 1.0f ? 0 : sizeof(float)));
@@ -382,6 +404,7 @@ TEST_CASE("native b>16 multichunk GHZ matches the analytic state",
     options.block_qubits = 17;
     options.group_qubits = 18;
     auto result = compqsim::simulate(circuit, options);
+    CHECK(result.stats().group_qubit_limit == options.group_qubits);
     const double tolerance = options.fidelity_error_budget;
     CHECK(std::abs(result.norm() - 1.0) <= tolerance);
     CHECK(std::abs(result.amplitude(0) - C(inv, 0.0)) <= tolerance);
@@ -392,8 +415,11 @@ TEST_CASE("native b>16 multichunk GHZ matches the analytic state",
     const auto storage = result.storage_summary();
     CHECK(storage.block_count == 2);
     CHECK(storage.raw_blocks == 0);
-    CHECK(storage.generic_blocks + storage.zero_blocks == 2);
-    CHECK(storage.alias_blocks == 0);  // Alias first implementation is b<=16.
+    CHECK(storage.generic_blocks + storage.template_blocks + storage.real_blocks +
+          storage.zero_blocks + storage.alias_blocks == 2);
+    // The mate block is an exact orbit alias of the owner at the actual
+    // b=17 geometry (both layouts); the amplitude checks above pin reload.
+    CHECK(storage.alias_blocks == 1);
   }
 }
 #endif
@@ -454,17 +480,363 @@ TEST_CASE("tiny budgets fall back to exact stages; retained streams follow final
     CHECK(storage.template_blocks + storage.generic_blocks + storage.real_blocks == 4);
   }
 
-  // b=17 generic packets are two native streams each: 4 blocks must report
-  // 8 retained streams, not 4. Counting blocks instead of streams fails.
+  // At b=17 the uniform blocks are exact template constants (one stream
+  // each) and the exact orbit trial replaces some mates with aliases, so
+  // retained streams follow the final packets (2 per generic block, 1 per
+  // template/real block, 0 per alias), not the encode-point count.
   {
     auto result = compqsim::simulate(circuit, make_options(1e-3, 17));
     const auto storage = result.storage_summary();
     REQUIRE(storage.block_count == 4);
-    REQUIRE(storage.generic_blocks == 4);
+    CHECK(storage.generic_blocks + storage.template_blocks + storage.real_blocks +
+          storage.alias_blocks == 4);
+    CHECK(storage.alias_blocks > 0);
     const auto& trial = result.stats().compression_trials.back();
     CHECK(trial.native_compress_calls == 4);
-    CHECK(trial.native_encode_streams == 8);
-    CHECK(trial.native_planes == 8);
+    CHECK(trial.native_encode_streams == 4);
+    CHECK(trial.native_planes == 2 * storage.generic_blocks +
+                                     storage.template_blocks + storage.real_blocks);
   }
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("orbit alias fires at every accepted block width and layout",
+          "[simulate][public][geometry][alias]") {
+  // H^19 uniform state: every block is an exact orbit mate of its
+  // slot-xor partner at the actual block geometry. Before the geometry
+  // generalization only b=16+AoS committed aliases; a regression to a
+  // fixed width/layout fails the hit assertion, and a wrong owner shift
+  // or shard bound fails the analytic reload amplitudes.
+  CircuitBuilder builder(19);
+  for (unsigned q = 0; q < 19; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 19));
+  const std::uint64_t last = (std::uint64_t{1} << 19) - 1;
+  for (std::uint32_t b = 12; b <= 18; ++b) {
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                              compqsim::FidelityLayout::kPlanar}) {
+      CAPTURE(b, int(layout));
+      Options options;
+      options.codec = "native";
+      options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+      options.fidelity_layout = layout;
+      options.fidelity_error_budget = 1e-3;
+      options.block_qubits = b;
+      options.group_qubits = 19;
+      auto result = compqsim::simulate(circuit, options);
+      const auto storage = result.storage_summary();
+      CHECK(storage.alias_blocks > 0);
+      CHECK(result.stats().aliases_committed >= storage.alias_blocks);
+      for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last / 3, last}) {
+        CAPTURE(index);
+        CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-3);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+    }
+  }
+}
+
+TEST_CASE("orbit alias does not depend on SWAP/CZ spelling at b=12",
+          "[simulate][public][geometry][alias]") {
+  // SWAP == CX CX CX and CZ == H CX H as operators, so the native
+  // spellings must commit aliases exactly like the decompositions at the
+  // smallest generalized width. Amplitudes pin the reload: uniform
+  // magnitude, with the CZ sign (-1)^{bit0&bit1} on the CZ spellings.
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 19));
+  const std::uint64_t last = (std::uint64_t{1} << 19) - 1;
+  const auto run = [&](const auto& append, bool cz_sign, const char* spelling) {
+    INFO(spelling);
+    CircuitBuilder builder(19);
+    for (unsigned q = 0; q < 19; ++q) builder.h(q);
+    append(builder);
+    const Circuit circuit = builder.build();
+    Options options;
+    options.codec = "native";
+    options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+    options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+    options.fidelity_error_budget = 1e-3;
+    options.block_qubits = 12;
+    options.group_qubits = 19;
+    auto result = compqsim::simulate(circuit, options);
+    CHECK(result.storage_summary().alias_blocks > 0);
+    for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last / 3, last}) {
+      double sign = 1.0;
+      if (cz_sign && (index & 1u) && (index & 2u)) sign = -1.0;
+      CHECK(std::abs(result.amplitude(index) - C(sign * magnitude, 0.0)) <= 1e-3);
+    }
+    CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+  };
+  run([](CircuitBuilder& b) { b.swap(0, 1); }, false, "SWAP");
+  run([](CircuitBuilder& b) { b.cnot(0, 1).cnot(1, 0).cnot(0, 1); }, false, "CXx3");
+  run([](CircuitBuilder& b) { b.cz(0, 1); }, true, "CZ");
+  run([](CircuitBuilder& b) { b.h(1).cnot(0, 1).h(1); }, true, "H-CX-H");
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("real projection fires at every accepted block width and layout",
+          "[simulate][public][geometry][real]") {
+  // RY product state on 20 qubits plus a closing CZ(0,1): dense, purely
+  // real amplitudes that are neither constant nor sparse. The free-bit
+  // CZ dependency revokes the stage Product prior (without it the
+  // separable RY state would legitimately publish Product packets),
+  // so the structure route must commit Real packets at the actual
+  // block geometry. Before generalization only b=16+AoS produced them.
+  const double pi = std::acos(-1.0);
+  std::vector<double> angles(20);
+  CircuitBuilder builder(20);
+  for (std::uint32_t q = 0; q < 20; ++q) {
+    angles[q] = pi * (0.37 + 0.017 * double(q));
+    builder.ry(angles[q], q);
+  }
+  builder.cz(0, 1);
+  const Circuit circuit = builder.build();
+  const auto expected = [&](std::uint64_t index) {
+    double value = 1.0;
+    for (std::uint32_t q = 0; q < 20; ++q)
+      value *= ((index >> q) & 1u) ? std::sin(angles[q] / 2) : std::cos(angles[q] / 2);
+    if ((index & 1u) && (index & 2u)) value = -value;  // closing CZ(0,1)
+    return value;
+  };
+  for (std::uint32_t b = 12; b <= 18; ++b) {
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                              compqsim::FidelityLayout::kPlanar}) {
+      CAPTURE(b, int(layout));
+      Options options;
+      options.codec = "native";
+      options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+      options.fidelity_layout = layout;
+      options.fidelity_error_budget = 1e-3;
+      options.block_qubits = b;
+      options.group_qubits = 20;
+      auto result = compqsim::simulate(circuit, options);
+      const auto storage = result.storage_summary();
+      CHECK(storage.real_blocks > 0);
+      const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+      for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last / 3, last}) {
+        CAPTURE(index);
+        CHECK(std::abs(result.amplitude(index) - C(expected(index), 0.0)) <= 3e-3);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+    }
+  }
+}
+
+TEST_CASE("generic large blocks batch by subpacket at b=22 end to end",
+          "[simulate][public][geometry][batched]") {
+  // 23 qubits at b=22: one group of two blocks, each block carrying 64
+  // generic subpackets. Planning must select logical width one and run
+  // the split-stream windows (the serial path submitted one stream per
+  // block), and the lossy result must stay within budget of the exact
+  // Raw run of the same circuit.
+  const double pi = std::acos(-1.0);
+  CircuitBuilder builder(23);
+  for (std::uint32_t q = 0; q < 23; ++q) {
+    builder.ry(pi * (0.31 + 0.013 * double(q)), q);
+    builder.rz(pi * (0.17 - 0.007 * double(q)), q);
+  }
+  for (std::uint32_t q = 0; q + 1 < 23; ++q) builder.cnot(q, q + 1);
+  for (std::uint32_t q = 0; q < 23; ++q) builder.ry(pi * (0.23 + 0.011 * double(q)), q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  options.fidelity_error_budget = 1e-3;
+  options.block_qubits = 22;
+  options.group_qubits = 23;
+  auto result = compqsim::simulate(circuit, options);
+  const auto storage = result.storage_summary();
+  REQUIRE(storage.block_count == 2);
+  CHECK(storage.generic_blocks > 0);
+  CHECK(result.stats().native_batched_encode_streams >= 64);
+  Options raw_options = options;
+  raw_options.codec = "raw";
+  raw_options.fidelity_error_budget = 0.0;
+  auto reference = compqsim::simulate(circuit, raw_options);
+  const std::uint64_t last = (std::uint64_t{1} << 23) - 1;
+  for (const std::uint64_t index :
+       {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{12345},
+        (std::uint64_t{1} << 22) + 7, last / 3, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - reference.amplitude(index)) <= 3e-3);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("generic b=22 keeps a dense pure imaginary state end to end",
+          "[simulate][public][geometry][batched]") {
+  // Per qubit RY then H then Y is i times a real matrix; with 23 qubits
+  // the product state is pure imaginary with every amplitude nonzero.
+  // At b=22 the batched encode scan wrapped its packed imaginary
+  // counter to zero and committed a Zero packet, failing fidelity
+  // acceptance. Analytic oracle: local factors i*r0 / i*r1.
+  const double pi = std::acos(-1.0);
+  constexpr std::uint32_t qubits = 23;
+  std::vector<double> r0(qubits), r1(qubits);
+  CircuitBuilder builder(qubits);
+  for (std::uint32_t q = 0; q < qubits; ++q) {
+    const double theta = pi * (0.31 + 0.013 * double(q));
+    builder.ry(theta, q).h(q).y(q);
+    const double c = std::cos(theta / 2), s = std::sin(theta / 2);
+    const double inv_sqrt2 = std::sqrt(0.5);
+    r0[q] = -(c - s) * inv_sqrt2;
+    r1[q] = (c + s) * inv_sqrt2;
+  }
+  const Circuit circuit = builder.build();
+  const auto expected = [&](std::uint64_t index) {
+    const std::uint64_t k = index;
+    double real_product = 1.0;
+    for (std::uint32_t q = 0; q < qubits; ++q)
+      real_product *= ((k >> q) & 1u) ? r1[q] : r0[q];
+    // i^23 = -i times the real product.
+    return C(0.0, -real_product);
+  };
+  Options options;
+  options.codec = "native";
+  options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  options.fidelity_error_budget = 1e-3;
+  options.block_qubits = 22;
+  options.group_qubits = 23;
+  auto result = compqsim::simulate(circuit, options);
+  const auto storage = result.storage_summary();
+  REQUIRE(storage.block_count == 2);
+  CHECK(storage.zero_blocks == 0);
+  const std::uint64_t last = (std::uint64_t{1} << 23) - 1;
+  for (const std::uint64_t index :
+       {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{12345},
+        (std::uint64_t{1} << 22) + 7, last / 3, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - expected(index)) <= 3e-3);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("mixed window keeps the template block at b=12 end to end",
+          "[simulate][public][geometry][batched]") {
+  // H^13 then RY(q12) then CZ(q12,q0): block 0 (q12=0) is an exact
+  // constant, block 1 carries the CZ sign pattern as a single-bit
+  // product factor. Per-block nomination must keep block 0 on the
+  // template route and publish block 1 through the circuit-derived
+  // Product prior (its cross-boundary CZ sign specializes per block),
+  // instead of losing the template candidate for the whole window.
+  // Amplitudes pin both reloads analytically.
+  const double theta = 0.7;
+  CircuitBuilder builder(13);
+  for (unsigned q = 0; q < 13; ++q) builder.h(q);
+  builder.ry(theta, 12).cz(12, 0);
+  const Circuit circuit = builder.build();
+  const double scale = std::pow(2.0, -13.0 / 2.0);
+  const auto expected = [&](std::uint64_t index) {
+    // H^13 puts q12 in |+>; RY(q12) then scales the q12=0/1 sectors by
+    // (cos(theta/2)-sin(theta/2)) / (cos(theta/2)+sin(theta/2)), and CZ
+    // flips the q12=1 sector where bit 0 is set.
+    const double c = std::cos(theta / 2), s = std::sin(theta / 2);
+    double value = ((index >> 12) & 1u) ? (c + s) : (c - s);
+    value *= scale;
+    if ((index & 1u) && ((index >> 12) & 1u)) value = -value;
+    return C(value, 0.0);
+  };
+  for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                            compqsim::FidelityLayout::kPlanar}) {
+    CAPTURE(int(layout));
+    Options options;
+    options.codec = "native";
+    options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+    options.fidelity_layout = layout;
+    options.fidelity_error_budget = 1e-3;
+    options.block_qubits = 12;
+    options.group_qubits = 13;
+    auto result = compqsim::simulate(circuit, options);
+    const auto storage = result.storage_summary();
+    REQUIRE(storage.block_count == 2);
+    CHECK(storage.template_blocks == 2);
+    CHECK(storage.alias_blocks == 0);
+    CHECK(storage.zero_blocks == 0);
+    const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
+    for (const std::uint64_t index :
+         {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{123}, last / 3, last}) {
+      CAPTURE(index);
+      CHECK(std::abs(result.amplitude(index) - expected(index)) <= 3e-3);
+    }
+    CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+  }
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC && !COMPQSIM_CONTRACT_CHECKS
+// The 2^28-amplitude end-to-end cases are release-only: in the contract
+// (debug) build their host-side chunk loops exceed the MPI runner budget.
+// The same widths remain covered there by the direct codec tests.
+TEST_CASE("native codec runs at the widest native block width",
+          "[simulate][public][geometry]") {
+  // One 2^28-amplitude block end to end on the AoS view: gates, encode,
+  // segmented query broadcast and fidelity at the widest geometry. (The
+  // Real carrier itself is proven at this width by the direct codec test;
+  // for this RY pattern the route quote legitimately selects Generic.)
+  const double pi = std::acos(-1.0);
+  std::vector<double> angles(28);
+  CircuitBuilder builder(28);
+  for (std::uint32_t q = 0; q < 28; ++q) {
+    angles[q] = pi * (0.37 + 0.017 * double(q));
+    builder.ry(angles[q], q);
+  }
+  const Circuit circuit = builder.build();
+  const auto expected = [&](std::uint64_t index) {
+    double value = 1.0;
+    for (std::uint32_t q = 0; q < 28; ++q)
+      value *= ((index >> q) & 1u) ? std::sin(angles[q] / 2) : std::cos(angles[q] / 2);
+    return value;
+  };
+  Options options;
+  options.codec = "native";
+  options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  options.fidelity_error_budget = 1e-3;
+  options.block_qubits = 28;
+  options.group_qubits = 28;
+  auto result = compqsim::simulate(circuit, options);
+  const auto storage = result.storage_summary();
+  REQUIRE(storage.block_count == 1);
+  CHECK(storage.generic_blocks + storage.template_blocks + storage.real_blocks == 1);
+  const std::uint64_t last = (std::uint64_t{1} << 28) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last / 3, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - C(expected(index), 0.0)) <= 3e-3);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("orbit alias runs at the widest native block width",
+          "[simulate][public][geometry][alias]") {
+  // H^29 at b=28: two blocks in one group are exact orbit mates at the
+  // widest geometry; the mate must commit as an alias and reload exactly.
+  CircuitBuilder builder(29);
+  for (unsigned q = 0; q < 29; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  options.fidelity_error_budget = 1e-3;
+  options.block_qubits = 28;
+  options.group_qubits = 29;
+  // Pin the fixed widest geometry: a nonzero host budget disables the
+  // adaptive planner, which would otherwise legitimately choose a
+  // narrower width where both blocks are constant templates.
+  options.host_memory_budget_mb = 65536;
+  auto result = compqsim::simulate(circuit, options);
+  const auto storage = result.storage_summary();
+  REQUIRE(storage.block_count == 2);
+  CHECK(storage.alias_blocks == 1);
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 29));
+  const std::uint64_t last = (std::uint64_t{1} << 29) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-3);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
 }
 #endif

@@ -1,22 +1,23 @@
 // 窗口驱动内部分工接口(window_driver / window_pipeline / window_alias
 // 三个翻译单元共用):StageMode 与阶段包计数是跨单元的事实类型,其余为
-// 别名取包/测量与窗口流水线的内部入口。不进公开 API。
+// 别名取包与窗口流水线的内部入口。不进公开 API。
 #pragma once
 
 #include <cstdint>
-#include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "backend/execution_context.hpp"
 #include "backend/gate_group.hpp"
-#include "backend/pauli_orbit_plan.hpp"
+#include "planner/execution_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
 #include "compression/block_format.hpp"
 #include "compression/envelope_format.hpp"
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/native_orbit_schedule.hpp"
+#include "runtime/stage_route.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
@@ -34,7 +35,7 @@ struct StagePacketTotals {
   double max_bound = 0.0;
 
   void add(const compression::BlockMeta& meta) {
-    bytes += compression::envelope_header_size(meta) + meta.payload_len;
+    bytes += compression::exact_packet_bytes(meta);
     // Publication-point stream count from the final (post-alias) metadata.
     retained_streams += compression::retained_native_streams(meta);
     if (const auto* stream = std::get_if<compression::InterleavedParams>(&meta.params))
@@ -42,35 +43,45 @@ struct StagePacketTotals {
   }
 };
 
-// 定向 owner 取包(每 (owner, requester) 对至多一份,holder 直发):
-// 集体 begin() 的发送意图由各 rank 从同一请求序列导出,调用序恒匹配。
-std::vector<compression::CompressedBlock> fetch_owner_blocks(
-    CompressedState& source_state, const StageDistribution& distribution, int me,
-    communication::BlockExchange& exchange,
-    const std::vector<std::pair<BlockId, int>>& requests);
+// Stage 起始别名表(每 Native R>1 stage 按目标 rank 路由相关记录,空表也走集体)。
+std::vector<orbit_alias_table::Record> build_alias_table(
+    CompressedState& state, const StageDistribution& current,
+    const StageDistribution& next_distribution);
 
-// 跨卡 Alias 候选测量:逐槽解析 owner 并在单块缓冲中旋转测量,产出升序提案。
-std::vector<compression::AliasProposal> measure_cross_card_candidates(
-    const std::vector<compression::CompressedBlock>& outputs,
-    const CompressedState& destination,
-    const std::vector<compression::CompressedBlock>& window_owners,
-    const CrossCardAliasPlan& cross_card, const BlockGroupIterator& it,
-    ExecutionContext& context, int me,
-    std::uint64_t bpg, std::uint64_t group, std::uint64_t window_first_group);
+// Transfers between adjacent paired stages. The next stage can consume
+// packets only after the producer has passed its normal commit checks.
+// 计数为本 rank 累计值,driver 收尾时写入 RunStats 并跨 rank 归约。
+struct StagePrefetch {
+  const ExecutionPlan& plan;
+  std::unordered_map<BlockId, int> sent;
+  std::unordered_map<BlockId, compression::CompressedBlock> received;
+  std::uint64_t stages_started = 0;
+  std::uint64_t packets_sent = 0;
+  std::uint64_t packets_received = 0;
+  std::uint64_t packets_consumed = 0;
+  std::uint64_t duplicates_suppressed = 0;
+};
 
-// Stage 起始全局别名表(每 Native R>1 stage 全体收集,空表也走集体)。
-std::vector<orbit_alias_table::Record> build_alias_table(CompressedState& state);
+// 单 stage 窗口流水线参数。decision 为本阶段调度与 Trial 决策。
+struct StageRunContext {
+  const PreparedGateGroup& prep;
+  const StageDistribution& current;
+  CompressedState& state;
+  CompressedState& destination;
+  const Options& options;
+  ExecutionContext& context;
+  communication::BlockExchange& exchange;
+  const WindowScheduler& scheduler;
+  std::size_t si = 0;
+  StageMode mode = StageMode::kRaw;
+  const pauli_orbit::StageScheduleDecision& decision;
+  const StageAliasPlan* alias_plan = nullptr;
+  const char* trace_path = nullptr;
+  const StageRoute* route = nullptr;
+  StagePrefetch* prefetch = nullptr;
+};
 
 // 单 stage 窗口流水线:准入/输入交换/组计算/Alias 决议/发布/撤销。
-StagePacketTotals run_window_pipeline(
-    const BlockGroupIterator& it, const PreparedGateGroup& prep,
-    const StageDistribution& current, CompressedState& state,
-    CompressedState& destination, const Options& options, ExecutionContext& context,
-    communication::BlockExchange& exchange, const WindowScheduler& scheduler,
-    std::size_t si, StageMode mode,
-    const pauli_orbit::GroupSchedule* group_order,
-    const CrossCardAliasPlan* cross_card,
-    const std::vector<std::pair<BlockId, BlockId>>* alias_table,
-    const char* trace_path);
+StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunContext& run);
 
 }  // namespace compqsim::window_detail

@@ -28,7 +28,7 @@ inline NativePacketFixture make_native_packet_fixture(
   if (!count || count > (1u << 16) || (count & (count - 1)))
     throw std::invalid_argument("native fixture requires one power-of-two chunk");
   NativePacketFixture output;
-  output.meta.codec = kCodecNative;
+  output.meta.representation = compqsim::compression::Representation::kQuantized;
   output.meta.amplitude_count = static_cast<std::uint32_t>(count);
   std::vector<float> scalars(2 * count);
   const std::size_t input_bytes = scalars.size() * sizeof(float);

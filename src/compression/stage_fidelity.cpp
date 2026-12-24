@@ -2,7 +2,7 @@
 
 #include "compression/compensated_response.hpp"
 #include "compression/fidelity_policy.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 
 #include <algorithm>
 #include <cmath>

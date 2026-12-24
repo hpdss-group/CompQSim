@@ -1,7 +1,10 @@
 // 集体通信探针拦截库(验证正式构建未引入诊断通信)。
 // 标准 MPI profiling 接口:拦截 MPI_Allreduce / MPI_Alltoall / MPI_Alltoallv /
-// MPI_Allgather / MPI_Bcast,直转对应 PMPI_*(无 dlsym)。驱动程序经链接序
-// (拦截库先于 libmpi)使符号解析到此处;探针驱动通过下面的 C 接口划定
+// MPI_Allgather / MPI_Bcast / MPI_Ibarrier(NBX 描述协商的终止屏障),直转
+// 对应 PMPI_*(无 dlsym)。RCCL 迁移后另拦截点对点原语
+// (Send/Recv/Isend/Irecv/Mrecv/Sendrecv)累计方向字节与最大单消息字节,
+// 证明探针区间内 MPI 点对点仅承载目录/控制帧(块载荷走 RCCL)。
+// 驱动程序经链接序(拦截库先于 libmpi)使符号解析到此处;探针驱动通过下面的 C 接口划定
 // 计数区间:
 //   compqsim_probe_begin(name) .. compqsim_probe_end()
 // 区间外的集体调用(Init/Finalize、测试自身通信)不计数。计数状态为
@@ -20,7 +23,8 @@
 
 namespace {
 
-enum ProbeKind { kAllreduce = 0, kAlltoall = 1, kAlltoallv = 2, kAllgather = 3, kBcast = 4 };
+enum ProbeKind { kAllreduce = 0, kAlltoall = 1, kAlltoallv = 2, kAllgather = 3, kBcast = 4,
+                 kIbarrier = 5 };
 
 struct ProbeEntry {
   int kind = 0;
@@ -57,12 +61,21 @@ std::vector<ProbeEntry> g_probe_last_entries;
 extern "C" {
 
 enum { kProbeAllreduce = 0, kProbeAlltoall = 1, kProbeAlltoallv = 2,
-       kProbeAllgather = 3, kProbeBcast = 4 };
-constexpr int kProbeKinds = 5;
+       kProbeAllgather = 3, kProbeBcast = 4, kProbeIbarrier = 5 };
+constexpr int kProbeKinds = 6;
 
 unsigned long long g_probe_current[kProbeKinds];
 unsigned long long g_probe_last[kProbeKinds];
 bool g_probe_in_region = false;
+// 点对点累计(方向字节 + 最大单消息 + 消息数);与集体签名分离计数。
+unsigned long long g_probe_p2p_sent = 0;
+unsigned long long g_probe_p2p_recv = 0;
+unsigned long long g_probe_p2p_max = 0;
+unsigned long long g_probe_p2p_msgs = 0;
+unsigned long long g_probe_p2p_sent_last = 0;
+unsigned long long g_probe_p2p_recv_last = 0;
+unsigned long long g_probe_p2p_max_last = 0;
+unsigned long long g_probe_p2p_msgs_last = 0;
 
 // 开始一个计数区间(不允许嵌套;重复 begin 视为使用错误,保持原计数)。
 void compqsim_probe_begin(const char* /*name*/) {
@@ -72,6 +85,10 @@ void compqsim_probe_begin(const char* /*name*/) {
   for (int i = 0; i < kProbeKinds; ++i) {
     g_probe_current[i] = 0;
   }
+  g_probe_p2p_sent = 0;
+  g_probe_p2p_recv = 0;
+  g_probe_p2p_max = 0;
+  g_probe_p2p_msgs = 0;
   g_probe_entries.clear();
   g_probe_in_region = true;
 }
@@ -84,9 +101,20 @@ void compqsim_probe_end() {
   for (int i = 0; i < kProbeKinds; ++i) {
     g_probe_last[i] = g_probe_current[i];
   }
+  g_probe_p2p_sent_last = g_probe_p2p_sent;
+  g_probe_p2p_recv_last = g_probe_p2p_recv;
+  g_probe_p2p_max_last = g_probe_p2p_max;
+  g_probe_p2p_msgs_last = g_probe_p2p_msgs;
   g_probe_last_entries = g_probe_entries;
   g_probe_in_region = false;
 }
+
+// 最近结束区间的点对点累计(dir: 0=发送字节, 1=接收字节)。
+unsigned long long compqsim_probe_p2p_bytes(int dir) {
+  return dir == 0 ? g_probe_p2p_sent_last : g_probe_p2p_recv_last;
+}
+unsigned long long compqsim_probe_p2p_max_bytes() { return g_probe_p2p_max_last; }
+unsigned long long compqsim_probe_p2p_messages() { return g_probe_p2p_msgs_last; }
 
 // 查询最近结束区间的计数(kind 见上方枚举)。
 unsigned long long compqsim_probe_count(int kind) {
@@ -186,6 +214,94 @@ int MPI_Allgather(const void* sendbuf, int sendcount, MPI_Datatype sendtype, voi
     g_probe_entries.push_back(std::move(e));
   }
   return PMPI_Allgather(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm);
+}
+
+int MPI_Ibarrier(MPI_Comm comm, MPI_Request* request) {
+  if (g_probe_in_region) {
+    ++g_probe_current[kProbeIbarrier];
+    ProbeEntry e;
+    e.kind = kIbarrier;
+    g_probe_entries.push_back(std::move(e));
+  }
+  return PMPI_Ibarrier(comm, request);
+}
+
+namespace {
+
+void note_p2p(bool sent, unsigned long long bytes) {
+  if (!g_probe_in_region) return;
+  if (sent) {
+    g_probe_p2p_sent += bytes;
+  } else {
+    g_probe_p2p_recv += bytes;
+  }
+  if (bytes > g_probe_p2p_max) g_probe_p2p_max = bytes;
+  ++g_probe_p2p_msgs;
+}
+
+unsigned long long p2p_bytes_of(int count, MPI_Datatype datatype) {
+  int size = 0;
+  PMPI_Type_size(datatype, &size);
+  return static_cast<unsigned long long>(count) * static_cast<unsigned long long>(size);
+}
+
+}  // namespace
+
+int MPI_Send(const void* buffer, int count, MPI_Datatype datatype, int dest, int tag,
+             MPI_Comm comm) {
+  note_p2p(true, p2p_bytes_of(count, datatype));
+  return PMPI_Send(buffer, count, datatype, dest, tag, comm);
+}
+
+int MPI_Recv(void* buffer, int count, MPI_Datatype datatype, int source, int tag,
+             MPI_Comm comm, MPI_Status* status) {
+  const int rc = PMPI_Recv(buffer, count, datatype, source, tag, comm, status);
+  note_p2p(false, p2p_bytes_of(count, datatype));
+  return rc;
+}
+
+int MPI_Isend(const void* buffer, int count, MPI_Datatype datatype, int dest, int tag,
+              MPI_Comm comm, MPI_Request* request) {
+  note_p2p(true, p2p_bytes_of(count, datatype));
+  return PMPI_Isend(buffer, count, datatype, dest, tag, comm, request);
+}
+
+int MPI_Issend(const void* buffer, int count, MPI_Datatype datatype, int dest, int tag,
+               MPI_Comm comm, MPI_Request* request) {
+  note_p2p(true, p2p_bytes_of(count, datatype));
+  return PMPI_Issend(buffer, count, datatype, dest, tag, comm, request);
+}
+
+int MPI_Irsend(const void* buffer, int count, MPI_Datatype datatype, int dest, int tag,
+               MPI_Comm comm, MPI_Request* request) {
+  note_p2p(true, p2p_bytes_of(count, datatype));
+  return PMPI_Irsend(buffer, count, datatype, dest, tag, comm, request);
+}
+
+int MPI_Irecv(void* buffer, int count, MPI_Datatype datatype, int source, int tag,
+              MPI_Comm comm, MPI_Request* request) {
+  note_p2p(false, p2p_bytes_of(count, datatype));
+  return PMPI_Irecv(buffer, count, datatype, source, tag, comm, request);
+}
+
+int MPI_Mrecv(void* buffer, int count, MPI_Datatype datatype, MPI_Message* message,
+              MPI_Status* status) {
+  const int rc = PMPI_Mrecv(buffer, count, datatype, message, status);
+  if (rc == MPI_SUCCESS) {
+    // 调用方(NBX)按 Improbe 计数精确分配缓冲,count 即消息字节数;
+    // 不在拦截层再调 PMPI_Get_count(状态布局敏感)。
+    note_p2p(false, p2p_bytes_of(count, datatype));
+  }
+  return rc;
+}
+
+int MPI_Sendrecv(const void* sendbuf, int sendcount, MPI_Datatype sendtype, int dest,
+                 int sendtag, void* recvbuf, int recvcount, MPI_Datatype recvtype,
+                 int source, int recvtag, MPI_Comm comm, MPI_Status* status) {
+  note_p2p(true, p2p_bytes_of(sendcount, sendtype));
+  note_p2p(false, p2p_bytes_of(recvcount, recvtype));
+  return PMPI_Sendrecv(sendbuf, sendcount, sendtype, dest, sendtag, recvbuf, recvcount,
+                       recvtype, source, recvtag, comm, status);
 }
 
 int MPI_Bcast(void* buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm) {

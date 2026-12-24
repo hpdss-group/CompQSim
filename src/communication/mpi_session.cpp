@@ -3,7 +3,11 @@
 #include "core/errors.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -12,7 +16,6 @@
 
 #include "build_config.hpp"
 #include "communication/mpi_internal.hpp"
-#include "memory/memory_manager.hpp"
 
 namespace compqsim {
 namespace {
@@ -34,9 +37,14 @@ struct ExecutionSession {
   int local_size = 1;
   int node_id = 0;
   int node_count = 1;
+  std::shared_ptr<const ClusterTopology> topology;
   std::uint64_t next_run_id = 1;
   // 未完成交换轮计数(begin 开启、complete 关闭):finalize 前置守卫。
   std::uint64_t open_exchange_rounds = 0;
+  std::uint64_t sparse_exchange_seq = 0;
+  // 会话唯一持有的设备块传输(计划 C9):setup 注入,finalize reset。
+  // 全部 transport 状态(键/tile/代次/回调)收敛在这一个成员内。
+  communication::detail::BulkTransportSlot bulk;
 };
 
 ExecutionSession& session() {
@@ -56,6 +64,12 @@ void require_active(const char* where) {
 // MPI_ERRORS_RETURN,吞掉返回码会静默损坏)。可能单 rank 不对称 →
 // 与既有 poll() fail-fast 先例一致,走作业级中止,不新增集体。
 [[noreturn]] void abort_job(MPI_Comm comm, int code) {
+  // 唯一作业级终止标记:全部 abort 路径汇聚于此,测试以此为统一证据
+  // (根因诊断由各调用方在进入此处前输出)。固定格式,无动态分配。
+  std::fprintf(stderr, "[rank %d] compqsim: MPI_Abort(%d)\n", session().rank, code);
+  std::fflush(stderr);
+  // C9:作业级中止先尽力中止在途 RCCL 工作(不经全局回调注册表)。
+  if (session().bulk.transport) session().bulk.transport->abort_in_flight();
   MPI_Abort(comm, code);
   std::abort();  // MPI_Abort 未生效时兜底
 }
@@ -63,7 +77,10 @@ void require_active(const char* where) {
 [[noreturn]] void mpi_call_failed(const char* what, int rc) {
   std::fprintf(stderr, "compqsim: MPI call failed: %s (rc=%d, job abort)\n", what, rc);
   std::fflush(stderr);
-  abort_job(MPI_COMM_WORLD, 42);
+  // Abort the library's own session communicator when one is active
+  // (borrowed-mode isolation contract); MPI_COMM_WORLD only before the
+  // session communicator exists.
+  abort_job(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, 42);
 }
 
 void check_mpi(int rc, const char* what) {
@@ -79,7 +96,8 @@ void check_mpi(int rc, const char* what) {
                "(asymmetric per-rank failure, no local recovery, MPI_Abort 42)\n",
                what);
   std::fflush(stderr);
-  abort_job(MPI_COMM_WORLD, 42);
+  const MPI_Comm comm = session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD;
+  abort_job(comm, 42);
 }
 
 // 节点拓扑:节点代表 = 节点内(SHARED 域)最小全局 rank;全体 Allgather
@@ -102,6 +120,12 @@ void build_topology(ExecutionSession& st) {
   };
   st.node_count = static_cast<int>(nodes.size());
   st.node_id = node_index(rep);
+  std::vector<int> rank_to_node(static_cast<std::size_t>(st.size), 0);
+  for (int r = 0; r < st.size; ++r) {
+    rank_to_node[static_cast<std::size_t>(r)] = node_index(reps[static_cast<std::size_t>(r)]);
+  }
+  st.topology = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes(rank_to_node));
 }
 
 }  // namespace
@@ -215,13 +239,22 @@ void finalize_execution_session() {
   }
   // 存储集合生命周期契约(仅契约构建):结果对象不得跨 finalize 存活
   //(公共契约既有要求);集合残留 = 调用误用,本地抛出,不动会话资源。
+  if (st.bulk.in_use()) {
+    throw_invalid("finalize_execution_session: bulk transport still in exclusive use");
+  }
   if constexpr (kContractChecks) {
-    if (!memory::MemoryManager::instance().sets_empty()) {
+    if (!communication::detail::memory_sets_empty()) {
       throw_invalid(
           "finalize_execution_session: storage set(s) still alive (results must be "
           "destroyed before finalizing the session)");
     }
+    if (communication::detail::memory_active_read_leases() != 0) {
+      throw_invalid(
+          "finalize_execution_session: active payload read leases still alive");
+    }
   }
+  // C9:守卫通过后先销毁 transport(注销账本在其析构回调中),再释放 MPI。
+  st.bulk.reset();
   // 清理本库资源(借用与拥有同);仅拥有模式调用 MPI_Finalize。
   if (st.local_comm != MPI_COMM_NULL) {
     check_mpi(MPI_Comm_free(&st.local_comm), "MPI_Comm_free(local)");
@@ -233,6 +266,8 @@ void finalize_execution_session() {
   }
   st.initialized = false;
   st.finalized = true;
+  st.topology.reset();
+  st.sparse_exchange_seq = 0;
   if (st.owned) {
     check_mpi(MPI_Finalize(), "MPI_Finalize");
   }
@@ -329,39 +364,51 @@ void allreduce_sum_f64_span(double* values, std::size_t n) {
                          "MPI_Allreduce(sum_f64_span)");
 }
 
+namespace {
+
+// MPI counts are int-sized; broadcast payloads in same-collective segments
+// (every rank derives the same segmentation from the broadcast length).
+void broadcast_segmented(std::byte* data, std::uint64_t bytes, int root, const char* what) {
+  constexpr std::uint64_t kSegment = detail::kSegmentBytes;
+  for (std::uint64_t off = 0; off < bytes; off += kSegment) {
+    const int count = static_cast<int>(std::min(kSegment, bytes - off));
+    check_mpi(MPI_Bcast(data + static_cast<std::size_t>(off), count, MPI_BYTE, root,
+                        session().comm),
+              what);
+  }
+}
+
+}  // namespace
+
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());
   check_mpi(MPI_Bcast(&size, 1, MPI_INT64_T, root, session().comm), "MPI_Bcast(bytes size)");
-  // 长度已全体一致:范围检查在分配与窄化之前,全体同结论的参数拒绝。
   if (size < 0) {
     throw std::runtime_error("compqsim: broadcast_bytes: negative length");
   }
-  const int count = detail::checked_mpi_count(static_cast<std::uint64_t>(size),
-                                              "broadcast_bytes");
   resize_or_abort(buffer, static_cast<std::size_t>(size), "broadcast_bytes");
-  if (count > 0) {
-    check_mpi(MPI_Bcast(buffer.data(), count, MPI_BYTE, root, session().comm),
-            "MPI_Bcast(bytes payload)");
-  }
+  broadcast_segmented(buffer.data(), static_cast<std::uint64_t>(size), root,
+                      "MPI_Bcast(bytes payload)");
 }
 
-void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
-  require_active("broadcast_amplitudes");
-  std::uint64_t n = amps.size();
-  check_mpi(MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm), "MPI_Bcast(amplitudes size)");
-  // 乘法溢出与计数上限在 resize 之前校验(全体同结论的参数拒绝)。
-  if (n > 0x7FFFFFFFull / sizeof(StateAmplitude)) {
-    throw std::runtime_error(
-        "compqsim: broadcast_amplitudes: block exceeds MPI count limit");
-  }
-  const std::uint64_t bytes = n * sizeof(StateAmplitude);
-  const int count = detail::checked_mpi_count(bytes, "broadcast_amplitudes");
-  resize_or_abort(amps, static_cast<std::size_t>(n), "broadcast_amplitudes");
-  if (count > 0) {
-    check_mpi(MPI_Bcast(amps.data(), count, MPI_BYTE, root, session().comm),
-            "MPI_Bcast(amplitudes payload)");
-  }
+void vote_error_or_throw(const std::string& local_error,
+                         const std::function<void()>& on_error) {
+  require_active("vote_error_or_throw");
+  constexpr std::uint64_t kNoError = std::numeric_limits<std::uint64_t>::max();
+  const int rank = session().rank;
+  const std::uint64_t ticket = allreduce_min_u64(
+      local_error.empty() ? kNoError : static_cast<std::uint64_t>(rank));
+  if (ticket == kNoError) return;
+  if (on_error) on_error();
+  std::string message;
+  if (static_cast<int>(ticket) == rank) message = local_error;
+  std::vector<std::byte> bytes(
+      reinterpret_cast<const std::byte*>(message.data()),
+      reinterpret_cast<const std::byte*>(message.data()) + message.size());
+  broadcast_bytes(bytes, static_cast<int>(ticket));
+  throw UniformConfigError(
+      std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {
@@ -397,6 +444,89 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
   return gathered;
 }
 
+std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
+    const std::vector<std::pair<int, std::vector<std::byte>>>& outgoing) {
+  require_active("exchange_bytes_sparse");
+  ExecutionSession& st = session();
+  // Tag range [20, 27] is reserved for this exchange. Four rotating
+  // phases keep consecutive rounds from matching stale messages.
+  const int phase =
+      static_cast<int>(st.sparse_exchange_seq % detail::kTagPhaseCount);
+  ++st.sparse_exchange_seq;
+  const int data_tag = detail::kTagSparseBase + phase;
+
+  std::map<int, std::vector<std::byte>> merged;
+  for (const auto& [dst, payload] : outgoing) {
+    if (dst < 0 || dst >= st.size) {
+      mpi_call_failed("exchange_bytes_sparse: dst out of range", MPI_ERR_ARG);
+    }
+    auto& slot = merged[dst];
+    slot.insert(slot.end(), payload.begin(), payload.end());
+  }
+
+  std::map<int, std::vector<std::byte>> received;
+  if (st.size <= 1) {
+    const auto self = merged.find(0);
+    if (self != merged.end()) {
+      received.emplace(0, std::move(self->second));
+    }
+    std::vector<std::pair<int, std::vector<std::byte>>> result;
+    result.reserve(received.size());
+    for (auto& [src, bytes] : received) {
+      result.emplace_back(src, std::move(bytes));
+    }
+    return result;
+  }
+
+  std::vector<std::pair<int, std::vector<std::byte>>> remotes;
+  remotes.reserve(merged.size());
+  for (auto& [dst, payload] : merged) {
+    if (dst == st.rank) {
+      received.emplace(dst, std::move(payload));
+    } else {
+      remotes.emplace_back(dst, std::move(payload));
+    }
+  }
+
+  constexpr std::size_t kSparseSegmentBytes = static_cast<std::size_t>(detail::kSegmentBytes);
+  std::vector<detail::NbxSendSegment> sends;
+  sends.reserve(remotes.size());
+  for (const auto& [dst, pkt] : remotes) {
+    if (pkt.empty()) {
+      sends.push_back({dst, nullptr, 0});
+      continue;
+    }
+    for (std::size_t off = 0; off < pkt.size(); off += kSparseSegmentBytes) {
+      const std::size_t chunk = std::min(kSparseSegmentBytes, pkt.size() - off);
+      sends.push_back({dst, pkt.data() + off,
+                       detail::checked_mpi_count(chunk, "exchange_bytes_sparse")});
+    }
+  }
+
+  detail::nbx_exchange_sparse(
+      st.comm, data_tag, sends,
+      [&](int src, int count, MPI_Message* msg) {
+        std::vector<std::byte> buf(static_cast<std::size_t>(count));
+        check_mpi(MPI_Mrecv(count > 0 ? buf.data() : nullptr, count, MPI_BYTE, msg,
+                            MPI_STATUS_IGNORE),
+                  "MPI_Mrecv(exchange_bytes_sparse)");
+        auto& slot = received[src];
+        if (slot.empty()) {
+          slot = std::move(buf);
+        } else {
+          slot.insert(slot.end(), buf.begin(), buf.end());
+        }
+      },
+      [](const char* what) { mpi_call_failed(what, MPI_ERR_OTHER); });
+
+  std::vector<std::pair<int, std::vector<std::byte>>> result;
+  result.reserve(received.size());
+  for (auto& [src, bytes] : received) {
+    result.emplace_back(src, std::move(bytes));
+  }
+  return result;
+}
+
 void session_barrier() {
   require_active("session_barrier");
   check_mpi(MPI_Barrier(session().comm), "MPI_Barrier");
@@ -413,9 +543,6 @@ std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value) {
 }
 
 void session_abort(int code) {
-  std::fprintf(stderr, "[rank %d] compqsim: unrecoverable distributed error, MPI_Abort(%d)\n",
-               session().rank, code);
-  std::fflush(stderr);
   abort_job(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, code);
 }
 
@@ -427,6 +554,12 @@ std::uint64_t allocate_run_id() {
   const std::uint64_t id = st.next_run_id;
   ++st.next_run_id;  // SPMD 集体调用 → 各 rank 一致递增
   return id;
+}
+
+std::shared_ptr<const ClusterTopology> session_topology() {
+  const ExecutionSession& st = session();
+  if (!st.initialized || st.finalized) return nullptr;
+  return st.topology;
 }
 
 namespace detail {
@@ -455,6 +588,55 @@ void note_exchange_round_closed() {
     throw_invalid("note_exchange_round_closed: exchange round accounting underflow");
   }
   --session().open_exchange_rounds;
+}
+
+BulkTransportSlot& session_bulk_slot() { return session().bulk; }
+
+bool BulkTransportSlot::in_use() const {
+  return transport && transport->exclusive_held();
+}
+
+void BulkTransportSlot::install(std::unique_ptr<bulk::DeviceBulkTransport> t, int world,
+                                int device, std::uint64_t physical, std::uint64_t tile,
+                                std::function<void()> on_reset_cb) {
+  if (in_use()) {
+    throw_invalid("bulk transport slot install: transport in use");
+  }
+  transport = std::move(t);
+  on_reset = std::move(on_reset_cb);
+  world_size = world;
+  device_id = device;
+  physical_hash = physical;
+  tile_bytes = tile;
+  // 每次成功安装(含重建)使全局代次前进;所有 rank 经同一集体决策进入
+  // 该函数,故代次在所有 rank 上一致。
+  ++generation;
+}
+
+void BulkTransportSlot::reset() {
+  if (!transport) return;
+  if (in_use()) {
+    throw_invalid("bulk transport slot reset: transport in use");
+  }
+  ++generation;  // 集体销毁:代次递增使旧结果感知失效
+  // 受控释放第一步:物理 staging 必须经检查释放成功(析构的 best-effort
+  // 路径只用于异常退场,不得作为重建/finalize 的正常释放手段)。
+  try {
+    transport->release_staging();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "compqsim: controlled staging release failed: %s\n",
+                 e.what() != nullptr ? e.what() : "unknown error");
+    std::fflush(stderr);
+    session_abort(42);
+  }
+  // 再销毁 transport 并执行外部清账回调,最后清空键字段。
+  transport.reset();
+  if (on_reset) on_reset();
+  on_reset = nullptr;
+  world_size = 0;
+  device_id = -1;
+  physical_hash = 0;
+  tile_bytes = 0;
 }
 
 }  // namespace detail

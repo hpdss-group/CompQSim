@@ -2,7 +2,7 @@
 // 状态存储集合内(按状态身份 run_id 划分)。
 //
 // ③持有模型:无固定 Owner。每个逻辑块任一时刻恰有一个当前持有者
-//(分布描述见 runtime/distribution.hpp;初始 = 轮转,Stage 完成后 =
+//(分布描述见 runtime/distribution.hpp;初始 = 轮转或首阶段直接生成,Stage 完成后 =
 // 该 Stage 的 executor)。本类型只表达"本 rank 当前持有哪些块":
 //   发布(publish)= executor 持久化完成后安装/替换当前记录;
 //   撤销(retract)= 原持有者在最后一次发送/读取完成后移除记录并释放
@@ -60,10 +60,13 @@ class CompressedState {
 
   // ---- 持有集合 ----
   std::uint64_t held_count() const noexcept;
+  void enable_zero_directory();
+  void publish_zero_group(const BlockGroupIterator& it, std::uint64_t group);
+  void discard_zero_remainder(std::uint64_t expected);
   bool is_held(BlockId id) const noexcept;
   // 读本地持有的块;未持有抛 std::invalid_argument。
   const compression::CompressedBlock& read_held(BlockId id) const;
-  // 升序遍历本地持有块:fn(BlockId, const CompressedBlock&)。
+  // 升序遍历。零块视图仅在回调内有效，需持久引用时使用 read_held。
   void for_each_held(
       const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const;
 

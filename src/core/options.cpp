@@ -19,15 +19,6 @@ void Options::validate() const {
     throw_invalid("Options::device_id must be -1 (auto) or >= 0, got " +
                   std::to_string(device_id));
   }
-  if (aggregate_blocks == 0 || aggregate_blocks > 0xFFFF) {
-    throw_invalid("Options::aggregate_blocks must be in [1, 65535], got " +
-                  std::to_string(aggregate_blocks));
-  }
-  if (aggregate_bytes < 64) {
-    throw_invalid("Options::aggregate_bytes must be >= 64 (message header + envelope), "
-                  "got " +
-                  std::to_string(aggregate_bytes));
-  }
   if (block_qubits != 0 && block_qubits > kMaxQubits) {
     throw_invalid("Options::block_qubits must be 0 (default) or in [1, 63], got " +
                   std::to_string(block_qubits));

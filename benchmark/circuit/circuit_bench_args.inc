@@ -19,8 +19,6 @@ struct Args {
   std::size_t device_budget_mb = 0;
   std::size_t host_budget_mb = 0;
   std::size_t window_budget_mb = 0;
-  std::size_t aggregate_blocks = compqsim::Options{}.aggregate_blocks;
-  std::uint64_t aggregate_bytes = compqsim::Options{}.aggregate_bytes;
   unsigned warmup = 1;
   unsigned repeats = 5;
   unsigned queries = 0;
@@ -47,8 +45,6 @@ compqsim::Options make_options(const Args& args) {
   options.device_memory_budget_mb = args.device_budget_mb;
   options.host_memory_budget_mb = args.host_budget_mb;
   options.window_host_budget_mb = args.window_budget_mb;
-  options.aggregate_blocks = args.aggregate_blocks;
-  options.aggregate_bytes = args.aggregate_bytes;
   return options;
 }
 
@@ -68,8 +64,6 @@ void print_usage() {
       "  --device-budget-mb <m> device memory budget (0 = default)\n"
       "  --host-budget-mb <m>   host memory budget (0 = no check)\n"
       "  --window-budget-mb <m> window host buffer budget (0 = unlimited)\n"
-      "  --aggregate-blocks <k> communication packing threshold (blocks)\n"
-      "  --aggregate-bytes <b>  communication packing threshold (bytes)\n"
       "  --warmup <k>           untimed warmup runs (default 1)\n"
       "  --repeats <k>          timed runs (default 5)\n"
       "  --queries <k>          cold/warm/batch query timing\n"
@@ -146,10 +140,6 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
       if (!unsigned_value(flag, value, args.host_budget_mb)) return false;
     } else if (flag == "--window-budget-mb") {
       if (!unsigned_value(flag, value, args.window_budget_mb)) return false;
-    } else if (flag == "--aggregate-blocks") {
-      if (!unsigned_value(flag, value, args.aggregate_blocks)) return false;
-    } else if (flag == "--aggregate-bytes") {
-      if (!unsigned_value(flag, value, args.aggregate_bytes)) return false;
     } else if (flag == "--warmup") {
       if (!unsigned_value(flag, value, args.warmup)) return false;
     } else if (flag == "--repeats") {

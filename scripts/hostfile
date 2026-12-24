@@ -1,2 +1,10 @@
-10.18.91.6 slots=4
-10.18.91.7 slots=4
+# CompQSim 默认 hostfile(唯一入口:COMPQSIM_HOSTFILE 指向本文件)
+# 性能测试如需避开临时忙节点,可用 EXP_HOSTS 或临时 hostfile 覆盖。
+10.18.133.81 slots=8
+10.18.133.82 slots=8
+10.18.133.83 slots=8
+10.18.133.84 slots=8
+10.18.133.87 slots=8
+# 10.18.133.88 slots=8
+10.18.133.89 slots=8
+10.18.133.91 slots=8

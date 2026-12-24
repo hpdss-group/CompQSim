@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -13,7 +14,9 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
+#include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
+#include "memory_manager_test_access.hpp"
 #include "support/block_fixture.hpp"
 
 namespace mem = compqsim::memory;
@@ -146,7 +149,7 @@ TEST_CASE("generation exhaustion at release retires the slot and reclaim frees i
   auto& mgr = mem::MemoryManager::instance();
   constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
   const BufferHandle a = mgr.allocate_payload(64);
-  mgr.debug_force_generation(a, kMax);
+  compqsim::memory::MemoryManagerTestAccess::force_generation(mgr, a, kMax);
   BufferHandle forged = a;
   forged.generation = kMax;
   mgr.release_payload(forged);  // 归还递增耗尽 → 槽退役进回收表(generation=0)
@@ -170,7 +173,7 @@ TEST_CASE("generation exhaustion at lease retires the slot and reclaim frees it"
   auto& mgr = mem::MemoryManager::instance();
   constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
   const BufferHandle a = mgr.allocate_payload(64);
-  mgr.debug_force_generation(a, kMax - 1);
+  compqsim::memory::MemoryManagerTestAccess::force_generation(mgr, a, kMax - 1);
   BufferHandle forged = a;
   forged.generation = kMax - 1;
   mgr.release_payload(forged);  // 递增至 MAX 成功入空闲表
@@ -318,6 +321,29 @@ TEST_CASE("reclaim idle releases only unleased buffers", "[memory]") {
   mgr.reclaim_idle();
 }
 
+// P1 regression: window admission credits idle slots at Raw block capacity
+// while encode allocates by compressed payload length. Host best-fit must
+// reuse the already-counted large idle slot for the smaller payload;
+// exact-match allocation stacked a new slot on top of the retained idle
+// capacity and the execution peak exceeded the admitted Host budget.
+TEST_CASE("host allocation reuses larger idle slot for smaller payload", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle();
+  constexpr std::uint64_t kMiB = 1024 * 1024;
+  const BufferHandle warm = mgr.allocate_payload(kMiB, MemoryTier::kHost);
+  mgr.release_payload(warm);  // 1 MiB idle retained (already counted, non-fresh)
+
+  const BufferHandle h = mgr.allocate_payload(128 * 1024, MemoryTier::kHost);
+  CHECK(h.capacity == kMiB);  // large slot reused — no new physical slot
+  const mem::Accounting during = mgr.global_accounting(MemoryTier::kHost);
+  CHECK(during.reserved_in_use == kMiB);
+  CHECK(during.reserved_idle_retained == 0);
+
+  mgr.release_payload(h);
+  mgr.reclaim_idle();
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained == 0);
+}
+
 TEST_CASE("compressed block is a move-only lease holder", "[memory]") {
   auto& mgr = mem::MemoryManager::instance();
   const mem::Accounting before = mgr.global_accounting(MemoryTier::kHost);
@@ -388,3 +414,82 @@ TEST_CASE("round capacity stays bounded and monotone", "[memory]") {
   CHECK(mem::MemoryManager::round_capacity(100000) % 4096 == 0);
   CHECK_THROWS_AS(mem::MemoryManager::round_capacity(0), std::invalid_argument);
 }
+
+TEST_CASE("host and device ledger leases move without double registration", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  const std::uint64_t host_base = mgr.external_host_bytes();
+  {
+    mem::HostLease lease("test:lease", 8192);
+    CHECK(mgr.external_host_bytes() == host_base + 8192);
+    mem::HostLease moved(std::move(lease));
+    CHECK(mgr.external_host_bytes() == host_base + 8192);  // 移动不重复登记
+    mem::HostLease assigned("test:lease-other", 0);
+    assigned = std::move(moved);
+    CHECK(mgr.external_host_bytes() == host_base + 8192);
+  }
+  CHECK(mgr.external_host_bytes() == host_base);  // 析构恰好清零一次
+
+  // Nonzero target lease: move assignment releases the original registration
+  // before taking over the source key, leaving exactly the source bytes.
+  {
+    mem::HostLease first("test:lease-first", 4096);
+    mem::HostLease second("test:lease-second", 8192);
+    CHECK(mgr.external_host_bytes() == host_base + 4096 + 8192);
+    first = std::move(second);
+    CHECK(mgr.external_host_bytes() == host_base + 8192);
+  }
+  CHECK(mgr.external_host_bytes() == host_base);
+}
+
+TEST_CASE("external device ledger handles multiple keys and repeated clears without underflow",
+          "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr int kDev = 424242;  // isolated device id (no allocator required)
+  const std::uint64_t base = mgr.device_occupied_bytes(kDev);
+  mgr.note_external_device_usage(kDev, "key:a", 4096);
+  mgr.note_external_device_usage(kDev, "key:b", 8192);
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 4096 + 8192);
+  mgr.note_external_device_usage(kDev, "key:a", 6144);
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 6144 + 8192);
+  mgr.note_external_device_usage(kDev, "key:a", 0);
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 8192);
+  mgr.note_external_device_usage(kDev, "key:a", 0);  // idempotent clear
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 8192);
+  mgr.note_external_device_usage(kDev, "key:b", 0);
+  CHECK(mgr.device_occupied_bytes(kDev) == base);
+  mgr.note_external_device_usage(kDev, "key:b", 0);
+  CHECK(mgr.device_occupied_bytes(kDev) == base);
+}
+
+TEST_CASE("external device ledger allocation failures leave summary and detail consistent",
+          "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr int kSummaryDev = 424243;  // isolated device ids (no allocator required)
+  constexpr int kDetailDev = 424244;
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
+
+  // Fail the summary-map allocation on a fresh device.
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, 0);
+  CHECK_THROWS_AS(mgr.note_external_device_usage(kSummaryDev, "key:sum", 4096),
+                  std::bad_alloc);
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, -1);
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
+  mgr.note_external_device_usage(kSummaryDev, "key:sum", 4096);
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 4096);
+  mgr.note_external_device_usage(kSummaryDev, "key:sum", 0);
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
+
+  // Fail the detail-map allocation after the summary entry was created.
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, 1);
+  CHECK_THROWS_AS(mgr.note_external_device_usage(kDetailDev, "key:detail", 4096),
+                  std::bad_alloc);
+  compqsim::memory::MemoryManagerTestAccess::fail_external_device_ledger_allocation(mgr, -1);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
+  mgr.note_external_device_usage(kDetailDev, "key:detail", 8192);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 8192);
+  mgr.note_external_device_usage(kDetailDev, "key:detail", 0);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
+}
+
+

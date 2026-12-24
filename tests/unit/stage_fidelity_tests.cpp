@@ -91,23 +91,23 @@ TEST_CASE("exact proposals quote the identity offer", "[stage-fidelity]") {
 TEST_CASE("retained native streams come from final block metadata",
           "[stage-fidelity][block-format]") {
   using namespace compqsim::compression;
-  const auto meta = [](const char* codec, std::uint32_t amplitudes) {
+  const auto meta = [](Representation codec, std::uint32_t amplitudes) {
     BlockMeta out;
-    out.codec = codec;
+    out.representation = codec;
     out.amplitude_count = amplitudes;
     return out;
   };
   // Generic native: one stream per 2^16-amplitude chunk, not per block.
-  CHECK(retained_native_streams(meta(kCodecNative, 1u << 16)) == 1);
-  CHECK(retained_native_streams(meta(kCodecNative, 1u << 17)) == 2);
-  CHECK(retained_native_streams(meta(kCodecNative, 1u << 18)) == 4);
+  CHECK(retained_native_streams(meta(Representation::kQuantized, 1u << 16)) == 1);
+  CHECK(retained_native_streams(meta(Representation::kQuantized, 1u << 17)) == 2);
+  CHECK(retained_native_streams(meta(Representation::kQuantized, 1u << 18)) == 4);
   // Template and real packets are single streams.
-  CHECK(retained_native_streams(meta(kCodecTemplate, 1u << 16)) == 1);
-  CHECK(retained_native_streams(meta(kCodecReal, 1u << 16)) == 1);
+  CHECK(retained_native_streams(meta(Representation::kStructural, 1u << 16)) == 1);
+  CHECK(retained_native_streams(meta(Representation::kReal, 1u << 16)) == 1);
   // Raw, zero and alias packets retain no native stream.
-  CHECK(retained_native_streams(meta(kCodecRaw, 1u << 16)) == 0);
-  CHECK(retained_native_streams(meta(kCodecZero, 1u << 16)) == 0);
-  CHECK(retained_native_streams(meta(kCodecOrbitAlias, 1u << 16)) == 0);
+  CHECK(retained_native_streams(meta(Representation::kRaw, 1u << 16)) == 0);
+  CHECK(retained_native_streams(meta(Representation::kZero, 1u << 16)) == 0);
+  CHECK(retained_native_streams(meta(Representation::kAlias, 1u << 16)) == 0);
 }
 
 namespace {

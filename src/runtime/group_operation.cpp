@@ -10,7 +10,9 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/packet_forecast.hpp"
 #include "runtime/reload_group.hpp"
+#include "state/compressed_state.hpp"
 
 namespace compqsim {
 
@@ -36,6 +38,20 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
   }
   if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
+  }
+  // Price this rank's share, rounding up to a whole group. The existing
+  // reusable pool is part of its packet budget, not external scratch.
+  auto& pool = memory::MemoryManager::instance();
+  const unsigned b = it.layout().block_qubits;
+  if (prefer_device_output && blocks_per_group > 1 && b <= 16 &&
+      options.codec == "native" && options.host_memory_budget_mb == 0 &&
+      pool.device_allocator(options.device_id)) {
+    const auto ranks = source ? source->shard_size() : 1;
+    const auto groups = 1 + (it.group_count() - 1) / ranks;
+    const schedule_cost::PacketModel model{options.fidelity_error_budget};
+    const auto usage = pool.device_usage(options.device_id, options.device_memory_budget_mb);
+    const auto held = pool.device_meters(options.device_id).device_retained_now_bytes;
+    batch_allocations_ = model.allow_pages(usage, held, groups * blocks_per_group, b);
   }
   context_->select_group_workspace(workspace_bank_);
   ids_ = submit_group_reload(context, inputs, source);
@@ -65,7 +81,8 @@ void GroupOperation::start_gates() {
   phase_ = Phase::kGatesSubmitted;
 }
 
-bool GroupOperation::advance(GroupOperation* successor) {
+bool GroupOperation::advance(SuccessorProvider successor_provider,
+                             std::function<void()> before_output) {
   if (phase_ == Phase::kDone) {
     return true;
   }
@@ -81,35 +98,58 @@ bool GroupOperation::advance(GroupOperation* successor) {
     context_->audit_end_gate_group();
     context_->observe_orbit_alias_group(group_, ids_.data(), ids_.size());
     context_->begin_group(group_);
+    group_open_ = true;
     // 编码流水线:逐槽编码、校验、分配(设备首选时先试设备,无路径降级
     // Host)、persist 提交,再进入下一槽位。编码返回即完成;未落定的是
     // 异步 persist,由下面的 poll 推进。循环无中途退出点,游标取局部变量;
     // encode 全部提交后进入 kPersisting,移动只需转移相位与现有资源。
     auto& manager = memory::MemoryManager::instance();
+    const auto retire = [&] {
+      if (before_output) {
+        before_output();
+        before_output = {};
+      }
+    };
+    outputs_.reserve(ids_.size());
     std::uint64_t cursor = 0;
+    // C5 两阶段:构建(批前安全点;重载须先于本批编码准备提交,否则与
+    // prepared 编码重叠)→ 启动门(批内回调;仅切换 bank 提交门,不触编码器)。
+    auto build_successor = [&] {
+      if (successor_ || !successor_provider || context_->encode_batch_pending()) return;
+      successor_ = successor_provider();  // 有界:未就绪返回 nullptr
+      if (successor_) {
+        // 构建已切到后继 bank(构造期选择+重载提交);批准备前恢复本组 bank。
+        context_->select_group_workspace(workspace_bank_);
+      }
+    };
+    auto launch_successor = [&] {
+      if (!successor_ || successor_->gates_prelaunched()) return;
+      retire();
+      if (!context_->successor_ready()) return;  // bank 未被触碰(构建已恢复)
+      successor_->start_gates();
+      context_->select_group_workspace(workspace_bank_);
+    };
     while (cursor < ids_.size()) {
       const auto remaining = ids_.size() - cursor;
-      if (successor && !successor->gates_prelaunched()) {
-        struct Handoff { GroupOperation& current; GroupOperation& next; };
-        Handoff handoff{*this, *successor};
+      build_successor();
+      if (successor_provider && !(successor_ && successor_->gates_prelaunched())) {
         const auto start_successor = [](void* opaque) {
-          auto& work = *static_cast<Handoff*>(opaque);
-          work.next.start_gates();
-          work.current.context_->select_group_workspace(work.current.workspace_bank_);
+          (*static_cast<decltype(launch_successor)*>(opaque))();
         };
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor,
-                                                     start_successor, &handoff);
-        // Scalar, singleton and Raw/Zero batches may submit no native work.
-        // Start the independent gates before encode_block borrows a result;
-        // the successor never touches the shared codec or current workspace.
-        if (!successor->gates_prelaunched()) start_successor(&handoff);
+                                                     start_successor,
+                                                     static_cast<void*>(&launch_successor));
+        // A scalar batch may skip the callback: direct launch fallback
+        // (仅启动已构建后继,不在此构建——构建只在批前安全点)。
+        if (!(successor_ && successor_->gates_prelaunched())) launch_successor();
       } else {
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor);
       }
+      if (cursor == 0) retire();
       const std::uint32_t b = it_->layout().block_qubits;
       EncodedResult encoded = context_->encode_block(cursor, b);
       switch (payload_bound_violation(encoded.meta.payload_len, block_bytes_,
-                                      encoded.meta.codec == compression::kCodecRaw)) {
+                                      encoded.meta.representation == compqsim::compression::Representation::kRaw)) {
         case PayloadBoundViolation::kCapacity:
           throw_invalid("encode: payload length " + std::to_string(encoded.meta.payload_len) +
                         " exceeds block capacity " + std::to_string(block_bytes_));
@@ -118,7 +158,7 @@ bool GroupOperation::advance(GroupOperation* successor) {
         case PayloadBoundViolation::kNone:
           break;
       }
-      compression::CompressedBlock block;
+      auto& block = outputs_.emplace_back();
       block.id = ids_[static_cast<std::size_t>(cursor)];
       block.meta = encoded.meta;
       if (encoded.meta.payload_len == 0) {
@@ -126,7 +166,8 @@ bool GroupOperation::advance(GroupOperation* successor) {
       } else {
         if (prefer_device_output_) {
           block.payload = manager.try_allocate_device(encoded.meta.payload_len, options_->device_id,
-                                                      options_->device_memory_budget_mb);
+                                                      options_->device_memory_budget_mb,
+                                                      batch_allocations_ ? remaining : 1);
         }
         if (block.payload.null()) {
           block.payload = manager.allocate_payload(encoded.meta.payload_len);
@@ -138,7 +179,6 @@ bool GroupOperation::advance(GroupOperation* successor) {
               encoded, manager.device_write(block.payload, encoded.meta.payload_len), encoded.meta.payload_len);
         }
       }
-      outputs_.push_back(std::move(block));
       ++cursor;
     }
     phase_ = Phase::kPersisting;
@@ -150,8 +190,21 @@ bool GroupOperation::advance(GroupOperation* successor) {
   // 全部输出落定:设备侧 persist/上传按流序,边界 fence 统一收口后输出
   // 可发布(载荷完成)。
   context_->synchronize();
+  // Only the device-side input scan crosses this publication boundary.
+  // Gate audit, alias checks and budget commits remain in group order.
+  if (successor_ && successor_->gates_prelaunched()) {
+    context_->select_group_workspace(successor_->workspace_bank_);
+    context_->prefetch_screen();
+    context_->select_group_workspace(workspace_bank_);
+  }
   phase_ = Phase::kDone;
   return true;
+}
+
+void GroupOperation::end_group() {
+  if (!group_open_) return;
+  context_->end_group();
+  group_open_ = false;
 }
 
 std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
@@ -175,6 +228,19 @@ GroupOperation::~GroupOperation() {
       std::abort();
     }
   }
+  if (phase_ != Phase::kDone && phase_ != Phase::kMoved && context_ != nullptr) {
+    // 异常栈展开:先排干在途异步 D2H,再取消绑定并销毁 outputs_ 释放
+    // Host 租约,防止 PinnedStaging::deliver 写入已释放/复用内存。
+    try {
+      context_->synchronize();
+    } catch (...) {
+    }
+  }
+  if (group_open_ && context_ != nullptr) {
+    // Failure unwind never commits ledger balance/window counts.
+    context_->cancel_group();
+    group_open_ = false;
+  }
 }
 
 GroupOperation::GroupOperation(GroupOperation&& other) noexcept
@@ -186,8 +252,11 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       options_(other.options_),
       context_(other.context_),
       prefer_device_output_(other.prefer_device_output_),
+      batch_allocations_(other.batch_allocations_),
+      group_open_(std::exchange(other.group_open_, false)),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
+      successor_(other.successor_),
       block_bytes_(other.block_bytes_),
       phase_(std::exchange(other.phase_, Phase::kMoved)) {}
 

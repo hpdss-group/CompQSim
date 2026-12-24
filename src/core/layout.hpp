@@ -62,6 +62,7 @@ class BlockGroupIterator {
   BlockGroupIterator(const StateLayout& layout, std::vector<std::uint32_t> inner);
 
   const StateLayout& layout() const noexcept { return layout_; }
+  const std::vector<std::uint32_t>& inner() const noexcept { return inner_; }
 
   std::uint64_t group_count() const noexcept { return group_count_; }       // 2^(n-b-|inner|)
   std::uint64_t blocks_per_group() const noexcept { return blocks_per_group_; }  // 2^|inner|
@@ -69,6 +70,26 @@ class BlockGroupIterator {
   // 组 group 的第 rank 个块(0 <= group < group_count,0 <= rank < blocks_per_group)。
   // rank 的比特 r 对应 inner[r];group 的比特 s 对应第 s 个 Outer 位(升序)。
   BlockId block_id(std::uint64_t group, std::uint64_t rank) const;
+
+  // Iterate complete groups without constructing an id or block per slot.
+  // Vary the low six inner bits once to build a word mask. Enumerate the
+  // higher inner bits as unsigned submasks in increasing word order.
+  template <class Fn>
+  void for_each_word(std::uint64_t group, Fn&& visit) const {
+    const auto first = block_id(group, 0);
+    const auto inner = block_id(group, blocks_per_group_ - 1) ^ first;
+    const auto low = inner & 63;
+    const auto high = inner >> 6;
+    std::uint64_t mask = 0;
+    for (auto sub = low;; sub = (sub - 1) & low) {
+      mask |= std::uint64_t{1} << ((first & 63) | sub);
+      if (!sub) break;
+    }
+    for (auto sub = high;; sub = (sub - 1) & high) {
+      visit((first >> 6) | (high ^ sub), mask);
+      if (!sub) break;
+    }
+  }
 
   // 逆映射(与 block_id 互逆):块 → (组, 组内槽位)。分布描述经它把
   // BlockId 折算到组,再由 executor 公式得到持有者。
@@ -88,6 +109,8 @@ class BlockGroupIterator {
   std::vector<std::uint32_t> inner_;
   std::uint64_t group_count_ = 1;
   std::uint64_t blocks_per_group_ = 1;
+  bool contiguous_ = false;
+  unsigned offset_ = 0;
 };
 
 }  // namespace compqsim

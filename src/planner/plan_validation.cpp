@@ -95,9 +95,48 @@ void validate_plan_for_execute(const ExecutionPlan& plan, const StateLayout& sta
                   std::to_string(state_layout.num_qubits) + ", b=" +
                   std::to_string(state_layout.block_qubits) + ")");
   }
-  if (plan.config.block_qubits != plan.layout.block_qubits ||
-      plan.config.block_qubits == 0 || plan.config.group_qubits < plan.config.block_qubits) {
+  if (plan.config.workspace > WorkspaceMode::kPipeline ||
+      plan.config.block_qubits != plan.layout.block_qubits ||
+      plan.config.block_qubits == 0 ||
+      plan.config.group_qubits < plan.config.block_qubits ||
+      plan.config.group_qubits > plan.layout.num_qubits ||
+      plan.config.alias_mode > AliasMode::kFull) {
     throw_invalid("plan carries an invalid resolved PlanConfig");
+  }
+  if (!plan.source_indices.empty()) {
+    if (plan.stages.empty() || plan.source_indices.size() != plan.stages.back().last_op)
+      throw_invalid("source index mapping does not cover the execution circuit");
+    std::vector<bool> seen(plan.source_indices.size());
+    for (auto index : plan.source_indices) {
+      if (index >= seen.size() || seen[index]) throw_invalid("invalid source index permutation");
+      seen[index] = true;
+    }
+  }
+  if (plan.stage_decisions.size() != plan.stages.size())
+    throw_invalid("stage_decisions size must match stages");
+  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
+    const auto& decision = plan.stage_decisions[si];
+    const BlockGroupIterator groups(plan.layout, plan.stages[si].inner);
+    if (decision.schedule.ranks < 1 ||
+        decision.schedule.group_count != groups.group_count())
+      throw_invalid("stage decision schedule geometry mismatch");
+    std::size_t unit_bits = 0;
+    for (std::uint64_t units = decision.schedule.unit_count(); units > 1; units >>= 1)
+      ++unit_bits;
+    if (decision.schedule.placement_bit_count != 0) {
+      if (decision.schedule.placement_bit_count != unit_bits)
+        throw_invalid("stage decision placement_bits size mismatch");
+      std::uint64_t seen = 0;
+      for (std::size_t p = 0; p < decision.schedule.placement_bit_count; ++p) {
+        const auto source = decision.schedule.placement_bits[p];
+        if (source >= unit_bits || (seen & (std::uint64_t{1} << source)))
+          throw_invalid("stage decision placement_bits is not a permutation");
+        seen |= std::uint64_t{1} << source;
+      }
+    }
+    if (plan.config.alias_mode == AliasMode::kOff &&
+        (decision.schedule.pair || decision.trial_active))
+      throw_invalid("alias mode off carries an active alias decision");
   }
   // 显式 group 经生成端解析(收敛到 n、抬升到 block)后才写入 plan.config:
   // 与解析结果比较,而非原始 Options 值——否则 group>n 或 group<默认 block

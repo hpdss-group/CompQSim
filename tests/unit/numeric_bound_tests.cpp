@@ -1,13 +1,15 @@
 // Numeric summation bounds and per-stage local block upper bounds.
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
+#include "planner/pauli_orbit_plan.hpp"
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "compression/native_matrix.hpp"
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"
@@ -167,7 +169,8 @@ TEST_CASE("stage block bound covers every rank across the geometry matrix",
           std::uint64_t total = 0;
           for (int rank = 0; rank < ranks; ++rank) {
             const StageDistribution distribution(
-                layout, inner, ranks, ExecutorPolicy::kRoundRobin);
+                layout, inner,
+                ordinary_stage_schedule(groups, ranks, ExecutorPolicy::kRoundRobin));
             const std::uint64_t held = distribution.held_count(rank);
             CHECK(bound >= held);
             total += held;
@@ -181,25 +184,75 @@ TEST_CASE("stage block bound covers every rank across the geometry matrix",
   CHECK(combinations > 25000);
 }
 
+TEST_CASE("paired stage block bound matches max held count on non-power-of-two ranks",
+          "[planner][bound]") {
+  constexpr std::uint32_t b = 12;
+  std::uint64_t exceeds_ordinary = 0;
+  for (unsigned n : {16u, 18u, 20u}) {
+    const StateLayout layout(n, b);
+    for (unsigned inner_size = 1; inner_size <= 2; ++inner_size) {
+      std::vector<std::uint32_t> inner;
+      for (unsigned j = 0; j < inner_size; ++j) inner.push_back(b + j);
+      // First outer bit: cross-group for every inner above.
+      const pauli_orbit::Mask mask{std::uint64_t{1} << (b + inner_size), 0, 0, true};
+      for (int ranks : {1, 2, 3, 4, 5, 6, 8}) {
+        const auto decision = pauli_orbit::decide_stage_schedule(
+            layout, inner, mask, ranks, ExecutorPolicy::kRoundRobin,
+            compqsim::AliasMode::kFull);
+        const auto bound = stage_block_bound(layout, inner, decision.schedule);
+        const StageDistribution dist(layout, inner, decision.schedule);
+        std::uint64_t max_held = 0;
+        std::uint64_t total = 0;
+        for (int r = 0; r < ranks; ++r) {
+          const std::uint64_t held = dist.held_count(r);
+          max_held = std::max(max_held, held);
+          total += held;
+        }
+        CHECK(bound == max_held);
+        CHECK(total == layout.num_blocks());
+        const auto groups = decision.schedule.group_count;
+        const auto pairs = groups / 2;
+        const auto r = static_cast<std::uint64_t>(ranks);
+        if (decision.schedule.pair &&
+            2 * ((pairs + r - 1) / r) > (groups + r - 1) / r)
+          ++exceeds_ordinary;
+      }
+    }
+  }
+  // Non-power-of-two ranks (3, 5, 6) with 2*ceil(pairs/R) > ceil(groups/R)
+  // must actually be exercised, or the checks above would pass vacuously
+  // under the old ordinary bound.
+  CHECK(exceeds_ordinary > 0);
+}
+
 TEST_CASE("native capability matrix enforces the final geometry domain",
           "[planner][bound][matrix]") {
   Options options;
   options.codec = "native";
   std::uint32_t block_qubits = 16;
   CHECK(compression::validate_native_matrix(options, 32, block_qubits, 65536).ok);
-  block_qubits = 10;  // 2^(32-10) blocks > 65536
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 1u << 22).ok);
-  block_qubits = 28;  // block width above the native domain
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 16).ok);
+  block_qubits = 10;  // blocks > 65536 allowed
+  CHECK(compression::validate_native_matrix(options, 32, block_qubits, 1u << 22).ok);
+  block_qubits = 16;
+  CHECK(compression::validate_native_matrix(options, 34, block_qubits,
+                                            std::uint64_t{1} << 18).ok);
+  block_qubits = 28;  // widest native block in the current u32 formats
+  CHECK(compression::validate_native_matrix(options, 59, block_qubits,
+                                            std::uint64_t{1} << 31).ok);
+  block_qubits = 16;
+  CHECK_FALSE(compression::validate_native_matrix(options, 60, block_qubits,
+                                                  std::uint64_t{1} << 44).ok);
+  block_qubits = 29;  // above the native domain (needs u64 metadata)
+  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 8).ok);
   block_qubits = 16;
   options.fidelity_error_budget = 0.0;
   CHECK_FALSE(compression::validate_native_matrix(options, 20, block_qubits, 16).ok);
   options.fidelity_error_budget = 0.001;
-  CHECK_FALSE(compression::validate_native_matrix(options, 33, block_qubits, 16).ok);
-  block_qubits = 20;  // 2^(33-20) still accepted by geometry, n is not
-  CHECK_FALSE(compression::validate_native_matrix(options, 33, block_qubits, 8192).ok);
+  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 0).ok);
   Options raw = options;
   raw.codec = "raw";
   block_qubits = 28;
   CHECK(compression::validate_native_matrix(raw, 32, block_qubits, 16).ok);
+  CHECK_FALSE(compression::validate_native_matrix(raw, 32, 29, 8).ok);
+  CHECK(compression::validate_native_matrix(raw, 63, 28, std::uint64_t{1} << 35).ok);
 }

@@ -25,7 +25,7 @@ using namespace compqsim;
 Options soa_options() {
   Options options;
   options.device_id = 0;
-  options.codec = compression::kCodecNative;
+  options.codec = "native";
   options.block_qubits = 8;
   options.group_qubits = 10;
   options.fidelity_layout = FidelityLayout::kPlanar;
@@ -38,6 +38,12 @@ ExecutionPlan workspace_plan() {
   Stage stage;
   stage.inner = {8, 9};
   plan.stages.push_back(stage);
+  // Hand-built plans carry aligned stage decisions (ExecutionPlan
+  // contract); alias mode is off for this raw-workspace fixture.
+  plan.config.alias_mode = AliasMode::kOff;
+  plan.stage_decisions.assign(plan.stages.size(), StageScheduleDecision{});
+  plan.stage_decisions[0].schedule.group_count = 1;
+  plan.stage_decisions[0].schedule.ranks = 1;
   return plan;
 }
 
@@ -97,7 +103,7 @@ struct DeviceBytes {
   explicit DeviceBytes(std::size_t count) {
     REQUIRE(hipMalloc(&pointer, count) == hipSuccess);
   }
-  ~DeviceBytes() { if (pointer) hipFree(pointer); }
+  ~DeviceBytes() { if (pointer) static_cast<void>(hipFree(pointer)); }
 };
 }  // namespace
 
@@ -106,7 +112,7 @@ TEST_CASE("SoA workspace keeps its plane origin across valid ranges and Raw quer
   const auto options = soa_options();
   REQUIRE(workspace_layout_for_options(options) == WorkspaceLayout::kSoA);
   const auto plan = workspace_plan();
-  auto context = create_execution_context(options, plan, {}, compression::RuntimeSwitches{});
+  auto context = create_execution_context(options, plan, {}, RuntimeSwitches{});
   REQUIRE(context->workspace_amplitudes() == 1024);
   auto expected = values(1024);
   upload(*context, plan, expected);
@@ -145,7 +151,7 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
           "[hip][soa-workspace][lifetime]") {
   const auto options = soa_options();
   const auto plan = workspace_plan();
-  auto context = create_execution_context(options, plan, {}, compression::RuntimeSwitches{});
+  auto context = create_execution_context(options, plan, {}, RuntimeSwitches{});
   const auto input = values(1024);
   const auto input_bytes = bytes(input);
   upload(*context, plan, input);
@@ -155,7 +161,7 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
 
   for (std::uint64_t rank = 0; rank < 4; ++rank) {
     const auto result = context->encode_block(rank, plan.layout.block_qubits);
-    REQUIRE(result.meta.codec == compression::kCodecRaw);
+    REQUIRE(result.meta.representation == compqsim::compression::Representation::kRaw);
     REQUIRE(result.meta.payload_len == count);
     // Reading must not overwrite the unconsumed Raw output's scratch.
     require_bytes(read(*context, input_bytes.size()), input_bytes.data());

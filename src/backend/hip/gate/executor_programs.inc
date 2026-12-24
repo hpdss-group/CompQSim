@@ -11,13 +11,13 @@ struct SparsePhases {
 };
 
 template <class Program>
-SparsePhases pack_sparse_phases(const Program& program) {
+SparsePhases pack_sparse_phases(const Program& program, std::uint32_t polarity) {
   SparsePhases terms{};
   for (unsigned t = 0; t < program.size; ++t) {
     const auto& term = program.terms[t];
     const auto mask = static_cast<std::uint32_t>(term.mask);
     if (!(program.skip_lo & (1u << t)))
-      terms.terms[terms.size++] = {mask | 0x80000000u, term.lo.x, term.lo.y};
+      terms.terms[terms.size++] = {mask | polarity, term.lo.x, term.lo.y};
     if (!(program.skip_hi & (1u << t)))
       terms.terms[terms.size++] = {mask, term.hi.x, term.hi.y};
   }
@@ -48,7 +48,8 @@ __global__ void sparse_phase_kernel(ComplexView amps, SparsePhases terms,
       values[t] = read_amp<Streaming, Layout>(amps, index);
     }
   }
-  const auto x = k | 0x80000000u;
+  // This bit varies within the tile but is absent from every phase mask.
+  const auto x = k | (Packed ? 1u : high);
   for (unsigned j = 0; j < terms.size; ++j) {
     const auto& term = terms.terms[j];
     if (__builtin_parity(x & term.mask)) {
@@ -96,7 +97,7 @@ __global__ void phase_run_kernel(ComplexView amps, std::uint64_t dim, const Phas
       const bool high = (__popcll(k & term.mask) & 1) != 0;
       const auto skip = high ? program.skip_hi : program.skip_lo;
       if (!((skip >> j) & 1)) {
-        const auto f = high ? term.hi : term.lo;
+        const auto f = to_float2(high ? term.hi : term.lo);
         #pragma unroll
         for (auto& v : values) v = diagonal_fma(f, v);
       }
@@ -120,16 +121,16 @@ void launch_phase_program(ComplexView amps, std::size_t dim, const PhaseProgram&
   std::uint64_t unused = free_bits & ~std::uint64_t{63};
   const auto active = ~0u >> (32 - program.size);
   // The extra predicate work is bounded by a quarter of the original
-  // term count. The phase masks and their inverses share bit 31.
+  // term count. A free tile axis encodes inverted predicates.
   const auto dense = unsigned(__builtin_popcount(active & ~(program.skip_lo | program.skip_hi)));
-  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 31) &&
+  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 32) &&
       program.size + dense <= SparsePhases::capacity && 4 * dense <= program.size) {
     const bool packed = Layout == WorkspaceLayout::kAoS && (free_bits & 1) &&
                         reinterpret_cast<std::uintptr_t>(amps.aos) % alignof(float4) == 0;
     if (packed || unused) {
-      const auto terms = pack_sparse_phases(program);
       auto available = static_cast<std::uint32_t>(unused) | (packed ? 1u : 0u);
       const auto high = 1u << (31 - __builtin_clz(available));
+      const auto terms = pack_sparse_phases(program, packed ? 1u : high);
       available ^= high;
       if (available && program.size >= 6) {
         const auto low = packed ? 1u : 1u << (31 - __builtin_clz(available));
@@ -176,7 +177,9 @@ __device__ __forceinline__ void apply_rotation(const MixProgram::Axis& op, float
     case GateType::H: HOp{op.a.x}(a, b); break;
     case GateType::RX: RXOp{op.a.x, op.a.y}.apply_rn(a, b); break;
     case GateType::RY: RYOp{op.a.x, op.a.y}.apply_rn(a, b); break;
-    case GateType::U3: U3RoundedOp{U3Op{op.a, op.b, op.c, op.d}}(a, b); break;
+    case GateType::U3:
+      U3RoundedOp{U3Op{to_float2(op.a), to_float2(op.b), to_float2(op.c), to_float2(op.d)}}(a, b);
+      break;
     default: break;
   }
 }
@@ -193,7 +196,7 @@ __device__ __forceinline__ void apply_phases(const PhaseMix& p, unsigned first, 
     for (unsigned k = 0; k < (1u << W); ++k) {
       const bool high = x ^ ((k & 1) && a) ^ ((k & 2) && b);
       if (!(((high ? p.skip_hi : p.skip_lo) >> j) & 1))
-        tile[k] = diagonal_fma(high ? term.hi : term.lo, tile[k]);
+        tile[k] = diagonal_fma(to_float2(high ? term.hi : term.lo), tile[k]);
     }
   }
 }
@@ -221,8 +224,8 @@ __device__ __forceinline__ void apply_mix_axis(const Program& program, float2* t
         }
       }
     }
-    if (op.phase == MixProgram::Phase::Both) a = diagonal_fma(op.lo, a);
-    if (op.phase != MixProgram::Phase::None) b = diagonal_fma(op.hi, b);
+    if (op.phase == MixProgram::Phase::Both) a = diagonal_fma(to_float2(op.lo), a);
+    if (op.phase != MixProgram::Phase::None) b = diagonal_fma(to_float2(op.hi), b);
   }
   if constexpr (Axis + 1 < W) apply_mix_axis<Axis + 1, W>(program, tile);
 }
@@ -262,8 +265,8 @@ __device__ __forceinline__ void apply_counted(const CountedMix& p, const std::ui
     // not combine them: retain the original rounding after every multiply.
     const auto x = static_cast<std::uint32_t>(address[j]);
     const auto lo = c.low + __builtin_popcount((x ^ c.flip) & c.controls);
-    for (unsigned k = 0; k < lo; ++k) a = diagonal_fma(c.factor, a);
-    for (unsigned k = lo; k < c.size; ++k) b = diagonal_fma(c.factor, b);
+    for (unsigned k = 0; k < lo; ++k) a = diagonal_fma(to_float2(c.factor), a);
+    for (unsigned k = lo; k < c.size; ++k) b = diagonal_fma(to_float2(c.factor), b);
   }
   if constexpr (Axis + 1 < W) apply_counted<Axis + 1, W>(p, address, tile);
 }
@@ -334,7 +337,7 @@ __device__ __forceinline__ void shared_phases(const SharedPhaseMix& p, unsigned 
 template <unsigned W>
 __device__ __forceinline__ void apply_tile(const SharedPhaseMix& p, std::uint64_t base, float2* t) {
   static_assert(W == 2);
-  const auto x = std::uint32_t(base) | 0x80000000u;
+  const auto x = std::uint32_t(base | p.partner);
   shared_phases(p, 0, p.before, x, t);
   apply_rotation(p.rotation, t[0], t[1]);
   apply_rotation(p.rotation, t[2], t[3]);
@@ -506,7 +509,7 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
         const bool inv = (a.skip_hi >> j) & 1u;
         const auto lanes = (inv ? 0b1111u : 0u) ^ (term.mask & q.first.mask ? 0b1010u : 0u) ^
                            (term.mask & q.second.mask ? 0b1100u : 0u);
-        q.terms[j] = {std::uint32_t(term.mask), lanes, inv ? term.lo : term.hi};
+        q.terms[j] = {std::uint32_t(term.mask), lanes, to_float2(inv ? term.lo : term.hi)};
       }
       mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
           amps, dim, q, q.first.mask | q.second.mask);
@@ -521,7 +524,7 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
         program.partner = p.partner;
         program.rotation = p.rotation;
         program.before = p.before;
-        program.phases = pack_sparse_phases(p);
+        program.phases = pack_sparse_phases(p, static_cast<std::uint32_t>(p.partner));
         mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
             amps, dim, program, p.rotation.mask | p.partner);
         hip_check(hipGetLastError(), "shared phase mix launch");
@@ -543,12 +546,16 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
   return;
 }
 
-template <bool Streaming, WorkspaceLayout Layout>
-void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                      hipStream_t stream, GatePlanHitCounters* plan_hits) {
+// Walk the very same selectors for planning, in quarter-workspace passes.
+// The planning instantiation submits nothing and cannot affect telemetry.
+template <bool Streaming, WorkspaceLayout Layout, bool Estimate = false>
+std::uint64_t apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates,
+                              std::size_t count, hipStream_t stream, GatePlanHitCounters* plan_hits) {
+  std::uint64_t traffic = 0;
   constexpr unsigned low_mask = Layout == WorkspaceLayout::kAoS ? 7 : 15;
   const auto emit = [&](const auto& plan, std::size_t) {
-    launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
+    if constexpr (Estimate) traffic += 4;
+    else launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
   };
   std::size_t next_rotation = 0;
   for (std::size_t i = 0; i < count; ++i) {
@@ -558,25 +565,37 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
       next_rotation = std::max(i, next_rotation);
       while (next_rotation < count && xor_gate(gates[next_rotation].type)) ++next_rotation;
       const auto pure = next_rotation - i;
+      bool keep_phase_suffix = false;
       if (next_rotation < count && pure < PhaseProgram::lookahead && phase_rotation(gates[next_rotation].type)) {
-        PhaseProgram program{};
+        PhaseProgram program;
         const auto length = prepare_phase_prefix(gates + i, count - i, program);
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
           if (!extra) {
-            hit_plan(kHitPhase, plan_hits);
-            launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+            if constexpr (Estimate) traffic += 4;
+            else {
+              hit_plan(kHitPhase, plan_hits);
+              launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+            }
           }
           i += length + extra - 1;
           continue;
         }
+        // A failed match at the first XOR can hide a closed phase at the
+        // second (e.g. CX followed by CX-RZ-CX). Keep that suffix intact.
+        keep_phase_suffix = pure == 2 &&
+                            prepare_phase_prefix(gates + i + 1, count - i - 1, program) != 0;
       }
-      // Leave a whole X/CX run preceding a rotation available to the phase matcher.
-      if (pure >= min_permutation && pure <= PhaseProgram::lookahead &&
-          (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
-          (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
-        if (const auto n = launch_permutation<Streaming, Layout>(amps, dim, gates + i, pure, stream)) {
-          hit_plan(kHitPermutation, plan_hits);
+      // Long runs still fuse from the first gate in bounded segments.
+      const bool long_run = pure > PhaseProgram::lookahead;
+      if (pure >= min_permutation && !keep_phase_suffix &&
+          (long_run || (pure <= PhaseProgram::lookahead &&
+                        (pure > 2 || next_rotation == count ||
+                         !mix_rotation(gates[next_rotation].type))))) {
+        const auto segment = long_run ? PhaseProgram::lookahead : pure;
+        if (const auto n = launch_permutation<Streaming, Layout, Estimate>(
+                amps, dim, gates + i, segment, stream, traffic)) {
+          if constexpr (!Estimate) hit_plan(kHitPermutation, plan_hits);
           i += n - 1;
           continue;
         }
@@ -589,12 +608,18 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         continue;
       }
     }
+    if constexpr (Estimate) {
+      const bool half = g.type == GateType::CX || g.type == GateType::SWAP ||
+          (phase_rotation(g.type) && g.type != GateType::RZ && g.type != GateType::I);
+      traffic += g.type == GateType::CZ ? 1 : (half ? 2 : 4);
+      continue;
+    }
     hit_plan(kHitSingle, plan_hits);
     switch (g.type) {
       case GateType::U3:
         launch_pair<Streaming, Layout>(amps, dim, g,
-                    U3Op{matrix_entry(g, 0, 0), matrix_entry(g, 0, 1),
-                         matrix_entry(g, 1, 0), matrix_entry(g, 1, 1)},
+                    U3Op{to_float2(matrix_entry(g, 0, 0)), to_float2(matrix_entry(g, 0, 1)),
+                         to_float2(matrix_entry(g, 1, 0)), to_float2(matrix_entry(g, 1, 1))},
                     "U3 kernel launch", stream);
         break;
       case GateType::H:
@@ -623,10 +648,12 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
             const auto blocks = dim3(full_blocks(dim));
             const auto threads = dim3(kBlockThreads);
             if (g.q0 == 0) {
-              diagonal_adjacent_kernel<Streaming, true><<<blocks, threads, 0, stream>>>(amps.aos, 1u, lo, hi);
+              diagonal_adjacent_kernel<Streaming, true><<<blocks, threads, 0, stream>>>(
+                    amps.aos, 1u, to_float2(lo), to_float2(hi));
             } else {
               diagonal_adjacent_kernel<Streaming, false><<<blocks, threads, 0, stream>>>(
-                  amps.aos, static_cast<std::uint32_t>(g.mask0), lo, hi);
+                  amps.aos, static_cast<std::uint32_t>(g.mask0), to_float2(lo),
+                  to_float2(hi));
             }
             hip_check(hipGetLastError(), "RZ adjacent kernel launch");
             break;
@@ -636,12 +663,13 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           // The highest bit produces long contiguous ranges with the same phase.
           if (g.mask0 == dim / 2 && dim >= (std::uint64_t{1} << 22) && dim < (std::uint64_t{1} << 32)) {
             rz_linear_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-                amps, lo, hi);
+                amps, to_float2(lo), to_float2(hi));
             hip_check(hipGetLastError(), "RZ linear kernel launch");
             break;
           }
         }
-        launch_pair<Streaming, Layout>(amps, dim, g, RZOp{lo, hi}, "RZ kernel launch", stream);
+        launch_pair<Streaming, Layout>(amps, dim, g, RZOp{to_float2(lo), to_float2(hi)},
+                                       "RZ kernel launch", stream);
         break;
       }
       case GateType::Z:
@@ -663,5 +691,5 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         break;
     }
   }
+  return traffic;
 }
-

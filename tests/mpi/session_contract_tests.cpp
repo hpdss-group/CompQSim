@@ -4,15 +4,20 @@
 // 契约在独立可执行 compqsim_mpi_finalize_tests(会话生命周期不可逆)。
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <mpi.h>
 
 #include <compqsim/execution_session.hpp>
 #include "communication/mpi_session.hpp"
+#include "core/errors.hpp"
 
 namespace comm = compqsim::communication;
 using compqsim::ExecutionSessionInfo;
@@ -124,4 +129,111 @@ TEST_CASE("collective helpers behave", "[mpi][session]") {
     CHECK(all.empty());
   }
   comm::session_barrier();  // 挂尾屏障:证明全体到达一致点
+}
+
+TEST_CASE("Error vote rolls back all ranks and reports the first failing rank",
+          "[mpi][session]") {
+  const auto info = compqsim::execution_session_info();
+  int rollbacks = 0;
+  const auto rollback = [&] { ++rollbacks; };
+  comm::vote_error_or_throw({}, rollback);
+  CHECK(rollbacks == 0);
+
+  // Leave rank zero healthy on multi-rank runs to exercise a nonzero root.
+  const int first = info.size > 1 ? 1 : 0;
+  std::string error;
+  if (info.rank >= first) error = "rejected by rank " + std::to_string(info.rank);
+  std::string message;
+  try {
+    comm::vote_error_or_throw(error, rollback);
+  } catch (const compqsim::UniformConfigError& e) {
+    message = e.what();
+  }
+  CHECK(rollbacks == 1);
+  CHECK(message == "compqsim: rejected by rank " + std::to_string(first));
+  comm::session_barrier();
+}
+
+TEST_CASE("sparse byte exchange routes per peer across rotating rounds",
+          "[mpi][session]") {
+  const int rank = compqsim::execution_session_info().rank;
+  const int size = compqsim::execution_session_info().size;
+  const auto byte_at = [](int value) {
+    return std::byte{static_cast<std::uint8_t>(value)};
+  };
+  const auto check_received = [](const auto& got, const auto& expected) {
+    REQUIRE(got.size() == expected.size());
+    int previous = -1;
+    for (const auto& item : got) {
+      CHECK(item.first > previous);  // 返回按发送方 rank 严格升序
+      previous = item.first;
+    }
+    std::size_t index = 0;
+    for (const auto& [sender, bytes] : expected) {
+      CHECK(got[index].first == sender);
+      CHECK(got[index].second == bytes);
+      ++index;
+    }
+  };
+
+  // 第 1 轮:全体空发 → 全体空收(集体调用仍须全员配对返回)。
+  {
+    const auto got = comm::exchange_bytes_sparse({});
+    CHECK(got.empty());
+  }
+
+  // 第 2 轮:ring + 自发双条目合并 + 静默 rank(size>=3 的末位不发)。
+  {
+    const bool silent = size >= 3 && rank == size - 1;
+    std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
+    if (!silent) {
+      if (size > 1) {
+        outgoing.emplace_back((rank + 1) % size,
+                              std::vector<std::byte>{byte_at(rank)});
+      } else {
+        outgoing.emplace_back(0, std::vector<std::byte>{byte_at(0)});
+      }
+      outgoing.emplace_back(rank, std::vector<std::byte>{byte_at(0x50 + rank)});
+      outgoing.emplace_back(rank, std::vector<std::byte>{byte_at(0x60 + rank)});
+    }
+    std::map<int, std::vector<std::byte>> expected;
+    if (silent) {
+      expected[size - 2] = {byte_at(size - 2)};
+    } else if (size == 1) {
+      expected[0] = {byte_at(0), byte_at(0x50), byte_at(0x60)};
+    } else {
+      expected[rank] = {byte_at(0x50 + rank), byte_at(0x60 + rank)};
+      const int pred = (rank - 1 + size) % size;
+      if (!(size >= 3 && pred == size - 1)) expected[pred] = {byte_at(pred)};
+    }
+    const auto got = comm::exchange_bytes_sparse(outgoing);
+    check_received(got, expected);
+  }
+
+  // 第 3..6 轮:>=128 KiB 大载荷 ring(rendezvous 路径),累计 6 轮
+  // 超过 4 相轮转 tag 区间,验证回绕后匹配仍正确且字节精确。
+  constexpr std::size_t kLarge = 128 * 1024 + 123;
+  for (int round = 0; round < 4; ++round) {
+    const int dst = (rank + 1) % size;
+    std::vector<std::byte> payload(kLarge);
+    for (std::size_t i = 0; i < kLarge; ++i) {
+      payload[i] = byte_at((rank * 131 + round * 17 + static_cast<int>(i)) % 251);
+    }
+    std::vector<std::pair<int, std::vector<std::byte>>> outgoing;
+    outgoing.emplace_back(dst, payload);
+    const auto got = comm::exchange_bytes_sparse(outgoing);
+    const int pred = (rank - 1 + size) % size;
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].first == pred);
+    REQUIRE(got[0].second.size() == kLarge);
+    bool exact = true;
+    for (std::size_t i = 0; i < kLarge; ++i) {
+      const std::byte want =
+          byte_at((pred * 131 + round * 17 + static_cast<int>(i)) % 251);
+      if (got[0].second[i] != want) exact = false;
+    }
+    CHECK(exact);
+  }
+
+  comm::session_barrier();
 }

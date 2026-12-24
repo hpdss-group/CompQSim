@@ -81,7 +81,9 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("native_batched_scan_blocks", st.native_batched_scan_blocks);
     f.u64("native_batched_quality_blocks", st.native_batched_quality_blocks);
     f.u64("aliases_committed", st.aliases_committed);
-    f.u64("aliases_cross_rank_committed", st.aliases_cross_rank_committed);
+    f.u64("transfer_payload_bytes", st.transfer_payload_bytes);
+    f.u64("group_qubit_limit", st.group_qubit_limit);
+    f.u64("alias_owner_cache_hits", st.alias_owner_cache_hits);
     f.u64("native_batch_capacity_blocks", st.native_batch_capacity_blocks);
     f.u64("native_max_submitted_batch_blocks", st.native_max_submitted_batch_blocks);
     f.u64("attempted_groups", st.attempted_groups);
@@ -221,6 +223,10 @@ std::string build_config_section(const RecordCtx& ctx) {
               : "aos");
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
+    f.boolean("group_limit_varied", ctx.reps && std::any_of(
+        ctx.reps->begin(), ctx.reps->end(), [&](const RepRecord& rep) {
+          return rep.codec_stats.group_qubit_limit != ctx.effective_g;
+        }));
     f.u64("requested_block_qubits", ctx.args.block_qubits);
     f.u64("requested_group_qubits", ctx.args.group_qubits);
     f.raw("compression_config", ctx.compression_config);
@@ -228,8 +234,6 @@ std::string build_config_section(const RecordCtx& ctx) {
     f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
     f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
     f.u64("window_host_budget_mb", ctx.args.window_budget_mb);
-    f.u64("aggregate_blocks", ctx.args.aggregate_blocks);
-    f.u64("aggregate_bytes", ctx.args.aggregate_bytes);
     f.u64("warmup", ctx.args.warmup);
     f.u64("repeats", ctx.args.repeats);
     f.u64("queries", ctx.args.queries);
@@ -361,9 +365,12 @@ std::string build_stats_section(const RecordCtx& ctx) {
           f.u64("device_reuse_hits", st->device_reuse_hits);
           f.u64("device_pool_peak_bytes", st->device_pool_peak_bytes);
           f.u64("async_overlap_polls", st->async_overlap_polls);
+          // RCCL round/wave counts (profiling-only; max-reduced field).
+          f.u64("comm_rounds", st->comm_rounds);
+          f.u64("comm_waves", st->comm_waves);
           f.str("reduction",
                 "sum(payload/reserved/idle/device/spill/oom/reuse/polls)"
-                "+max(times/transient/pool_peak)");
+                "+max(times/transient/pool_peak/comm_rounds/comm_waves)");
         } else {
           f.null("stages");
           f.null("groups");
@@ -386,6 +393,8 @@ std::string build_stats_section(const RecordCtx& ctx) {
           f.null("device_reuse_hits");
           f.null("device_pool_peak_bytes");
           f.null("async_overlap_polls");
+          f.null("comm_rounds");
+          f.null("comm_waves");
           f.str("reduction", "unavailable: build without COMPQSIM_ENABLE_PROFILING");
         }
       } else {

@@ -86,6 +86,35 @@ TEST_CASE("prepared gate fields carry qubits and masks", "[executor][prepare]") 
   CHECK(cx[0].mask1 == (std::uint64_t{1} << 1));
 }
 
+TEST_CASE("U3 exact real special angles", "[executor][prepare]") {
+  const float h = static_cast<float>(1.0 / std::sqrt(2.0));
+  for (double theta : {kRefPi / 2.0, kRefPi}) {
+    const auto gates = one(GateType::U3, 2, {1}, {theta, 0.0, kRefPi});
+    REQUIRE(gates.size() == 1);
+    const auto& g = gates.front();
+    CHECK(g.type == GateType::U3);
+    CHECK(g.mask0 == 2);
+    const bool x = theta == kRefPi;
+    CHECK(compqsim::coeff_matrix_re(g, 0, 0) == (x ? 0.0f : h));
+    CHECK(compqsim::coeff_matrix_re(g, 0, 1) == (x ? 1.0f : h));
+    CHECK(compqsim::coeff_matrix_re(g, 1, 0) == (x ? 1.0f : h));
+    CHECK(compqsim::coeff_matrix_re(g, 1, 1) == (x ? 0.0f : -h));
+    for (unsigned i = 0; i < 2; ++i)
+      for (unsigned j = 0; j < 2; ++j)
+        CHECK(compqsim::coeff_matrix_im(g, i, j) == 0.0f);
+
+    const auto near_theta = one(GateType::U3, 1, {0}, {std::nextafter(theta, 0.0), 0.0, kRefPi});
+    const auto near_lambda = one(GateType::U3, 1, {0}, {theta, 0.0, std::nextafter(kRefPi, 0.0)});
+    const auto near_phi = one(GateType::U3, 1, {0}, {theta, 1e-15, kRefPi});
+    REQUIRE(near_theta.size() == 1);
+    REQUIRE(near_lambda.size() == 1);
+    REQUIRE(near_phi.size() == 1);
+    CHECK(compqsim::coeff_matrix_im(near_theta[0], 0, 1) != 0.0f);
+    CHECK(compqsim::coeff_matrix_im(near_lambda[0], 0, 1) != 0.0f);
+    CHECK(compqsim::coeff_matrix_im(near_phi[0], 1, 0) != 0.0f);
+  }
+}
+
 TEST_CASE("prepared coefficients match gate formulas", "[executor][prepare]") {
   // U3：与 [[c, -e^{iλ}s], [e^{iφ}s, e^{i(φ+λ)}c]] 逐项一致。
   const double theta = 0.7;

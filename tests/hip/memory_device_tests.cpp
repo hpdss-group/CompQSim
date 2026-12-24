@@ -8,9 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "build_config.hpp"
+#include "backend/execution_context.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
@@ -19,6 +21,7 @@
 #include "hip/support/runtime_options.hpp"
 #include "support/index_helpers.hpp"
 #include "memory/memory_manager.hpp"
+#include "backend/hip/session/context_planning.hpp"
 #include "planner/planner.hpp"
 #include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
@@ -70,6 +73,58 @@ TEST_CASE("device tier: allocate, read handle, deferred release, reuse", "[memor
   mgr.release_payload(again);
   CHECK(mgr.reclaim_idle(true) >= 4096);
   CHECK(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
+}
+
+TEST_CASE("repeated context creation reclaims only idle workspace shortfall", "[memory][hip]") {
+  constexpr std::uint64_t mib = 1u << 20;
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle(true);
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  compqsim::compression::CompressedBlock live;
+  live.payload = mgr.allocate_payload(mib, MemoryTier::kDevice, 0);
+  const auto* ptr = mgr.device_read(live.payload);
+  {
+    std::vector<compqsim::compression::CompressedBlock> previous(3);
+    for (auto& block : previous)
+      block.payload = mgr.allocate_payload(mib, MemoryTier::kDevice, 0);
+  }
+  REQUIRE(mgr.device_occupied_bytes(0) == 4 * mib);
+  auto options = compqsim::test::runtime_options(16, 18);
+  options.device_memory_budget_mb = 5;
+  const auto circuit = compqsim::CircuitBuilder(18).h(16).h(17).build();
+  const auto plan = compqsim::plan(circuit, options, 1);
+  for (int run = 0; run < 2; ++run) {
+    auto context = compqsim::create_execution_context(options, plan, {}, {});
+    CHECK(context->workspace_amplitudes() == (1u << 18));
+    CHECK(mgr.device_occupied_bytes(0) == 5 * mib);
+    CHECK(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 2 * mib);
+    CHECK(mgr.device_read(live.payload) == ptr);
+  }
+  options.device_memory_budget_mb = 2;
+  CHECK_THROWS_AS(compqsim::create_execution_context(options, plan, {}, {}), std::invalid_argument);
+  CHECK(mgr.device_read(live.payload) == ptr);
+  live.reset();
+  mgr.reclaim_idle(true);
+}
+
+TEST_CASE("native batch cap agrees across preflight and context construction",
+          "[memory][hip][batch-width]") {
+  auto options = compqsim::test::runtime_options(16, 20);
+  options.codec = "native";
+  const auto circuit = compqsim::CircuitBuilder(20).h(16).h(17).h(18).h(19).build();
+  auto plan = compqsim::plan(circuit, options, 1);
+  REQUIRE(compqsim::workspace_shape(plan).qubits == 20);
+  plan.config.workspace = compqsim::WorkspaceMode::kSingle;
+  plan.config.codec_batch_cap = 8;
+
+  const auto profile = compqsim::context_planning::estimate_context_profile(
+      options, plan, 8, false);
+  const auto estimate = compqsim::estimate_context_memory(options, plan, {});
+  CHECK(estimate.device_bytes == profile.device_bytes(false));
+  CHECK(estimate.host_bytes == profile.host_bytes());
+  auto context = compqsim::create_execution_context(options, plan, {}, {});
+  CHECK(context->stats().native_batch_capacity_blocks == 8);
+  CHECK_FALSE(context->stage_pipeline_enabled());
 }
 
 TEST_CASE("device budget: idle satisfies demand without new physical bytes",
@@ -312,11 +367,11 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
 
   compqsim::Options doomed = options;
   doomed.window_host_budget_mb = 1;  // 单组足印 > 1 MiB → w==0 协调拒绝
-  // b=3:块 64B;足印远小于 1MiB —— 加大块:b=15 单块 256KiB,
-  // 单组(2 组块)接收+输出 > 1 MiB。
-  doomed.block_qubits = 15;
-  doomed.group_qubits = 16;
-  const compqsim::Circuit wide = mixed_circuit(17);
+  // RCCL 计价(去打包帧):单组足印 ≈ 2×(块容量+信封);b=22 单块 32MiB,
+  // 单组输出暂存即远超 1MiB 窗口预算(与旧打包口径同结论)。
+  doomed.block_qubits = 22;
+  doomed.group_qubits = 23;
+  const compqsim::Circuit wide = mixed_circuit(24);
   REQUIRE_THROWS_AS(compqsim::simulate(wide, doomed), std::invalid_argument);
 
   // 旧 Result 完好,账本无残留集合(失败运行的 state 已析构)。
@@ -333,7 +388,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::Circuit circuit = mixed_circuit(8);
   compqsim::Options options = compqsim::test::runtime_options(3, 5);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
   const compqsim::Stage& stage = p.stages.front();
@@ -345,7 +400,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   // 正常推进到完成后取走(析构路径随之合法)。
   while (!op.advance()) {
   }
-  context->end_group();
+  op.end_group();
   CHECK(op.take_outputs().size() == it.blocks_per_group());
 }
 
@@ -357,7 +412,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   const compqsim::Circuit circuit = mixed_circuit(10);
   compqsim::Options options = compqsim::test::runtime_options(4, 6);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
   const compqsim::Stage& stage = p.stages.front();
@@ -371,7 +426,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   std::vector<std::vector<std::byte>> snapshot;
   for (const auto& block : out0) {
     if (block.meta.payload_len == 0) {
-      REQUIRE(block.meta.codec == compqsim::compression::kCodecZero);
+      REQUIRE(block.meta.representation == compqsim::compression::Representation::kZero);
       snapshot.emplace_back();
       continue;
     }
@@ -450,3 +505,118 @@ TEST_CASE("host transient peak excludes device-tier payloads", "[memory][hip]") 
   mgr.reclaim_idle(false);
 }
 #endif
+
+TEST_CASE("alias snapshot device bytes scale with group width (g18/g20)", "[memory][hip][alias]") {
+  // b=16:完整组快照 = bpg × 2^16 × 8B(g18:4×512KiB=2MiB,g20:16×512KiB=8MiB),
+  // 必须经 estimate_context_profile 进入设备总估算(与构造期实际分配对齐)。
+  for (const auto [group_qubits, expected_mib] : {std::pair{18u, 2u}, {20u, 8u}}) {
+    CAPTURE(group_qubits);
+    compqsim::CircuitBuilder builder(24);
+    for (std::uint32_t q = 0; q < 24; ++q) builder.h(q);
+    const auto circuit = builder.build();
+    compqsim::Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = group_qubits;
+    const auto plan = compqsim::plan(circuit, options, 4);
+    const auto profile = compqsim::context_planning::estimate_context_profile(
+        options, plan, /*batch_width=*/2, /*norm_audit=*/false);
+    const std::uint64_t snapshot_bytes =
+        static_cast<std::uint64_t>(profile.alias_blocks) * (std::uint64_t{1} << 16) *
+        sizeof(float2);
+    CHECK(snapshot_bytes == std::uint64_t{expected_mib} << 20);
+    CHECK(profile.alias_device_bytes >= snapshot_bytes);
+    CHECK(profile.alias_owner_snapshot);
+    // 总估算必须包含 Alias 项:删除 device_bytes() 中的 alias_device_bytes
+    // 将使总量与分量和不一致。
+    const std::uint64_t sum_others = profile.workspace_bytes + profile.io_bytes +
+                                     profile.codec_device_bytes +
+                                     profile.structure_device_bytes +
+                                     profile.diagnostic_device_bytes +
+                                     profile.alias_reload_bytes;
+    CHECK(profile.device_bytes(false) == sum_others + profile.alias_device_bytes);
+  }
+}
+
+TEST_CASE("HipDeviceAllocator meta_scratch_peak reports zero at 16 MiB ring wrap-around",
+          "[memory][hip]") {
+  auto alloc = mem::create_device_allocator(0);
+  // Grow meta ring to its 16 MiB cap via one gather_d2d call with 16 MiB / 24B items,
+  // or directly probe meta_scratch_peak at the 16 MiB boundary:
+  // Regression (C6): requesting an additional slice <= 16 MiB that wraps the ring
+  // after meta_cap_bytes_ == 16 MiB must report {0, 0} (not {32 MiB, 32 MiB}).
+  constexpr std::size_t kCap = std::size_t{16} << 20;
+  constexpr std::size_t kItemCount = kCap / sizeof(compqsim::GatherItem);
+  void* dst = alloc->allocate(64);
+  void* src = alloc->allocate(64);
+  std::vector<compqsim::GatherItem> items(kItemCount, compqsim::GatherItem{src, 0, 0});
+  alloc->gather_d2d(dst, items.data(), items.size());
+  // Trigger growth up to the exact 16 MiB kMaxMetaCapBytes ceiling (kItemCount*24
+  // is 16 bytes shy of 16 MiB), leaving meta_used_bytes_ = 1024 * 24 > 0.
+  alloc->gather_d2d(dst, items.data(), 1024);
+  // Ring is now at kMaxMetaCapBytes with meta_used_bytes_ > 0; querying a slice
+  // that exceeds remaining tail (meta_used + aligned > 16 MiB) while fitting in
+  // 16 MiB (aligned <= 16 MiB) wraps around after sync with zero new allocation.
+  const mem::ScratchPeak wrap_peak = alloc->meta_scratch_peak(kItemCount * sizeof(compqsim::GatherItem));
+  CHECK(wrap_peak.device == 0);
+  CHECK(wrap_peak.host_pinned == 0);
+  alloc->sync_copy_stream();
+  alloc->deallocate(src);
+  alloc->deallocate(dst);
+}
+
+// Regression: with a sub-16MiB meta ring and meta_used_bytes_ > 0, a slice
+// that fits an empty ring must rewind (sync + reuse) instead of computing
+// the growth target from the pre-rewind occupancy, doubling the ring and
+// tripping the scratch budget. This is the tight-budget remote scatter_d2d
+// sliced-fallback path that previously aborted via DeviceOOMError.
+TEST_CASE("HipDeviceAllocator meta ring rewinds before growing under tight budget",
+          "[memory][hip]") {
+  auto alloc = mem::create_device_allocator(0);
+  void* dst = alloc->allocate(64);
+  void* src = alloc->allocate(64);
+  // Grow the ring to its first 16 KiB capacity and leave meta_used > 0
+  // (gather_d2d is asynchronous; no sync here).
+  std::vector<compqsim::GatherItem> seed(100, compqsim::GatherItem{src, 0, 0});
+  alloc->gather_d2d(dst, seed.data(), seed.size());
+  // Reject every scratch growth from now on.
+  alloc->install_scratch_hooks([](auto, auto, const auto&) { return false; }, nullptr);
+  // 600 items * 24 B = 14400 B <= 16 KiB ring, but seed usage (2400 B) makes
+  // used + aligned exceed the ring: must sync + rewind + reuse, not grow.
+  std::vector<compqsim::GatherItem> slice(600, compqsim::GatherItem{src, 0, 0});
+  REQUIRE_NOTHROW(alloc->gather_d2d(dst, slice.data(), slice.size()));
+  alloc->sync_copy_stream();
+  alloc->deallocate(src);
+  alloc->deallocate(dst);
+}
+
+TEST_CASE("HipDeviceAllocator separates scratch budget rejection from physical OOM",
+          "[memory][hip][scratch]") {
+  static_assert(!std::is_base_of_v<mem::DeviceOOMError, mem::ScratchBudgetError>);
+  static_assert(!std::is_base_of_v<mem::DeviceOOMError, mem::HostOOMError>);
+  auto alloc = mem::create_device_allocator(0);
+  void* dst = alloc->allocate(64);
+  void* src = alloc->allocate(64);
+  alloc->install_scratch_hooks(
+      [](std::uint64_t, std::uint64_t, const compqsim::ScratchBudget&) { return false; },
+      nullptr);
+  // Small local scatter takes the direct-copy shortcut before scratch growth.
+  std::vector<compqsim::ScatterItem> small(4, compqsim::ScatterItem{dst, 0, 8});
+  CHECK_NOTHROW(alloc->scatter_d2d(src, small.data(), small.size(), false));
+  alloc->sync_copy_stream();
+  // Larger metadata growth is a budget rejection, never a device OOM.
+  std::vector<compqsim::GatherItem> large(1024, compqsim::GatherItem{src, 0, 0});
+  bool budget_seen = false, device_oom_seen = false;
+  try {
+    alloc->gather_d2d(dst, large.data(), large.size());
+  } catch (const mem::ScratchBudgetError&) {
+    budget_seen = true;
+  } catch (const mem::DeviceOOMError&) {
+    device_oom_seen = true;
+  }
+  CHECK(budget_seen);
+  CHECK_FALSE(device_oom_seen);
+  alloc->sync_copy_stream();
+  alloc->deallocate(src);
+  alloc->deallocate(dst);
+}

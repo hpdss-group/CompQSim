@@ -240,20 +240,18 @@ struct TrafficKey {
   }
 };
 
-// 绑定单一不可变 Circuit 实例的分析期缓存:
-// - 寿命严格限定在所绑定 Circuit 的不可变分析期内,禁止默认构造、临时电路绑定、拷贝或移动;
-// - 所有查询方法直接使用已绑定的 *circuit_,不再接受重复 Circuit 参数;
-// - 缓存容器私有化,Contract 构建下校验绑定电路的不可变契约(门数/比特数指纹),Release 零额外开销;
-// - 电路化简或重排后必须为新电路构造独立的 TrafficCache。
+// 绑定单一 Circuit 实例的分析期缓存:
+// - 寿命严格限定在所绑定 Circuit 的不可变分析期内(电路化简/重排后新建),
+//   禁止默认构造、临时电路绑定、拷贝或移动;
+// - estimate()/select_alias_mode() 只接收 TrafficCache 并直接读取
+//   bound_circuit(),编译期杜绝传错电路;
+// - 缓存内容私有:外部只读 quotes(),写入经 traffic_for() 窄口。
 class TrafficCache {
  public:
   static constexpr std::size_t kMaskStride = 64;
   static constexpr std::size_t kSupportStride = 32;
 
-  explicit TrafficCache(const Circuit& circuit) noexcept
-      : circuit_(&circuit),
-        bound_num_qubits_(circuit.num_qubits),
-        bound_op_count_(circuit.ops.size()) {}
+  explicit TrafficCache(const Circuit& circuit) noexcept : circuit_(&circuit) {}
   TrafficCache(const Circuit&&) = delete;
   TrafficCache(const TrafficCache&) = delete;
   TrafficCache& operator=(const TrafficCache&) = delete;
@@ -261,9 +259,7 @@ class TrafficCache {
   TrafficCache& operator=(TrafficCache&&) = delete;
 
   const Circuit& bound_circuit() const noexcept { return *circuit_; }
-  bool bound_to(const Circuit& circuit) const noexcept { return circuit_ == &circuit; }
 
-  std::map<TrafficKey, double>& quotes() noexcept { return quotes_; }
   const std::map<TrafficKey, double>& quotes() const noexcept { return quotes_; }
   const std::vector<pauli_orbit::Mask>& mask_checkpoints() const noexcept {
     return mask_checkpoints_;
@@ -272,12 +268,12 @@ class TrafficCache {
     return support_checkpoints_;
   }
 
-  void assert_bound(const Circuit& circuit) const {
-    if (circuit_ != &circuit) {
-      throw std::logic_error(
-          "TrafficCache used with a Circuit different from the one it is bound to");
-    }
-    assert_immutable();
+  // Miss 时以 compute() 求值并存入;命中不调用 compute。唯一写入入口。
+  template <class Compute>
+  double traffic_for(const TrafficKey& key, Compute&& compute) {
+    auto [it, inserted] = quotes_.try_emplace(key, 0.);
+    if (inserted) it->second = compute();
+    return it->second;
   }
 
   pauli_orbit::Mask mask_at(std::size_t gate) const {
@@ -301,7 +297,6 @@ class TrafficCache {
   }
 
   std::vector<pauli_orbit::Mask> stage_masks(const ExecutionPlan& plan) const {
-    assert_immutable();
     if (!circuit_->num_qubits || circuit_->num_qubits > kMaxQubits ||
         circuit_->num_qubits != plan.layout.num_qubits)
       throw std::invalid_argument(
@@ -320,18 +315,7 @@ class TrafficCache {
   }
 
  private:
-  void assert_immutable() const {
-    if constexpr (kContractChecks) {
-      if (circuit_->num_qubits != bound_num_qubits_ ||
-          circuit_->ops.size() != bound_op_count_) {
-        throw std::logic_error(
-            "TrafficCache bound Circuit was mutated after cache construction");
-      }
-    }
-  }
-
   void ensure_masks() const {
-    assert_immutable();
     if (!mask_checkpoints_.empty()) return;
     const std::size_t op_count = circuit_->ops.size();
     const std::size_t num_qubits = circuit_->num_qubits;
@@ -348,7 +332,6 @@ class TrafficCache {
   }
 
   void ensure_supports() const {
-    assert_immutable();
     if (!support_checkpoints_.empty()) return;
     const std::size_t op_count = circuit_->ops.size();
     const std::size_t num_qubits = circuit_->num_qubits;
@@ -363,8 +346,6 @@ class TrafficCache {
   }
 
   const Circuit* circuit_;
-  std::size_t bound_num_qubits_;
-  std::size_t bound_op_count_;
   mutable std::map<TrafficKey, double> quotes_;
   mutable std::vector<pauli_orbit::Mask> mask_checkpoints_;
   mutable std::vector<Support> support_checkpoints_;
@@ -372,7 +353,7 @@ class TrafficCache {
 // The single pricing path: every caller prices the plan it will actually
 // execute (workspace/bank admission included), so search and final
 // selection cannot diverge.
-Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+Cost estimate(const ExecutionPlan& p, const NativePlanLimits& limits,
               const Options& options, unsigned ranks, TrafficCache& quotes,
               bool execution_price = false);
 
@@ -389,23 +370,19 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
 
 // Full-circuit three-state alias selection (Off / WithinGroupOnly / Full) over
 // the given fixed stage cuts. Keeps the simplest mode on equal predicted cost.
-ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& plan,
+ExecutionPlan select_alias_mode(const ExecutionPlan& plan,
                                        const NativePlanLimits& limits, const Options& options,
                                        unsigned ranks, TrafficCache& quotes);
 
-// 执行计划与可选重排电路的绑定交付值类型:
-// - 无指向自身成员的裸指针,天然移动安全;
-// - 无重排时 reordered 为空,不复制原始电路;
-// - 无额外动态分配或 shared_ptr。
+// 执行计划与可选重排电路的绑定交付值类型:无重排时 reordered 为空,
+// effective_circuit() 返回原始电路;无指向自身成员的裸指针,天然移动安全。
 struct SelectedPlan {
   ExecutionPlan plan;
   std::optional<Circuit> reordered;
 
-  const Circuit& effective_circuit(const Circuit& original) const& noexcept {
+  const Circuit& effective_circuit(const Circuit& original) const noexcept {
     return reordered ? *reordered : original;
   }
-  const Circuit& effective_circuit(const Circuit&) const&& = delete;
-  const Circuit& effective_circuit(const Circuit&&) const& = delete;
 };
 
 }  // namespace compqsim::schedule_cost

@@ -540,6 +540,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     if constexpr (kProfiling) stats.stages++;
   }
 
+  stats.stage_prefetch_stages_started = prefetch.stages_started;
+  stats.stage_prefetch_packets_sent = prefetch.packets_sent;
+  stats.stage_prefetch_packets_received = prefetch.packets_received;
+  stats.stage_prefetch_packets_consumed = prefetch.packets_consumed;
+  stats.stage_prefetch_duplicates_suppressed = prefetch.duplicates_suppressed;
+
   if constexpr (kProfiling) {
     stats.execute_wall_ms = ms_since(t0);
     // 池统计(本地值;口径见 RunStats 字段注释):执行尾采集,驱动级

@@ -193,8 +193,8 @@ TEST_CASE("first-touch planning narrows the last stage of a paired ring",
   CHECK(best.source_indices == base.source_indices);
   CHECK(compqsim::test::circuits_exactly_equal(*base_sel.reordered, *best_sel.reordered));
   TrafficCache prev_cache(*base_sel.reordered), next_cache(*best_sel.reordered);
-  const auto prev = estimate(*base_sel.reordered, base, limits, opts, ranks, prev_cache, true);
-  const auto now = estimate(*best_sel.reordered, best, limits, opts, ranks, next_cache, true);
+  const auto prev = estimate(base, limits, opts, ranks, prev_cache, true);
+  const auto now = estimate(best, limits, opts, ranks, next_cache, true);
   CHECK(now.remote[1] <= prev.remote[1]);
   for (unsigned k : {0u, 1u}) CHECK(now.movement[k] <= prev.movement[k]);
 
@@ -324,8 +324,8 @@ TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
   CHECK(auto_2n.stages.size() > forced_2n.stages.size());
   {
     TrafficCache q_cur(circuit), q_alt(circuit);
-    const auto cur_cost = estimate(circuit, forced_2n, limits_2n, opts, 16, q_cur);
-    const auto alt_cost = estimate(circuit, auto_2n, limits_2n, opts, 16, q_alt);
+    const auto cur_cost = estimate(forced_2n, limits_2n, opts, 16, q_cur);
+    const auto alt_cost = estimate(auto_2n, limits_2n, opts, 16, q_alt);
     CHECK(price(alt_cost) < price(cur_cost));
   }
 
@@ -336,8 +336,8 @@ TEST_CASE("schedule_cost::select single-layer execution-priced narrow search",
   REQUIRE_FALSE(auto_1n.stages.empty());
   {
     TrafficCache q_f1(circuit), q_a1(circuit);
-    const auto f1_cost = estimate(circuit, forced_1n, limits_1n, opts, 16, q_f1);
-    const auto a1_cost = estimate(circuit, auto_1n, limits_1n, opts, 16, q_a1);
+    const auto f1_cost = estimate(forced_1n, limits_1n, opts, 16, q_f1);
+    const auto a1_cost = estimate(auto_1n, limits_1n, opts, 16, q_a1);
     CHECK(price(a1_cost) <= price(f1_cost) + 1e-6);
   }
 
@@ -549,7 +549,7 @@ TEST_CASE("Balanced cuts must earn their extra stage without shifting work to th
   CHECK_FALSE(prefer_balanced(next, 90., base, 100.));
 }
 
-TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild",
+TEST_CASE("TrafficCache checkpoints are reused across plans and rebuilt per circuit",
           "[planner][traffic-cache-lifecycle]") {
   using namespace compqsim::schedule_cost;
   static_assert(!std::is_default_constructible_v<TrafficCache>);
@@ -566,7 +566,7 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
     b1.rx(0.25, static_cast<std::uint32_t>(r % 8));
   }
   const compqsim::Circuit c1 = b1.build();
-  const compqsim::Circuit c2 = c1;  // 独立实例(即使门序列等价也不允许跨实例混用)
+  const compqsim::Circuit c2 = c1;  // 独立实例:须为其新建缓存(缓存绑定构造时的电路)
 
   compqsim::Options opt;
   opt.block_qubits = 4;
@@ -577,8 +577,7 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
 
   // 同一不可变电路的不同切分复用 mask_checkpoints / support_checkpoints。
   TrafficCache cache(c1);
-  CHECK(cache.bound_to(c1));
-  CHECK_FALSE(cache.bound_to(c2));
+  CHECK(&cache.bound_circuit() == &c1);
   const auto masks_a = cache.stage_masks(p_a);
   const auto sup_mid = cache.support_at(c1.ops.size() / 2);
   const std::size_t mask_cps = cache.mask_checkpoints().size();
@@ -594,9 +593,6 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
   CHECK(cache.support_checkpoints().size() == sup_cps);
   CHECK(cache.mask_checkpoints().data() == mask_data);
   CHECK(cache.support_checkpoints().data() == sup_data);
-
-  // 跨电路实例混用必须快速失败(禁止静默 reset 掩盖生命周期错误)。
-  CHECK_THROWS_AS(cache.assert_bound(c2), std::logic_error);
 
   // 对新电路实例重建独立缓存后结果完全一致。
   TrafficCache rebuilt(c2);
@@ -614,11 +610,10 @@ TEST_CASE("TrafficCache lifecycle enforces immutable circuit binding and rebuild
 
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
   const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
-  const auto cost_a = estimate(c1, p_a, limits, opt, 2, cache);
-  const auto cost_b = estimate(c1, p_b, limits, opt, 2, cache);
-  CHECK_THROWS_AS(estimate(c2, p_a, limits, opt, 2, cache), std::logic_error);
-  const auto rebuilt_a = estimate(c2, p_a, limits, opt, 2, rebuilt);
-  const auto rebuilt_b = estimate(c2, p_b, limits, opt, 2, rebuilt);
+  const auto cost_a = estimate(p_a, limits, opt, 2, cache);
+  const auto cost_b = estimate(p_b, limits, opt, 2, cache);
+  const auto rebuilt_a = estimate(p_a, limits, opt, 2, rebuilt);
+  const auto rebuilt_b = estimate(p_b, limits, opt, 2, rebuilt);
   CHECK(price(rebuilt_a) == price(cost_a));
   CHECK(price(rebuilt_b) == price(cost_b));
 #endif
@@ -653,57 +648,3 @@ TEST_CASE("SelectedPlan is move-safe and avoids copying when not reordered",
   CHECK(moved_reordered.reordered->ops.data() == ops_before_move);
 }
 
-namespace {
-template <class SP, class C, class = void>
-struct CanCallEffectiveCircuit : std::false_type {};
-
-template <class SP, class C>
-struct CanCallEffectiveCircuit<
-    SP, C, std::void_t<decltype(std::declval<SP>().effective_circuit(std::declval<C>()))>>
-    : std::true_type {};
-}  // namespace
-
-TEST_CASE("SelectedPlan rejects rvalue receiver or rvalue original circuit at compile time",
-          "[planner][selected-plan][lifetime]") {
-  using compqsim::Circuit;
-  using compqsim::schedule_cost::SelectedPlan;
-  using compqsim::schedule_cost::TrafficCache;
-
-  static_assert(CanCallEffectiveCircuit<const SelectedPlan&, const Circuit&>::value,
-                "lvalue SelectedPlan + lvalue Circuit must compile");
-  static_assert(!CanCallEffectiveCircuit<SelectedPlan&&, const Circuit&>::value,
-                "rvalue SelectedPlan must not return dangling reference");
-  static_assert(!CanCallEffectiveCircuit<const SelectedPlan&&, const Circuit&>::value,
-                "const rvalue SelectedPlan must not return dangling reference");
-  static_assert(!CanCallEffectiveCircuit<const SelectedPlan&, Circuit&&>::value,
-                "rvalue original Circuit must not return dangling reference");
-  static_assert(!CanCallEffectiveCircuit<const SelectedPlan&, const Circuit&&>::value,
-                "const rvalue original Circuit must not return dangling reference");
-
-  static_assert(!std::is_default_constructible_v<TrafficCache>);
-  static_assert(!std::is_copy_constructible_v<TrafficCache>);
-  static_assert(!std::is_move_constructible_v<TrafficCache>);
-  static_assert(!std::is_constructible_v<TrafficCache, Circuit&&>);
-  SUCCEED();
-}
-
-TEST_CASE("TrafficCache detects post-bind Circuit mutation under Contract checks",
-          "[planner][traffic-cache][lifetime]") {
-  compqsim::CircuitBuilder b(4);
-  b.h(0);
-  b.cnot(0, 1);
-  compqsim::Circuit c = b.build();
-
-  compqsim::schedule_cost::TrafficCache cache(c);
-  (void)cache.mask_at(c.ops.size());
-  (void)cache.support_at(c.ops.size());
-
-  c.ops.push_back(c.ops.front());
-  if constexpr (compqsim::kContractChecks) {
-    CHECK_THROWS_AS(cache.mask_at(0), std::logic_error);
-    CHECK_THROWS_AS(cache.support_at(0), std::logic_error);
-    CHECK_THROWS_AS(cache.assert_bound(c), std::logic_error);
-  } else {
-    CHECK(cache.bound_to(c));
-  }
-}

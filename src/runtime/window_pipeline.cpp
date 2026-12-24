@@ -250,8 +250,6 @@ using PrefetchController =
 
 namespace {
 
-thread_local StagePrefetchObserver* g_stage_prefetch_observer = nullptr;
-
 void remove_empty_peers(std::vector<communication::OutboundBlocks>& peers) {
   peers.erase(std::remove_if(peers.begin(), peers.end(),
                              [](const auto& peer) { return peer.blocks.empty(); }),
@@ -279,19 +277,11 @@ communication::ExchangeOperation prefetch_stage(const BlockGroupIterator& it, St
     if (dst == me) return;
     out[dst].blocks.push_back(&block);
     if (!buffer.sent.emplace(id, dst).second) throw_protocol("duplicate early send");
+    ++buffer.packets_sent;
   });
+  ++buffer.stages_started;
   remove_empty_peers(out);
   // Empty senders still participate in the same collective.
-  if (auto* obs = g_stage_prefetch_observer) {
-    obs->stages_started++;
-    obs->started_stage_indices.push_back(run.si);
-    for (const auto& peer : out) {
-      obs->packets_sent += peer.blocks.size();
-      for (const auto* block : peer.blocks) {
-        obs->sent_keys.push_back({run.si, block->id, peer.dst});
-      }
-    }
-  }
   return run.exchange.begin(std::move(out));
 }
 
@@ -313,18 +303,14 @@ WindowInputs collect_window_inputs(
     RunStats& stats) {
   // Rejoin the normal flow before counting arrivals and caching owners.
   if (!held_early.empty()) {
-    auto* const obs = g_stage_prefetch_observer;
-    std::uint64_t consumed = 0;
     for (const auto& transfer : flow.transfers) {
       if (transfer.dst != view.me || transfer.local_synthesis) continue;
       const auto entry = held_early.find(transfer.id);
       if (entry == held_early.end()) continue;
       arrived.push_back(std::move(entry->second));
       held_early.erase(entry);
-      ++consumed;
-      if (obs) obs->consumed_keys.push_back({view.run.si - 1, transfer.id});
+      if (view.run.prefetch) ++view.run.prefetch->packets_consumed;
     }
-    if (obs) obs->packets_consumed += consumed;
   }
   if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
     throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
@@ -465,14 +451,6 @@ void finalize_alias_trial_group(const StageView& view, std::uint64_t local_group
 // ordered publication and source retirement. Each group is re-certified once
 // from its saved incoming balance; an owner packet that is itself an alias
 // is rejected.
-
-void set_stage_prefetch_observer_for_test(StagePrefetchObserver* observer) noexcept {
-  g_stage_prefetch_observer = observer;
-}
-
-StagePrefetchObserver* stage_prefetch_observer_for_test() noexcept {
-  return g_stage_prefetch_observer;
-}
 
 StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunContext& run) {
   const PreparedGateGroup& prep = run.prep;
@@ -632,7 +610,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       // Only suppress the exact (block, destination) already sent. Other
       // alias readers and the normal retirement bookkeeping still apply.
       if (!sent_early.empty()) {
-        auto* const obs = g_stage_prefetch_observer;
         std::uint64_t suppressed = 0;
         for (auto& peer : flow.outbound) {
           auto& blocks = peer.blocks;
@@ -641,12 +618,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
             if (entry == sent_early.end() || entry->second != peer.dst) return false;
             sent_early.erase(entry);
             ++suppressed;
-            if (obs) obs->suppressed_keys.push_back({si - 1, block->id, peer.dst});
             return true;
           };
           blocks.erase(std::remove_if(blocks.begin(), blocks.end(), sent), blocks.end());
         }
-        if (obs) obs->duplicates_suppressed += suppressed;
+        if (run.prefetch) run.prefetch->duplicates_suppressed += suppressed;
         remove_empty_peers(flow.outbound);
       }
       // Both route callbacks are consumed during begin_routed, before the
@@ -827,13 +803,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           trace_path, prepare_next, poll_next, start_exchange, std::move(before_output));
       if (early_op) {
         auto arrived = early_op->complete();
-        auto* const obs = g_stage_prefetch_observer;
-        if (obs) obs->packets_received += arrived.size();
+        run.prefetch->packets_received += arrived.size();
         for (auto& block : arrived) {
           const auto id = block.id;
           if (!run.prefetch->received.emplace(id, std::move(block)).second)
             throw_protocol("duplicate early packet");
-          if (obs) obs->received_keys.push_back({si, id});
         }
         early_op.reset();
       }

@@ -743,7 +743,7 @@ TEST_CASE("footprint pricing must precede registering delivered owner keys",
   CHECK(fp_before_register[1] - fp_after_register[1] >= memory::MemoryManager::round_capacity(100) + kMaxEnvelopeBytes);
 }
 
-TEST_CASE("PrefetchController enforces 5-state transitions and atomic single handoff",
+TEST_CASE("PrefetchController enforces state transitions and atomic single handoff",
           "[window-costs][prefetch-state-machine]") {
   struct FakeExchange {
     bool ready = false;
@@ -768,7 +768,6 @@ TEST_CASE("PrefetchController enforces 5-state transitions and atomic single han
   };
   using Controller =
       compqsim::window_detail::BasicPrefetchController<FakeExchange, FakeInputs, FakeGroup>;
-  using State = Controller::State;
 
   const auto make_window = [] {
     const auto sched = ordinary_stage_schedule(4, 2, ExecutorPolicy::kRoundRobin);
@@ -787,7 +786,7 @@ TEST_CASE("PrefetchController enforces 5-state transitions and atomic single han
     CHECK_THROWS(ctrl.ready_inputs());
 
     ctrl.submit(make_window(), WindowFlow{}, {128}, FakeExchange{false, 0, 0, 10});
-    CHECK(ctrl.state() == State::kExchangeInFlight);
+    CHECK(ctrl.is_in_flight());
     CHECK_FALSE(ctrl.poll_inflight());
     CHECK_THROWS(ctrl.ready_inputs());
 
@@ -809,7 +808,6 @@ TEST_CASE("PrefetchController enforces 5-state transitions and atomic single han
     ctrl.submit(make_window(), WindowFlow{}, {64}, FakeExchange{true, 0, 0, 20});
     CHECK(ctrl.poll_inflight());
     ctrl.complete_receive(collect);
-    CHECK(ctrl.state() == State::kReceived);
     CHECK(ctrl.ready_inputs().value == 21);
     CHECK_FALSE(ctrl.poll_inflight());
 
@@ -897,7 +895,7 @@ TEST_CASE("PrefetchController enforces 5-state transitions and atomic single han
   }
 }
 
-TEST_CASE("PrefetchController enters terminal failed state and releases resources cleanly on exceptions",
+TEST_CASE("PrefetchController returns to idle and releases resources cleanly on exceptions",
           "[window-costs][prefetch-state-machine][fault-injection]") {
   struct Counters {
     int op_live = 0;
@@ -971,7 +969,7 @@ TEST_CASE("PrefetchController enters terminal failed state and releases resource
     return WindowSchedule(sched, 0, 2);
   };
 
-  SECTION("complete() throws: terminal kFailed, single exchange destroy, no re-completion") {
+  SECTION("complete() throws: back to idle, single exchange destroy, no re-completion") {
     Counters c;
     {
       Controller ctrl;
@@ -980,7 +978,7 @@ TEST_CASE("PrefetchController enters terminal failed state and releases resource
       CHECK_THROWS_AS(
           ctrl.complete_receive([&](int v, const WindowFlow&) { return TrackedInputs(&c, v); }),
           std::runtime_error);
-      CHECK(ctrl.is_failed());
+      CHECK(ctrl.is_idle());
       CHECK(c.complete_calls == 1);
       CHECK(c.op_live == 0);
       CHECK(c.op_destroys == 1);
@@ -990,17 +988,19 @@ TEST_CASE("PrefetchController enters terminal failed state and releases resource
       CHECK_THROWS(ctrl.window());
       CHECK_THROWS(ctrl.flow());
       CHECK_THROWS(ctrl.ready_inputs());
-      CHECK_THROWS(ctrl.adopt());
+      CHECK_FALSE(ctrl.adopt().has_value());
       CHECK_THROWS(ctrl.complete_receive(
           [&](int v, const WindowFlow&) { return TrackedInputs(&c, v); }));
-      CHECK_THROWS(ctrl.submit(make_window(), WindowFlow{}, {64}, TrackedExchange(&c, false)));
+      // 失败后控制器是干净的 Idle:可提交新一轮预取(失败交换已销毁)。
+      CHECK_NOTHROW(ctrl.submit(make_window(), WindowFlow{}, {64}, TrackedExchange(&c, false)));
+      CHECK(ctrl.is_in_flight());
       CHECK(c.complete_calls == 1);
     }
     CHECK(c.op_live == 0);
     CHECK(c.inputs_live == 0);
   }
 
-  SECTION("collect() throws: terminal kFailed, exchange completed once and released") {
+  SECTION("collect() throws: back to idle, exchange completed once and released") {
     Counters c;
     {
       Controller ctrl;
@@ -1010,12 +1010,12 @@ TEST_CASE("PrefetchController enters terminal failed state and releases resource
             throw std::runtime_error("injected collect failure");
           }),
           std::runtime_error);
-      CHECK(ctrl.is_failed());
+      CHECK(ctrl.is_idle());
       CHECK(c.complete_calls == 1);
       CHECK(c.op_live == 0);
       CHECK(c.op_destroys == 1);
       CHECK(c.inputs_live == 0);
-      CHECK_THROWS(ctrl.adopt());
+      CHECK_FALSE(ctrl.adopt().has_value());
       CHECK_THROWS(ctrl.ready_inputs());
       CHECK_THROWS(ctrl.complete_receive(
           [&](int v, const WindowFlow&) { return TrackedInputs(&c, v); }));
@@ -1025,7 +1025,7 @@ TEST_CASE("PrefetchController enters terminal failed state and releases resource
     CHECK(c.inputs_live == 0);
   }
 
-  SECTION("prepare_group() throws: terminal kFailed, materialized inputs released cleanly") {
+  SECTION("prepare_group() throws: back to idle, materialized inputs released cleanly") {
     Counters c;
     {
       Controller ctrl;
@@ -1034,12 +1034,12 @@ TEST_CASE("PrefetchController enters terminal failed state and releases resource
       CHECK(c.op_live == 0);
       CHECK(c.inputs_live == 1);
       CHECK_THROWS_AS(ctrl.prepare_group(&c, true), std::runtime_error);
-      CHECK(ctrl.is_failed());
+      CHECK(ctrl.is_idle());
       CHECK(c.inputs_live == 0);
       CHECK(c.inputs_destroys == 1);
       CHECK(c.group_live == 0);
       CHECK(ctrl.prepared_group() == nullptr);
-      CHECK_THROWS(ctrl.adopt());
+      CHECK_FALSE(ctrl.adopt().has_value());
       CHECK_THROWS(ctrl.ready_inputs());
       CHECK_THROWS(ctrl.mark_zero());
       CHECK_THROWS(ctrl.prepare_group(&c, false));

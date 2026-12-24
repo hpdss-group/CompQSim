@@ -123,6 +123,11 @@ constexpr std::uint64_t RunStats::* kLossySummedStats[] = {
     &RunStats::all_zero_directory_frames,
     &RunStats::zero_groups_skipped,
     &RunStats::alias_owner_cache_hits,
+    &RunStats::stage_prefetch_stages_started,
+    &RunStats::stage_prefetch_packets_sent,
+    &RunStats::stage_prefetch_packets_received,
+    &RunStats::stage_prefetch_packets_consumed,
+    &RunStats::stage_prefetch_duplicates_suppressed,
 };
 constexpr std::uint64_t GatePlanHits::* kGatePlanHitFields[] = {
     &GatePlanHits::phase,   &GatePlanHits::permutation, &GatePlanHits::counted,

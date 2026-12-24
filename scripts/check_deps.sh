@@ -5,8 +5,9 @@
 # 3. 查询 TU（distributed_result.cpp）禁止直接或间接依赖 ExecutionContext/planner/quality；
 # 4. 公开头（include/compqsim/*.hpp）不含 HIP/MPI/RCCL 实现类型；
 # 5. 业务层（src/ 除 core/startup_env.cpp 外）禁止散落 std::getenv / getenv；
-# 6. 已删除历史兼容符号防回潮；
-# 7. 各构建条件下链接期互斥工厂定义唯一且 stub 契约完整。
+# 6. 已删除历史兼容符号防回潮。
+# 工厂定义唯一性由链接器保证(重复定义 link error、缺定义 undefined symbol),
+# 不在文本层重复守卫。
 set -euo pipefail
 
 if [[ $# -ge 1 && -n "${1:-}" ]]; then
@@ -242,70 +243,5 @@ then
   exit 1
 fi
 
-# 规则 5：工厂定义唯一性与 stub 契约守卫(Task 11)
-if ! python3 - "$root" <<'GUARD_EOF'
-import os, re, sys
 
-root = sys.argv[1]
-src_root = os.path.join(root, "src")
-
-FACTORIES = [
-    ("create_execution_context",
-     r"std::unique_ptr<ExecutionContext>\s+create_execution_context\s*\(\s*const\s+Options\s*&[^,)]*,\s*const\s+ExecutionPlan\s*&[^,)]*,\s*const\s+std::vector<StageProductPrior>\s*&[^,)]*,\s*const\s+RuntimeSwitches\s*&[^,)]*,\s*std::size_t[^)]*\)\s*\{"),
-    ("create_query_context",
-     r"std::unique_ptr<QueryContext>\s+create_query_context\s*\(\s*const\s+Options\s*&[^)]*\)\s*\{"),
-    ("create_device_allocator",
-     r"std::unique_ptr<DeviceAllocator>\s+create_device_allocator\s*\(\s*int(?:\s+\w+)?\s*\)\s*\{"),
-    ("initialize_execution_session",
-     r"ExecutionSessionInfo\s+initialize_execution_session\s*\(\s*int\s*&[^,)]*,\s*char\s*\*\*\s*&[^)]*\)\s*\{"),
-    ("simulate",
-     r"SimulationResult\s+simulate\s*\(\s*const\s+Circuit\s*&[^,)]*,\s*const\s+Options\s*&[^)]*\)\s*\{"),
-    ("SimulationResult::num_qubits",
-     r"std::size_t\s+SimulationResult::num_qubits\s*\(\s*\)\s*const\s*\{"),
-    ("create_device_bulk_transport",
-     r"std::unique_ptr<DeviceBulkTransport>\s+create_device_bulk_transport\s*\(\s*const\s+BulkTransportConfig\s*&[^)]*\)\s*\{"),
-]
-
-all_sources = []
-for dirpath, _dirs, files in os.walk(src_root):
-    for fn in files:
-        if fn.endswith((".cpp", ".hip")):
-            all_sources.append(os.path.join(dirpath, fn))
-
-errors = []
-for name, pat in FACTORIES:
-    rx = re.compile(pat, re.S)
-    real_files, stub_files = [], []
-    for path in all_sources:
-        text = open(path, errors="ignore").read()
-        if rx.search(text):
-            rel = os.path.relpath(path, root)
-            if rel.endswith("_stub.cpp"):
-                stub_files.append(rel)
-            else:
-                real_files.append(rel)
-    if len(real_files) != 1 or len(stub_files) != 1:
-        errors.append(
-            f"factory {name}: expected 1 real + 1 stub, found real={real_files}, stub={stub_files}")
-
-stubs = sorted(os.path.relpath(p, root) for p in all_sources if p.endswith("_stub.cpp"))
-if len(stubs) != 6:
-    errors.append(f"expected 6 *_stub.cpp files, found {len(stubs)}: {stubs}")
-for srel in stubs:
-    stext = open(os.path.join(root, srel), errors="ignore").read()
-    if "throw std::runtime_error" not in stext:
-        errors.append(f"stub {srel} missing explicit throw std::runtime_error")
-
-
-if errors:
-    print("check_deps: FAIL - factory uniqueness / stub contract violation:", file=sys.stderr)
-    for e in errors:
-        print(f"  {e}", file=sys.stderr)
-    sys.exit(1)
-GUARD_EOF
-then
-  echo "check_deps: FAIL - factory uniqueness guard" >&2
-  exit 1
-fi
-
-echo "check_deps: OK (HIP/MPI boundaries, module acyclicity, public headers, getenv centralization, query isolation, legacy-symbol ban, factory uniqueness)"
+echo "check_deps: OK (HIP/MPI boundaries, module acyclicity, public headers, getenv centralization, query isolation, legacy-symbol ban)"

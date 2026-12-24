@@ -1,32 +1,28 @@
 // 窗口预取控制器状态机(内部头文件,不进公开 API):
-// 封装下一窗口在途交换、已物化输入与预准备组的所有权,锁定 5 正常态 +
-// 终止失败态(kFailed)及单步原子交接,禁止外部直接改写状态字段或通过空值兜底掩盖非法状态。
+// 用 std::variant 持有状态,每个备选只携带该态合法的数据,非法组合无法构造。
+// 状态转移:
+//   Idle -> InFlight (submit) -> Received (complete_receive)
+//        -> Zero (mark_zero) | GroupPrepared (prepare_group)
+// 任一非空闲态经 adopt() 一次交接全部所有权并复位回 Idle。每步先把当前态
+// 移出到局部变量并复位为 Idle 再执行可能抛异常的步骤,异常传播时控制器
+// 保持干净的 Idle(生产路径不捕获,异常直接展开析构本对象)。
 #pragma once
 
 #include <optional>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include "build_config.hpp"
 #include "core/errors.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 
 namespace compqsim::window_detail {
 
-// 状态转移:
-//   kIdle -> kExchangeInFlight (submit)
-//         -> kReceived         (complete_receive)
-//         -> kZero             (mark_zero)
-//         |  kGroupPrepared    (prepare_group)
-// 四个正常非空闲态均通过 adopt() 一次原子移交给当前窗口并复位回 kIdle。
-// submit / complete_receive / prepare_group 内部抛出异常时立即释放持有资源并进入
-// 终止态 kFailed,防止破坏不变量或重复完成已提交的通信交换。
 template <class ExchangeOp, class InputsT, class GroupOp>
 class BasicPrefetchController {
  public:
-  enum class State { kIdle, kExchangeInFlight, kReceived, kZero, kGroupPrepared, kFailed };
-
   struct AdoptedWindow {
     WindowSchedule window;
     WindowFlow flow;
@@ -37,209 +33,141 @@ class BasicPrefetchController {
     bool prefetched_zero = false;
   };
 
-  State state() const noexcept { return state_; }
-  bool is_idle() const noexcept { return state_ == State::kIdle; }
-  bool is_in_flight() const noexcept { return state_ == State::kExchangeInFlight; }
-  bool is_zero() const noexcept { return state_ == State::kZero; }
-  bool is_group_prepared() const noexcept { return state_ == State::kGroupPrepared; }
-  bool is_failed() const noexcept { return state_ == State::kFailed; }
-
-  const WindowSchedule& window() const {
-    if (state_ == State::kIdle || state_ == State::kFailed)
-      throw_protocol("prefetch window accessed while idle or failed");
-    return window_;
+  bool is_idle() const noexcept { return std::holds_alternative<Idle>(state_); }
+  bool is_in_flight() const noexcept { return std::holds_alternative<InFlight>(state_); }
+  bool is_zero() const noexcept { return std::holds_alternative<Zero>(state_); }
+  bool is_group_prepared() const noexcept {
+    return std::holds_alternative<GroupPrepared>(state_);
   }
 
-  const WindowFlow& flow() const {
-    if (state_ == State::kIdle || state_ == State::kFailed)
-      throw_protocol("prefetch flow accessed while idle or failed");
-    return flow_;
-  }
+  const WindowSchedule& window() const { return base().window; }
+  const WindowFlow& flow() const { return base().flow; }
 
   const InputsT& ready_inputs() const {
-    if (state_ == State::kIdle || state_ == State::kExchangeInFlight || state_ == State::kFailed)
-      throw_protocol("prefetch ready inputs accessed before receive");
-    if (!ready_inputs_)
-      throw_protocol("prefetch ready state missing materialized inputs");
-    return *ready_inputs_;
+    if (const auto* p = std::get_if<Received>(&state_)) return p->inputs;
+    if (const auto* p = std::get_if<Zero>(&state_)) return p->inputs;
+    if (const auto* p = std::get_if<GroupPrepared>(&state_)) return p->inputs;
+    throw_protocol("prefetch ready inputs accessed before receive");
   }
 
   GroupOp* prepared_group() noexcept {
-    if (state_ != State::kGroupPrepared) return nullptr;
-    return ready_group_ ? &*ready_group_ : nullptr;
+    auto* p = std::get_if<GroupPrepared>(&state_);
+    return p ? &p->group : nullptr;
   }
 
-  // kIdle -> kExchangeInFlight: 每个预取交换只允许提交一次。
+  // Idle -> InFlight:每个预取交换只允许提交一次。
   void submit(WindowSchedule window, WindowFlow flow,
               std::vector<std::uint64_t> footprints, ExchangeOp op) {
-    if (state_ != State::kIdle)
-      throw_protocol("prefetch submit while previous prefetch is not idle");
-    assert_invariants();
-    try {
-      window_ = std::move(window);
-      flow_ = std::move(flow);
-      footprints_ = std::move(footprints);
-      op_.emplace(std::move(op));
-    } catch (...) {
-      enter_failed();
-      throw;
-    }
-    state_ = State::kExchangeInFlight;
-    assert_invariants();
+    if (!is_idle()) throw_protocol("prefetch submit while previous prefetch is not idle");
+    state_.template emplace<InFlight>(InFlight{Base{std::move(window), std::move(flow),
+                                            std::move(footprints)},
+                                       std::move(op)});
   }
 
-  // 有界推测轮询:仅在 kExchangeInFlight 推进一次,不阻塞他 rank。
+  // 有界推测轮询:仅在 InFlight 推进一次,不阻塞他 rank。
   bool poll_inflight() {
-    if (state_ != State::kExchangeInFlight) return false;
-    if (!op_) throw_protocol("prefetch in-flight state missing exchange");
-    return op_->poll();
+    auto* p = std::get_if<InFlight>(&state_);
+    return p && p->op.poll();
   }
 
-  // kExchangeInFlight -> kReceived: 完成交换并立即释放 op_ 所有权。
-  // 任一步骤抛异常均进入终止态 kFailed,不恢复已提交的交换。
+  // InFlight -> Received:先移出在途态并复位,complete/collect 抛异常时
+  // 控制器已是干净的 Idle 且在途操作随局部变量销毁。
   template <class CollectFn>
   void complete_receive(CollectFn&& collect) {
-    if (state_ != State::kExchangeInFlight)
-      throw_protocol("prefetch receive requires in-flight exchange");
-    if (!op_) throw_protocol("prefetch in-flight state missing exchange");
-    assert_invariants();
-    ExchangeOp local_op = std::move(*op_);
-    op_.reset();
-    try {
-      ready_inputs_.emplace(std::forward<CollectFn>(collect)(local_op.complete(), flow_));
-    } catch (...) {
-      enter_failed();
-      throw;
-    }
-    state_ = State::kReceived;
-    assert_invariants();
+    if (!is_in_flight()) throw_protocol("prefetch receive requires in-flight exchange");
+    auto cur = std::move(std::get<InFlight>(state_));
+    state_.template emplace<Idle>();
+    auto inputs = collect(cur.op.complete(), cur.base.flow);
+    state_.template emplace<Received>(Received{std::move(cur.base), std::move(inputs)});
   }
 
-  // kReceived -> kZero
+  // Received -> Zero
   void mark_zero() {
-    if (state_ != State::kReceived)
+    if (!std::holds_alternative<Received>(state_))
       throw_protocol("prefetch mark_zero requires received state");
-    assert_invariants();
-    state_ = State::kZero;
-    assert_invariants();
+    auto cur = std::move(std::get<Received>(state_));
+    state_.template emplace<Zero>(Zero{std::move(cur.base), std::move(cur.inputs)});
   }
 
-  // kReceived -> kGroupPrepared
-  // 构造失败时立即释放已物化输入并进入终止态 kFailed。
+  // Received -> GroupPrepared。构造失败时控制器是干净的 Idle,已物化输入
+  // 随局部变量销毁。
   template <class... Args>
   GroupOp& prepare_group(Args&&... args) {
-    if (state_ != State::kReceived)
+    if (!std::holds_alternative<Received>(state_))
       throw_protocol("prefetch prepare_group requires received state");
-    assert_invariants();
-    try {
-      ready_group_.emplace(std::forward<Args>(args)...);
-    } catch (...) {
-      enter_failed();
-      throw;
-    }
-    state_ = State::kGroupPrepared;
-    assert_invariants();
-    return *ready_group_;
+    auto cur = std::move(std::get<Received>(state_));
+    state_.template emplace<Idle>();
+    GroupOp group(std::forward<Args>(args)...);
+    state_.template emplace<GroupPrepared>(GroupPrepared{std::move(cur.base),
+                                                 std::move(cur.inputs), std::move(group)});
+    return std::get<GroupPrepared>(state_).group;
   }
 
-  // 原子单步交接:kExchangeInFlight / kReceived / kZero / kGroupPrepared -> kIdle。
-  // 空闲态返回 std::nullopt,终止失败态抛协议异常,保证每个预取输入至多被接管一次。
+  // 单步交接:任一非空闲态 -> Idle;空闲态返回 std::nullopt。先整体移交
+  // 给 AdoptedWindow 再复位,保证每个预取输入至多被接管一次。
   std::optional<AdoptedWindow> adopt() {
-    assert_invariants();
-    if (state_ == State::kFailed)
-      throw_protocol("prefetch adopt called after terminal failure");
-    if (state_ == State::kIdle) return std::nullopt;
-
+    if (is_idle()) return std::nullopt;
     AdoptedWindow out;
-    out.window = window_;
-    out.flow = std::move(flow_);
-    out.footprints = std::move(footprints_);
-    footprints_.clear();
-
-    switch (state_) {
-      case State::kExchangeInFlight:
-        if (!op_) throw_protocol("prefetch submitted without in-flight exchange");
-        out.in_flight_op.emplace(std::move(*op_));
-        op_.reset();
-        break;
-      case State::kReceived:
-        if (!ready_inputs_)
-          throw_protocol("prefetch received state without materialized inputs");
-        out.ready_inputs.emplace(std::move(*ready_inputs_));
-        ready_inputs_.reset();
-        break;
-      case State::kZero:
-        if (!ready_inputs_)
-          throw_protocol("prefetch zero state without materialized inputs");
-        out.ready_inputs.emplace(std::move(*ready_inputs_));
-        ready_inputs_.reset();
-        out.prefetched_zero = true;
-        break;
-      case State::kGroupPrepared:
-        if (!ready_inputs_)
-          throw_protocol("prefetch prepared state without materialized inputs");
-        if (!ready_group_)
-          throw_protocol("prefetch prepared state without group operation");
-        out.ready_inputs.emplace(std::move(*ready_inputs_));
-        out.ready_group.emplace(std::move(*ready_group_));
-        ready_group_.reset();
-        ready_inputs_.reset();
-        break;
-      case State::kIdle:
-      case State::kFailed:
-        break;
-    }
-
-    window_ = WindowSchedule{};
-    flow_ = WindowFlow{};
-    state_ = State::kIdle;
-    assert_invariants();
+    std::visit(
+        [&](auto&& st) {
+          using T = std::decay_t<decltype(st)>;
+          if constexpr (!std::is_same_v<T, Idle>) {
+            out.window = std::move(st.base.window);
+            out.flow = std::move(st.base.flow);
+            out.footprints = std::move(st.base.footprints);
+            if constexpr (std::is_same_v<T, InFlight>) {
+              out.in_flight_op.emplace(std::move(st.op));
+            } else if constexpr (std::is_same_v<T, Received>) {
+              out.ready_inputs.emplace(std::move(st.inputs));
+            } else if constexpr (std::is_same_v<T, Zero>) {
+              out.ready_inputs.emplace(std::move(st.inputs));
+              out.prefetched_zero = true;
+            } else if constexpr (std::is_same_v<T, GroupPrepared>) {
+              out.ready_inputs.emplace(std::move(st.inputs));
+              out.ready_group.emplace(std::move(st.group));
+            }
+          }
+        },
+        state_);
+    state_.template emplace<Idle>();
     return out;
   }
 
  private:
-  void enter_failed() noexcept {
-    ready_group_.reset();
-    ready_inputs_.reset();
-    op_.reset();
-    footprints_.clear();
-    window_ = WindowSchedule{};
-    flow_ = WindowFlow{};
-    state_ = State::kFailed;
+  struct Base {
+    WindowSchedule window;
+    WindowFlow flow;
+    std::vector<std::uint64_t> footprints;
+  };
+  struct Idle {};
+  struct InFlight {
+    Base base;
+    ExchangeOp op;
+  };
+  struct Received {
+    Base base;
+    InputsT inputs;
+  };
+  struct Zero {
+    Base base;
+    InputsT inputs;
+  };
+  struct GroupPrepared {
+    Base base;
+    InputsT inputs;
+    GroupOp group;
+  };
+  using StateVariant = std::variant<Idle, InFlight, Received, Zero, GroupPrepared>;
+
+  const Base& base() const {
+    if (const auto* p = std::get_if<InFlight>(&state_)) return p->base;
+    if (const auto* p = std::get_if<Received>(&state_)) return p->base;
+    if (const auto* p = std::get_if<Zero>(&state_)) return p->base;
+    if (const auto* p = std::get_if<GroupPrepared>(&state_)) return p->base;
+    throw_protocol("prefetch state accessed while idle");
   }
 
-  void assert_invariants() const {
-    if constexpr (kContractChecks) {
-      switch (state_) {
-        case State::kIdle:
-        case State::kFailed:
-          if (op_ || ready_inputs_ || ready_group_ || !footprints_.empty())
-            throw_protocol("prefetch idle/failed state holds stale resources");
-          break;
-        case State::kExchangeInFlight:
-          if (!op_ || ready_inputs_ || ready_group_)
-            throw_protocol("prefetch in-flight state resource invariant violated");
-          break;
-        case State::kReceived:
-        case State::kZero:
-          if (op_ || !ready_inputs_ || ready_group_)
-            throw_protocol("prefetch received/zero state resource invariant violated");
-          break;
-        case State::kGroupPrepared:
-          if (op_ || !ready_inputs_ || !ready_group_)
-            throw_protocol("prefetch prepared state resource invariant violated");
-          break;
-      }
-    }
-  }
-
-  State state_ = State::kIdle;
-  WindowSchedule window_;
-  WindowFlow flow_;
-  std::vector<std::uint64_t> footprints_;
-  std::optional<ExchangeOp> op_;
-  std::optional<InputsT> ready_inputs_;
-  std::optional<GroupOp> ready_group_;
+  StateVariant state_;
 };
 
 }  // namespace compqsim::window_detail

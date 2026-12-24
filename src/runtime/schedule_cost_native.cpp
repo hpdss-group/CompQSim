@@ -19,12 +19,10 @@ namespace compqsim::schedule_cost {
 
 enum class Quote { Search, Execution, FinalHandoff };
 
-static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+static Cost evaluate(const ExecutionPlan& p, const NativePlanLimits& limits,
                      const Options& options, unsigned ranks, TrafficCache& quotes, Quote use,
                      std::vector<PlacementLoad>* placement = nullptr) {
-
-  quotes.assert_bound(circuit);
-  quotes.assert_bound(circuit);
+  const Circuit& circuit = quotes.bound_circuit();
   const auto masks = quotes.stage_masks(p);
   // Single decision source: the plan's stage_decisions. Cost probes inside
   // plan() carry transient stage cuts without decisions; derive those once
@@ -157,10 +155,9 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
     reuse.observe(active, consecutive, batches);
-    const auto quote =
-        quotes.quotes().try_emplace(TrafficKey{s.first_op, s.last_op, inner, prior & outer}, 0.);
-    if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / kTrafficScale;
-    const double passes = quote.first->second;
+    const double passes = quotes.traffic_for(
+        TrafficKey{s.first_op, s.last_op, inner, prior & outer},
+        [&] { return native_stage_traffic(s, p.layout, prior) / kTrafficScale; });
     prior |= inner;
 
     // Exact persistence visits every block, including zeros.
@@ -259,9 +256,9 @@ static Cost evaluate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   return best;
 }
 
-Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
+Cost estimate(const ExecutionPlan& p, const NativePlanLimits& limits,
               const Options& options, unsigned ranks, TrafficCache& quotes, bool execution_price) {
-  return evaluate(circuit, p, limits, options, ranks, quotes,
+  return evaluate(p, limits, options, ranks, quotes,
                   execution_price ? Quote::Execution : Quote::Search);
 }
 
@@ -270,7 +267,7 @@ double refine_candidate(const Circuit& circuit, ExecutionPlan& p, const NativePl
   std::vector<PlacementLoad> loads;
   loads.reserve(p.stages.size());
   TrafficCache quotes(circuit);
-  const auto before = evaluate(circuit, p, limits, options, ranks, quotes, Quote::Execution, &loads);
+  const auto before = evaluate(p, limits, options, ranks, quotes, Quote::Execution, &loads);
   if (!std::isfinite(price(before)) || loads.size() != p.stages.size()) return price(before);
   auto proposed = placement_path(p, loads, limits);
   const auto original_score = refine_windows(p, loads, limits, before);
@@ -279,7 +276,7 @@ double refine_candidate(const Circuit& circuit, ExecutionPlan& p, const NativePl
   for (std::size_t i = 0; i < proposed.size(); ++i)
     p.stage_decisions[i].schedule = std::move(proposed[i]);
   loads.clear();
-  const auto after = evaluate(circuit, p, limits, options, ranks, quotes, Quote::Execution, &loads);
+  const auto after = evaluate(p, limits, options, ranks, quotes, Quote::Execution, &loads);
   const auto score = refine_windows(p, loads, limits, after);
   const bool cheaper = price(after) < .98 * price(before) ||
                        (score < .98 * original_score && price(after) <= price(before));
@@ -297,14 +294,13 @@ bool pipeline_fits_handoffs(const Circuit& circuit, const ExecutionPlan& plan,
                             const NativePlanLimits& limits, const Options& options,
                             unsigned ranks) {
   TrafficCache quotes(circuit);
-  return evaluate(circuit, plan, limits, options, ranks, quotes,
+  return evaluate(plan, limits, options, ranks, quotes,
                   Quote::FinalHandoff).execution_workspace() == WorkspaceMode::kPipeline;
 }
 
-ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& base,
+ExecutionPlan select_alias_mode(const ExecutionPlan& base,
                                        const NativePlanLimits& limits, const Options& options,
                                        unsigned ranks, TrafficCache& quotes) {
-  quotes.assert_bound(circuit);
   if (base.stages.empty()) return base;
   const bool lossy = options.codec == "native" && options.fidelity_error_budget > 0.0;
   const auto select_off = [&] {
@@ -316,7 +312,6 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
     return off;
   };
   if (!lossy) return select_off();
-  quotes.assert_bound(circuit);
   const auto masks = quotes.stage_masks(base);
   const AliasMode modes[] = {AliasMode::kOff, AliasMode::kWithinGroupOnly, AliasMode::kFull};
   bool have = false;
@@ -335,7 +330,7 @@ ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& bas
         limits.topology);
     // Compare alias layouts on the banks they can actually use. The
     // placement and owner storage can differ even with the same cuts.
-    const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
+    const auto cost = estimate(trial, limits, options, ranks, quotes, true);
     if (!std::isfinite(price(cost))) continue;
     if (have && price(cost) >= price(best_cost)) {
       if (mode != AliasMode::kFull || !limits.topology || !limits.topology->multi_node() ||
@@ -363,7 +358,7 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
   const auto score = [&](const ExecutionPlan& p) {
     return p.stages.empty()
                ? 0.
-               : price(estimate(circuit, p, limits, options, ranks, quotes));
+               : price(estimate(p, limits, options, ranks, quotes));
   };
   const auto ceiling = limits.group_cap();
   const auto resolved_b = resolve_plan_config(options, circuit.num_qubits).block_qubits;
@@ -393,8 +388,8 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
       if (best.stages.empty()) best = std::move(cand);
       continue;
     }
-    cand = select_alias_mode(circuit, cand, limits, options, ranks, quotes);
-    const auto cost = estimate(circuit, cand, limits, options, ranks, quotes);
+    cand = select_alias_mode(cand, limits, options, ranks, quotes);
+    const auto cost = estimate(cand, limits, options, ranks, quotes);
     const double value = price(cost);
     if (best.stages.empty() || value < best_price) {
       best_price = value;
@@ -410,8 +405,8 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
          cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
       auto trial = plan(circuit, options, ranks, {}, cap, limits.topology);
       if (trial.config.group_qubits < cap) break;  // rank parallelism limit
-      trial = select_alias_mode(circuit, trial, limits, options, ranks, quotes);
-      const auto cost = estimate(circuit, trial, limits, options, ranks, quotes, true);
+      trial = select_alias_mode(trial, limits, options, ranks, quotes);
+      const auto cost = estimate(trial, limits, options, ranks, quotes, true);
       const double value = wide_price(cost, baseline);
       if (value < best_price) {
         best_price = value;
@@ -448,8 +443,8 @@ void consider_wide_blocks(const Circuit& active, const Options& options, int ran
   if (scratch_units(trial) > scratch_units(best)) return;
 
   TrafficCache current_cache(active), trial_cache(active);
-  const auto before = estimate(active, best, limits, options, ranks, current_cache, true);
-  const auto after = estimate(active, trial, wide, probe, ranks, trial_cache, true);
+  const auto before = estimate(best, limits, options, ranks, current_cache, true);
+  const auto after = estimate(trial, wide, probe, ranks, trial_cache, true);
   if (!std::isfinite(price(before)) || !std::isfinite(price(after)) ||
       !(price_with_scratch(after, trial) <= price_with_scratch(before, best)) ||
       !safe_block_cost(after, before)) return;
@@ -473,7 +468,7 @@ TouchScore touch_score(const Circuit& circuit, const ExecutionPlan& p,
   TouchScore result;
   TrafficCache cache(circuit);
   std::vector<PlacementLoad> loads;
-  result.cost = evaluate(circuit, p, limits, options, ranks, cache, Quote::Execution, &loads);
+  result.cost = evaluate(p, limits, options, ranks, cache, Quote::Execution, &loads);
   result.score = price_with_scratch(result.cost, p);
   result.boundary.resize(p.stages.size());
   if (!std::isfinite(result.score) || loads.size() != p.stages.size()) return result;
@@ -537,7 +532,7 @@ void consider_first_touch(const Circuit& circuit, const Options& options, int ra
   if (!can_search_pairs(options, ranks, limits, best) || n > 32 ||
       best.stage_decisions.size() != n || !has_pair_trial(best))
     return;
-  const auto& current = replacement ? *replacement : circuit;
+  const auto& current = target.effective_circuit(circuit);
   const auto b = best.layout.block_qubits;
   const auto peak = workspace_shape(best).qubits;
   const auto original = touch_score(current, best, limits, options, ranks);

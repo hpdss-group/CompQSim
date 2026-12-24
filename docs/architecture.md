@@ -88,7 +88,7 @@ S3 的启用条件、输入生命周期和上游合并记录见 [S3 流水说明
   - `memory` 禁止依赖 `backend`、`runtime`、`frontend`、`planner`、`state`、`communication`；
   - `communication` 禁止依赖 `backend`、`planner`、`frontend`、`state`、`runtime`、`memory`（载荷操作经 `PayloadTransferPort` 由 `runtime` 适配器注入）；
   - `backend` 禁止依赖 `runtime`、`communication`。
-- **链接期工厂唯一性**：HIP=OFF 时 stub 编入 `compqsim`，ON 时唯一实现在 `compqsim_hip`；`COMPQSIM_WITH_MPI=OFF` 时由 core 内 stub 编译期互斥提供（明确报错，不伪造结果）。
+- **链接期工厂唯一性**：由 `CMakeLists.txt` 能力矩阵集中选择（HIP=OFF 时 stub 编入 `compqsim`，ON 时唯一实现在 `compqsim_hip`；`COMPQSIM_WITH_MPI=OFF` 时由 core 内 stub 编译期互斥提供，明确报错不伪造结果）；重复/缺失定义由链接器报错，不在文本层重复守卫。
 - **旧符号禁止守卫**：已删除的旧 IPC/打包/交换符号在源码中保持零命中。
 
 ## 数值验收分级

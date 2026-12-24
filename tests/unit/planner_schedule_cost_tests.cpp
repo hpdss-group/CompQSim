@@ -192,8 +192,8 @@ TEST_CASE("Repacking at the rank limit restores orbit pairs after a layer rewrit
     }
     CHECK(paired > 0);
     TrafficCache base(*rewritten), trial(*replacement);
-    const auto prev = estimate(*rewritten, before, limits, o, ranks, base, true);
-    const auto next = estimate(*replacement, after, limits, o, ranks, trial, true);
+    const auto prev = estimate(before, limits, o, ranks, base, true);
+    const auto next = estimate(after, limits, o, ranks, trial, true);
     CHECK(next.remote[0] + 1. <= prev.remote[0]);
     CHECK(next.remote[1] <= prev.remote[1]);
   }
@@ -307,7 +307,7 @@ TEST_CASE("Tight scratch and exact persistence use one shared scheduling decisio
   const auto p = plan(circuit, o, 1);
   compqsim::schedule_cost::TrafficCache quotes(circuit);
   const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
-  const auto cost = compqsim::schedule_cost::estimate(circuit, p, {bank, 0}, o, 1, quotes);
+  const auto cost = compqsim::schedule_cost::estimate(p, {bank, 0}, o, 1, quotes);
   CHECK(cost.workspace == compqsim::WorkspaceMode::kSingle);
   // The only two nonzero amplitudes do not exempt any block from Raw persistence.
   CHECK(cost.movement[0] == 8.);
@@ -359,7 +359,7 @@ TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active g
     const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
     compqsim::schedule_cost::TrafficCache quotes(circuit);
     const auto estimate = [&](std::uint64_t room) {
-      return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes);
+      return compqsim::schedule_cost::estimate(p, {room, 0}, options, ranks, quotes);
     };
     CHECK_FALSE(std::isfinite(estimate(bank - 1).work));
     CHECK(std::isfinite(estimate(bank).work));

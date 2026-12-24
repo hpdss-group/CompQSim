@@ -102,9 +102,9 @@ inline SelectedPlan select_native_layout(const Circuit& circuit, const Options& 
   if (!automatic_layout(options) || best.stages.empty()) return selected;
   TrafficCache circuit_cache(circuit);
   const auto quote = [&](const Circuit& c, const ExecutionPlan& p) {
-    if (&c == &circuit) return estimate(c, p, limits, options, ranks, circuit_cache, true);
+    if (&c == &circuit) return estimate(p, limits, options, ranks, circuit_cache, true);
     TrafficCache alt_cache(c);
-    return estimate(c, p, limits, options, ranks, alt_cache, true);
+    return estimate(p, limits, options, ranks, alt_cache, true);
   };
   // A full state may fit and still lose to streaming: peak scratch is
   // released once per simulation, regardless of how few passes use it.
@@ -169,8 +169,8 @@ inline std::optional<PricedPlan> price_order(const Circuit& circuit, const Optio
                                              unsigned width, const std::vector<std::size_t>& ends) {
   auto trial = plan(circuit, options, ranks, {}, width, limits.topology, ends);
   TrafficCache cache(circuit);
-  trial = select_alias_mode(circuit, trial, limits, options, ranks, cache);
-  const auto cost = estimate(circuit, trial, limits, options, ranks, cache, true);
+  trial = select_alias_mode(trial, limits, options, ranks, cache);
+  const auto cost = estimate(trial, limits, options, ranks, cache, true);
   if (!std::isfinite(price(cost))) return std::nullopt;
   trial.config.workspace = cost.execution_workspace();
   trial.config.codec_batch_cap = cost.codec_batch_cap;
@@ -203,9 +203,9 @@ inline void consider_layers(const Circuit& circuit, const Options& options, int 
   };
   std::vector<Candidate> finalists;
   const bool detail = ranks > 1 && schedule_cost::detail::is_power_of_two_u32(ranks);
-  const auto& original = replacement ? *replacement : circuit;
+  const auto& original = selected.effective_circuit(circuit);
   TrafficCache base_quotes(original);
-  const auto baseline_cost = estimate(original, best, limits, options, ranks, base_quotes, true);
+  const auto baseline_cost = estimate(best, limits, options, ranks, base_quotes, true);
   const double baseline = price_with_scratch(baseline_cost, best);
   const std::size_t capacity = detail ? 3 : 1;
   const auto consider = [&](LayeredOrder& order, unsigned width, bool coarse = false) {
@@ -348,7 +348,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   const unsigned peak = workspace_shape(best).qubits;
   const unsigned b = best.layout.block_qubits;
   if (peak <= b + 1 || peak + detail::ceil_log2_u32(ranks) != circuit.num_qubits) return;
-  const auto& current = replacement ? *replacement : circuit;
+  const auto& current = selected.effective_circuit(circuit);
   TrafficCache quotes(current);
   const auto masks = quotes.stage_masks(best);
   bool blocked = false;
@@ -364,7 +364,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   // The bound is exclusive. Permit at most one additional stage.
   auto order = pack_ready(circuit, b, peak - 1, best.stages.size() + 2, {});
   if (!order) return;
-  const auto prev = estimate(current, best, limits, options, ranks, quotes, true);
+  const auto prev = estimate(best, limits, options, ranks, quotes, true);
   if (!std::isfinite(price(prev)) || prev.remote[0] <= 1.) return;
   auto& c = order->circuit;
   auto trial = plan(c, options, ranks, {}, peak - 1, limits.topology, order->ends);
@@ -376,7 +376,7 @@ inline void consider_pairable_width(const Circuit& circuit, const Options& optio
   // Reordering can invalidate a symmetry. An actual cross-group pair
   // must be available in the rebuilt schedule, with all ranks covered.
   if (!has_pair_trial(trial)) return;
-  const auto next = estimate(c, trial, limits, options, ranks, cache, true);
+  const auto next = estimate(trial, limits, options, ranks, cache, true);
   // Require a meaningful saving (at least one transfer unit per rank)
   // without increasing spill or the remote cost if compression disappoints.
   if (!std::isfinite(price(next)) || next.remote[0] + 1. > prev.remote[0] ||
@@ -433,11 +433,11 @@ inline void consider_balanced_cut(const Circuit& circuit, const Options& options
   const auto b = best.layout.block_qubits;
   const unsigned width = balanced_width(circuit.num_qubits, b);
   if (width + 1 >= workspace_shape(best).qubits) return;
-  const auto& current = replacement ? *replacement : circuit;
+  const auto& current = selected.effective_circuit(circuit);
   if (16. * active_state_passes(current, best) <= best.stages.size()) return;
 
   TrafficCache cache(current);
-  const auto base = estimate(current, best, limits, options, ranks, cache, true);
+  const auto base = estimate(best, limits, options, ranks, cache, true);
   const double baseline = price_with_scratch(base, best);
   double minimum = baseline;
   for (const auto& sets : layer_candidates(circuit, b, width, detail::ceil_log2_u32(ranks))) {
@@ -454,7 +454,7 @@ inline void consider_balanced_cut(const Circuit& circuit, const Options& options
     if (ranks > 1) {
       if (!std::isfinite(refine_candidate(c, p, limits, options, ranks))) continue;
       TrafficCache quotes(c);
-      next = estimate(c, p, limits, options, ranks, quotes, true);
+      next = estimate(p, limits, options, ranks, quotes, true);
     }
     const auto value = price_with_scratch(next, p);
     if (value >= minimum || !prefer_balanced(next, value, base, baseline)) continue;

@@ -411,7 +411,7 @@ bool MemoryManager::tier2_eligible(const Slot& slot, std::uint64_t capacity,
                                    std::uint64_t upper1, int device_id) noexcept {
   // 严格保持二级借用槽位侧全部条件:代际有效、设备匹配、容量满足、非退场/无读租约、
   // 排除一级槽、所在页仍有租约成员(不可整页回收的已入账空间);第 7 项预算条件由
-  // tier2_budget_allows / room_now() < capacity 在调用点判定。
+  // tier2_budget_allows 在调用点判定。
   if (!slot.generation || slot.read_leases != 0 || slot.retiring ||
       slot.capacity < capacity || (device_id >= 0 && slot.device_id != device_id)) {
     return false;
@@ -1052,7 +1052,11 @@ std::uint64_t MemoryManager::device_admissible_blocks(
       ++reused;
       continue;
     }
-    if (room_now() >= capacity) {
+    // 二级准入与单块路径共用 tier2_budget_allows:以 room_now() 为唯一
+    // 余量构造模拟快照(占用项为 0;不超预算前缀已由开头判定保证)。
+    DeviceUsage simulated;
+    simulated.budget_bytes = room_now();
+    if (!tier2_budget_allows(simulated, capacity)) {
       new_bytes += capacity;
       ++reused;
       continue;

@@ -184,6 +184,14 @@ struct RunStats {
   std::uint64_t cross_node_directory_bytes = 0;
   std::uint64_t transfer_directory_frames = 0;
   std::uint64_t zero_groups_skipped = 0;
+  // 跨阶段预取计数(本 rank 累计,lossy 路径跨 rank 求和):触发阶段数与
+  // 发送/接收/消费/去重抑制包数;四包数恒等是生产协议检查(重复发送/
+  // 重复接收/未匹配提前传输均抛错)之外的触发证据。
+  std::uint64_t stage_prefetch_stages_started = 0;
+  std::uint64_t stage_prefetch_packets_sent = 0;
+  std::uint64_t stage_prefetch_packets_received = 0;
+  std::uint64_t stage_prefetch_packets_consumed = 0;
+  std::uint64_t stage_prefetch_duplicates_suppressed = 0;
   // Disjoint subsets of transfer_directory_frames, counted on the sender.
   std::uint64_t bitmap_directory_frames = 0;
   std::uint64_t all_zero_directory_frames = 0;

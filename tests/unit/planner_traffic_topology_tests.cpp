@@ -106,12 +106,12 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
   Options estimate_options = opts;
   estimate_options.fidelity_error_budget = 1e-12;
   const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
-  const auto shared_a = estimate(circuit, p, limits, estimate_options, 1, quotes);
-  const auto shared_b = estimate(circuit, plan_b, limits, estimate_options, 1, quotes);
+  const auto shared_a = estimate(p, limits, estimate_options, 1, quotes);
+  const auto shared_b = estimate(plan_b, limits, estimate_options, 1, quotes);
   TrafficCache fresh_a_quotes(circuit);
-  const auto fresh_a = estimate(circuit, p, limits, estimate_options, 1, fresh_a_quotes);
+  const auto fresh_a = estimate(p, limits, estimate_options, 1, fresh_a_quotes);
   TrafficCache fresh_b_quotes(circuit);
-  const auto fresh_b = estimate(circuit, plan_b, limits, estimate_options, 1, fresh_b_quotes);
+  const auto fresh_b = estimate(plan_b, limits, estimate_options, 1, fresh_b_quotes);
 
   const auto check_same = [](const Cost& actual, const Cost& expected) {
     CHECK(actual.work == expected.work);
@@ -305,10 +305,10 @@ TEST_CASE("hierarchical topology charges less exchange when the top node bit is 
 
   compqsim::schedule_cost::TrafficCache quotes_invariant(circuit);
   const auto invariant = compqsim::schedule_cost::estimate(
-      circuit, make_plan({3}), limits, options, 8, quotes_invariant);
+      make_plan({3}), limits, options, 8, quotes_invariant);
   compqsim::schedule_cost::TrafficCache quotes_migrating(circuit);
   const auto migrating = compqsim::schedule_cost::estimate(
-      circuit, make_plan({7}), limits, options, 8, quotes_migrating);
+      make_plan({7}), limits, options, 8, quotes_migrating);
 
   const double exchange_invariant = invariant.exchange[0] + invariant.exchange[1];
   const double exchange_migrating = migrating.exchange[0] + migrating.exchange[1];

@@ -50,52 +50,16 @@ std::vector<orbit_alias_table::Record> build_alias_table(
 
 // Transfers between adjacent paired stages. The next stage can consume
 // packets only after the producer has passed its normal commit checks.
-// 测试专用跨阶段预取观察器(内部符号,不进公开 API,无热路径同步)。
-struct StagePrefetchObserver {
-  struct HandoffKey {
-    std::size_t producer_stage = 0;
-    BlockId block = 0;
-    int dst_rank = -1;
-    bool operator==(const HandoffKey& o) const noexcept {
-      return producer_stage == o.producer_stage && block == o.block && dst_rank == o.dst_rank;
-    }
-    bool operator<(const HandoffKey& o) const noexcept {
-      if (producer_stage != o.producer_stage) return producer_stage < o.producer_stage;
-      if (block != o.block) return block < o.block;
-      return dst_rank < o.dst_rank;
-    }
-  };
-  struct PacketKey {
-    std::size_t producer_stage = 0;
-    BlockId block = 0;
-    bool operator==(const PacketKey& o) const noexcept {
-      return producer_stage == o.producer_stage && block == o.block;
-    }
-    bool operator<(const PacketKey& o) const noexcept {
-      if (producer_stage != o.producer_stage) return producer_stage < o.producer_stage;
-      return block < o.block;
-    }
-  };
-
+// 计数为本 rank 累计值,driver 收尾时写入 RunStats 并跨 rank 归约。
+struct StagePrefetch {
+  const ExecutionPlan& plan;
+  std::unordered_map<BlockId, int> sent;
+  std::unordered_map<BlockId, compression::CompressedBlock> received;
   std::uint64_t stages_started = 0;
   std::uint64_t packets_sent = 0;
   std::uint64_t packets_received = 0;
   std::uint64_t packets_consumed = 0;
   std::uint64_t duplicates_suppressed = 0;
-  std::vector<std::size_t> started_stage_indices;
-  std::vector<HandoffKey> sent_keys;
-  std::vector<HandoffKey> suppressed_keys;
-  std::vector<PacketKey> received_keys;
-  std::vector<PacketKey> consumed_keys;
-};
-
-void set_stage_prefetch_observer_for_test(StagePrefetchObserver* observer) noexcept;
-StagePrefetchObserver* stage_prefetch_observer_for_test() noexcept;
-
-struct StagePrefetch {
-  const ExecutionPlan& plan;
-  std::unordered_map<BlockId, int> sent;
-  std::unordered_map<BlockId, compression::CompressedBlock> received;
 };
 
 // 单 stage 窗口流水线参数。decision 为本阶段调度与 Trial 决策。

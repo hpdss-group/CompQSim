@@ -13,7 +13,10 @@ if(COMPQSIM_BUILD_HIP)
     tests/hip/executor_hip_tests.cpp
     tests/hip/soa_gate_view_tests.cpp)
   target_link_libraries(compqsim_hip_executor_tests PRIVATE compqsim::hip_gate_ops)
-  add_executable(compqsim_hip_codec_tests tests/hip/planar_codec_tests.cpp
+  add_executable(compqsim_hip_codec_tests
+    tests/hip/planar_codec_geometry_tests.cpp
+    tests/hip/planar_codec_masked_preview_tests.cpp
+    tests/hip/planar_codec_split_dither_tests.cpp
     tests/hip/structure_candidate_tests.cpp)
   target_link_libraries(compqsim_hip_codec_tests PRIVATE compqsim::hip_codec_ops)
   add_executable(compqsim_hip_workspace_tests tests/hip/soa_workspace_tests.cpp)

@@ -80,7 +80,10 @@ add_executable(compqsim_tests
   tests/unit/numeric_bound_tests.cpp
   tests/unit/options_tests.cpp
   tests/unit/plan_digest_tests.cpp
-  tests/unit/planner_tests.cpp
+  tests/unit/planner_core_tests.cpp
+  tests/unit/planner_schedule_cost_tests.cpp
+  tests/unit/planner_traffic_topology_tests.cpp
+  tests/unit/planner_search_parity_tests.cpp
   tests/unit/product_prior_tests.cpp
   tests/unit/layer_schedule_tests.cpp
   tests/unit/beam_tests.cpp

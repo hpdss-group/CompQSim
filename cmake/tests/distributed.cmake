@@ -3,7 +3,10 @@
 if(COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
   add_executable(compqsim_dist_tests
     tests/dist/main.cpp
-    tests/dist/dist_exec_tests.cpp)
+    tests/dist/dist_exec_core_tests.cpp
+    tests/dist/dist_exec_budget_window_tests.cpp
+    tests/dist/dist_exec_alias_geometry_tests.cpp
+    tests/dist/dist_exec_corpus_prefetch_tests.cpp)
   target_link_libraries(compqsim_dist_tests
     PRIVATE compqsim_dist compqsim_hip Catch2::Catch2 compqsim_build_config)
   target_include_directories(compqsim_dist_tests

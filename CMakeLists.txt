@@ -437,6 +437,58 @@ endif()
 
 
 # ---------------------------------------------------------------------------
+# Export evaluated capability matrix target sources for automated build-matrix guards.
+set(_compqsim_hip_bool "false")
+if(COMPQSIM_BUILD_HIP)
+  set(_compqsim_hip_bool "true")
+endif()
+set(_compqsim_mpi_bool "false")
+if(COMPQSIM_WITH_MPI)
+  set(_compqsim_mpi_bool "true")
+endif()
+set(_compqsim_core_srcs "")
+set(_compqsim_hip_srcs "")
+set(_compqsim_dist_srcs "")
+get_target_property(_compqsim_core_srcs compqsim SOURCES)
+if(TARGET compqsim_hip)
+  get_target_property(_compqsim_hip_srcs compqsim_hip SOURCES)
+endif()
+if(TARGET compqsim_dist)
+  get_target_property(_compqsim_dist_srcs compqsim_dist SOURCES)
+endif()
+string(JOIN "\", \"" _core_json ${_compqsim_core_srcs})
+string(JOIN "\", \"" _hip_json ${_compqsim_hip_srcs})
+string(JOIN "\", \"" _dist_json ${_compqsim_dist_srcs})
+if(_core_json)
+  set(_core_json "\"${_core_json}\"")
+endif()
+if(_hip_json)
+  set(_hip_json "\"${_hip_json}\"")
+endif()
+if(_dist_json)
+  set(_dist_json "\"${_dist_json}\"")
+endif()
+set(_has_hip_tgt "false")
+if(TARGET compqsim_hip)
+  set(_has_hip_tgt "true")
+endif()
+set(_has_dist_tgt "false")
+if(TARGET compqsim_dist)
+  set(_has_dist_tgt "true")
+endif()
+file(WRITE "${CMAKE_BINARY_DIR}/compqsim_capability_manifest.json"
+  "{\n"
+  "  \"hip\": ${_compqsim_hip_bool},\n"
+  "  \"mpi\": ${_compqsim_mpi_bool},\n"
+  "  \"has_target\": {\"compqsim\": true, \"compqsim_hip\": ${_has_hip_tgt}, \"compqsim_dist\": ${_has_dist_tgt}},\n"
+  "  \"targets\": {\n"
+  "    \"compqsim\": [${_core_json}],\n"
+  "    \"compqsim_hip\": [${_hip_json}],\n"
+  "    \"compqsim_dist\": [${_dist_json}]\n"
+  "  }\n"
+  "}\n")
+
+# ---------------------------------------------------------------------------
 # Tests (split by domain under cmake/tests/).
 if(COMPQSIM_WITH_TESTS)
   include(cmake/dependencies.cmake)

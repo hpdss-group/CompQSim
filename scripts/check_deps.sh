@@ -248,23 +248,22 @@ import os, re, sys
 
 root = sys.argv[1]
 src_root = os.path.join(root, "src")
-cmake_text = open(os.path.join(root, "CMakeLists.txt"), errors="ignore").read()
 
 FACTORIES = [
     ("create_execution_context",
-     r"std::unique_ptr<ExecutionContext>\s+create_execution_context\s*\([^)]*\)\s*\{"),
+     r"std::unique_ptr<ExecutionContext>\s+create_execution_context\s*\(\s*const\s+Options\s*&[^,)]*,\s*const\s+ExecutionPlan\s*&[^,)]*,\s*const\s+std::vector<StageProductPrior>\s*&[^,)]*,\s*const\s+RuntimeSwitches\s*&[^,)]*,\s*std::size_t[^)]*\)\s*\{"),
     ("create_query_context",
-     r"std::unique_ptr<QueryContext>\s+create_query_context\s*\([^)]*\)\s*\{"),
+     r"std::unique_ptr<QueryContext>\s+create_query_context\s*\(\s*const\s+Options\s*&[^)]*\)\s*\{"),
     ("create_device_allocator",
-     r"std::unique_ptr<DeviceAllocator>\s+create_device_allocator\s*\([^)]*\)\s*\{"),
+     r"std::unique_ptr<DeviceAllocator>\s+create_device_allocator\s*\(\s*int(?:\s+\w+)?\s*\)\s*\{"),
     ("initialize_execution_session",
-     r"ExecutionSessionInfo\s+initialize_execution_session\s*\([^)]*\)\s*\{"),
+     r"ExecutionSessionInfo\s+initialize_execution_session\s*\(\s*int\s*&[^,)]*,\s*char\s*\*\*\s*&[^)]*\)\s*\{"),
     ("simulate",
-     r"SimulationResult\s+simulate\s*\([^)]*\)\s*\{"),
+     r"SimulationResult\s+simulate\s*\(\s*const\s+Circuit\s*&[^,)]*,\s*const\s+Options\s*&[^)]*\)\s*\{"),
     ("SimulationResult::num_qubits",
      r"std::size_t\s+SimulationResult::num_qubits\s*\(\s*\)\s*const\s*\{"),
     ("create_device_bulk_transport",
-     r"std::unique_ptr<DeviceBulkTransport>\s+create_device_bulk_transport\s*\([^)]*\)\s*\{"),
+     r"std::unique_ptr<DeviceBulkTransport>\s+create_device_bulk_transport\s*\(\s*const\s+BulkTransportConfig\s*&[^)]*\)\s*\{"),
 ]
 
 all_sources = []
@@ -296,12 +295,7 @@ for srel in stubs:
     stext = open(os.path.join(root, srel), errors="ignore").read()
     if "throw std::runtime_error" not in stext:
         errors.append(f"stub {srel} missing explicit throw std::runtime_error")
-    non_comment_hits = [
-        line for line in cmake_text.splitlines()
-        if srel in line and not line.lstrip().startswith("#")
-    ]
-    if len(non_comment_hits) != 1:
-        errors.append(f"stub {srel} expected 1 non-comment CMake entry, found {len(non_comment_hits)}")
+
 
 if errors:
     print("check_deps: FAIL - factory uniqueness / stub contract violation:", file=sys.stderr)

@@ -20,12 +20,12 @@ inline double elapsed_ms(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-__global__ void reduce_final(const Reduction* partial, unsigned count, Reduction* out) {
+static __global__ void reduce_final(const Reduction* partial, unsigned count, Reduction* out) {
   __shared__ Reduction shared[kThreads];
   reduce_final_partials(partial, count, out, shared);
 }
 
-__global__ void reduce_quality_moments(const Reduction* partial, unsigned count,
+static __global__ void reduce_quality_moments(const Reduction* partial, unsigned count,
                                        QualityReduction* out) {
   __shared__ Reduction shared[kThreads];
   project_partials(partial, count, out, shared);

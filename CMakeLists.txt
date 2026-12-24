@@ -213,13 +213,22 @@ if(COMPQSIM_BUILD_HIP)
     "SHELL:-Xarch_host -march=native" "SHELL:-Xarch_host -mno-fma")
   set_target_properties(compqsim_native_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-  add_library(compqsim_hip_gate_ops STATIC src/backend/hip/gate/executor.hip)
+  add_library(compqsim_hip_gate_ops STATIC
+    src/backend/hip/gate/executor.hip
+    src/backend/hip/gate/executor_aos_cached.hip
+    src/backend/hip/gate/executor_aos_streaming.hip
+    src/backend/hip/gate/executor_soa.hip)
   add_library(compqsim::hip_gate_ops ALIAS compqsim_hip_gate_ops)
   target_link_libraries(compqsim_hip_gate_ops PUBLIC compqsim::gate_ops compqsim_hip_runtime)
 
   add_library(compqsim_hip_codec_ops STATIC
     src/backend/hip/codec/planar_codec.hip
+    src/backend/hip/codec/planar_codec_nominate.cpp
+    src/backend/hip/codec/planar_codec_public.hip
     src/backend/hip/codec/native_structure_codec.hip
+    src/backend/hip/codec/native_prekey_rate.hip
+    src/backend/hip/codec/native_template_engine.hip
+    src/backend/hip/codec/native_real_wire.hip
     src/backend/hip/codec/native_orbit_alias.hip)
   add_library(compqsim::hip_codec_ops ALIAS compqsim_hip_codec_ops)
   target_link_libraries(compqsim_hip_codec_ops
@@ -230,6 +239,8 @@ if(COMPQSIM_BUILD_HIP)
     src/backend/hip/session/context_devices.hip
     src/backend/hip/session/device_allocator.hip
     src/backend/hip/session/execution_context.hip
+    src/backend/hip/session/execution_context_codec.hip
+    src/backend/hip/session/execution_context_quality.cpp
     src/backend/hip/session/hip_backend.hip
     src/runtime/schedule_cost_native.cpp)
   target_link_libraries(compqsim_hip

@@ -1,3 +1,20 @@
+#include "backend/hip/codec/native_structure_codec_internal.hpp"
+#include "backend/hip/codec/engine/bit_packets.hpp"
+#include "backend/hip/codec/native_template_hip.hpp"
+#include "compression/envelope_format.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+namespace compqsim::backend::hip::native_structure_detail {
+namespace {
+namespace pinned = native_codec::bit_packets;
+namespace pattern = compq_template;
+using native_codec::detail::byte;
+
 namespace pattern_wire = compq_template::wire;
 
 bool odd_parity(std::uint64_t value) {
@@ -420,3 +437,61 @@ struct TemplateEngine {
   }
 
 };
+
+}  // namespace
+
+struct TemplateEngineBox::Impl : TemplateEngine {
+  using TemplateEngine::TemplateEngine;
+};
+
+TemplateEngineBox::TemplateEngineBox(std::size_t count, hipStream_t stream,
+                                     std::vector<StageProductPrior> stage_priors,
+                                     unsigned amplitudes, WorkspaceLayout layout)
+    : impl_(std::make_unique<Impl>(count, stream, std::move(stage_priors), amplitudes, layout)) {}
+TemplateEngineBox::~TemplateEngineBox() = default;
+
+std::uint64_t TemplateEngineBox::device_bytes(std::size_t count, unsigned amplitudes) {
+  return TemplateEngine::device_bytes(count, amplitudes);
+}
+std::uint64_t TemplateEngineBox::host_bytes(std::size_t count) {
+  return TemplateEngine::host_bytes(count);
+}
+void TemplateEngineBox::reset_for_run(std::vector<StageProductPrior> stage_priors) {
+  impl_->priors = std::move(stage_priors);
+  impl_->stage = 0;
+  impl_->offer = {};
+}
+void TemplateEngineBox::configure(NativeStructureCodec::Offer offer, std::size_t stage) {
+  impl_->stage = stage;
+  impl_->offer = offer;
+}
+void TemplateEngineBox::set_offer(NativeStructureCodec::Offer offer) {
+  impl_->offer = offer;
+}
+std::optional<std::uint64_t> TemplateEngineBox::propose(
+    const float2* source, unsigned blocks, const BlockId* ids,
+    const std::vector<compq_template::BlockFeatures>* rows) {
+  return impl_->propose(source, blocks, ids, rows);
+}
+bool TemplateEngineBox::candidate(unsigned index) const {
+  return impl_->candidate(index);
+}
+std::size_t TemplateEngineBox::candidate_blocks() const {
+  return impl_->candidate_blocks();
+}
+PlanarEncodeResult TemplateEngineBox::preview(unsigned index) const {
+  return impl_->preview(index);
+}
+void TemplateEngineBox::pack(unsigned blocks, std::vector<PlanarEncodeResult>& results,
+                             const std::vector<char>& mask) {
+  impl_->pack(blocks, results, mask);
+}
+void TemplateEngineBox::enqueue_template(const NativeDecodeItem* items, std::size_t count,
+                                         unsigned* reported, hipStream_t queue) {
+  impl_->enqueue_template(items, count, reported, queue);
+}
+void TemplateEngineBox::decode(const NativeDecodeItem* items, std::size_t count) {
+  impl_->decode(items, count);
+}
+
+}  // namespace compqsim::backend::hip::native_structure_detail

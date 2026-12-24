@@ -1,6 +1,31 @@
+#include "backend/hip/codec/native_structure_codec_internal.hpp"
+#include "backend/hip/codec/native_bit_rate.hpp"
+#include "backend/hip/codec/native_real_codec.hpp"
+#include "backend/hip/codec/engine/dither_entropy.hpp"
+#include "compression/envelope_format.hpp"
+#include "compression/native_real_wire.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <sys/random.h>
+
+namespace compqsim::backend::hip::native_structure_detail {
+namespace {
+namespace real = native_real_codec;
+namespace pinned = native_codec::bit_packets;
+using native_codec::detail::byte;
+using native_codec::detail::CS;
+using native_codec::detail::TPB;
+using Reload = real::RealDecodeItem;
+
 // Quantize and accumulate quality in one pass. The wire convention
 // (with or without an explicit zero label) never changes the reconstruction.
-namespace real_codec {
+namespace real_wire_impl {
+using namespace native_structure_detail::real_codec;
 namespace wire = compression::real_wire;
 namespace codec = native_codec::detail;
 
@@ -389,4 +414,39 @@ void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
   if (failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
 }
 
-}  // namespace real_codec
+}  // namespace real_wire_impl
+
+}  // namespace
+
+struct RealWireWorkspaceBox::Impl : real_wire_impl::Workspace {
+  using real_wire_impl::Workspace::Workspace;
+};
+
+RealWireWorkspaceBox::RealWireWorkspaceBox(std::size_t count, hipStream_t queue,
+                                           bool dither_key_replay, unsigned amplitudes,
+                                           WorkspaceLayout layout)
+    : impl_(std::make_unique<Impl>(count, queue, dither_key_replay, amplitudes, layout)) {}
+RealWireWorkspaceBox::~RealWireWorkspaceBox() = default;
+
+std::uint64_t RealWireWorkspaceBox::device_bytes(std::size_t count, unsigned amplitudes) {
+  return real_wire_impl::Workspace::device_bytes(count, amplitudes);
+}
+std::uint64_t RealWireWorkspaceBox::host_bytes(std::size_t count, unsigned amplitudes) {
+  return real_wire_impl::Workspace::host_bytes(count, amplitudes);
+}
+hipStream_t RealWireWorkspaceBox::queue() const noexcept { return impl_->queue; }
+bool RealWireWorkspaceBox::encode(const float2* source, unsigned blocks,
+                                  const Initial& observed,
+                                  NativeStructureCodec::Offer offer,
+                                  PlanarEncodeResult* out, unsigned first_block) {
+  return real_wire_impl::encode(*impl_, source, blocks, observed, offer, out, first_block);
+}
+void RealWireWorkspaceBox::enqueue_real(const NativeDecodeItem* items, unsigned count,
+                                        unsigned* failures, hipStream_t queue) {
+  real_wire_impl::enqueue_real(*impl_, items, count, failures, queue);
+}
+void RealWireWorkspaceBox::decode(const NativeDecodeItem* items, unsigned count) {
+  real_wire_impl::decode(*impl_, items, count);
+}
+
+}  // namespace compqsim::backend::hip::native_structure_detail

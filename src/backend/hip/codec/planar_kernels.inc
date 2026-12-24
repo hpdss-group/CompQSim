@@ -127,14 +127,6 @@ __global__ void reduce_batch_rows(const Reduction* partial, unsigned blocks, Red
   finish_partial(local, shared, out);
 }
 
-struct NativeQualityView {
-  ConstComplexView original;
-  const float2* reconstructed;
-};
-template<std::size_t Width>
-struct NativeQualityViews {
-  NativeQualityView blocks[Width]{};
-};
 
 template <WorkspaceLayout InputLayout>
 __global__ void chunk_moments(ConstComplexView input, const float2* reconstructed,
@@ -166,15 +158,6 @@ __global__ void residuals_native_batch(NativeQualityViews<Width> views, std::siz
   return;
 }
 
-struct NativePreparedInput {
-  const unsigned char* packet;
-  std::size_t bytes;
-  double bound;
-};
-template<std::size_t Width>
-struct NativePreparedInputs {
-  NativePreparedInput packets[Width]{};
-};
 
 template<std::size_t Width>
 __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std::size_t values,
@@ -186,34 +169,6 @@ __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std
 }
 
 
-struct PreparedPacketCheck {
-  bool invalid_header = false;
-};
-
-PreparedPacketCheck unpack_prepared_check(const Reduction& measured) {
-  return {bool(measured.flags[1])};
-}
-
-using native_codec::CheckedPreview;
-
-struct PreviewReadback {
-  CheckedPreview* host = nullptr;
-  CheckedPreview* device = nullptr;
-  PreviewReadback() = default;
-  PreviewReadback(const PreviewReadback&) = delete;
-  PreviewReadback& operator=(const PreviewReadback&) = delete;
-  ~PreviewReadback() {
-    if (host) static_cast<void>(hipHostFree(host));
-  }
-  void allocate(std::size_t count) {
-    void* address = nullptr;
-    checked(hipHostMalloc(&address, count * sizeof(CheckedPreview), hipHostMallocMapped),
-            "allocate native certificate readback");
-    host = static_cast<CheckedPreview*>(address);
-    checked(hipHostGetDevicePointer(&address, host, 0), "map native certificate readback");
-    device = static_cast<CheckedPreview*>(address);
-  }
-};
 
 struct WorkerInputs {
   const float2* original[blocks_per_slot(PlanarCodec::kNativeBatchBlocks)]{};
@@ -239,32 +194,4 @@ __global__ void certify_worker(const Reduction* partial, unsigned parts, Checked
                                unsigned raw_bytes) {
   native_codec::finalize_packet<false>(partial, parts, reports, packets, stride, bound, raw_bytes);
 }
-
-struct PreparedBlock {
-  ConstComplexView input{};
-  Reduction scan{};
-  BlockQuality quality{};
-  int packet_index = -1;
-  PreparedPacketCheck packet_check{};
-  bool has_scan = false;
-  bool quality_ready = false;
-  // Externally provided slot (masked submission): no Generic packet is
-  // prepared; external_moments is the provider's preview used by window
-  // certification and budget writeback accounting.
-  bool external = false;
-  compression::unified_window::Moments external_moments{};
-  double bound = 0.;
-  bool multichunk_native = false;
-  // Exact (Raw) moments computed once by prepared_outcome and reused by
-  // finish_prepared's Raw fallback, so quote, writeback and settlement
-  // share bit-identical moments for Raw slots.
-  std::optional<compression::BlockQuality> exact_quality_cache;
-  // The split-stream path assembled (and indexed) the whole-block payload
-  // in generic_payload during preparation; finish_prepared must not try
-  // to reassemble it from batch slots a later window already reused.
-  bool multichunk_assembled = false;
-  std::uint32_t multichunk_length = 0;
-  float multichunk_bound = 0.f;
-  double scan_ms = 0.0, encode_ms = 0.0, decode_ms = 0.0, quality_ms = 0.0;
-};
 

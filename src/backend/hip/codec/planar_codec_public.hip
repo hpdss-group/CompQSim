@@ -1,3 +1,9 @@
+// PlanarCodec 公开接口实现(解码、内存估算与批处理入口)。
+#include "backend/hip/codec/planar_codec_internal.hpp"
+#include "backend/hip/codec/engine/batch_codec.hpp"
+
+namespace compqsim::backend::hip {
+
 // PlanarCodec 公共 API 定义(构造、估算、预算批、编码/解码入口)。
 // 由 planar_codec.hip 按序包含,不可独立包含。
 PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout workspace_layout,
@@ -36,7 +42,7 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
   const auto preview_host = (batch_width && n <= (1u << 16))
-      ? batch_width * sizeof(CheckedPreview) : 0u;
+      ? batch_width * sizeof(native_codec::CheckedPreview) : 0u;
   return native_memory(2 * chunk_amplitudes).host_workspace_bytes +
          batch_memory(n, batch_width).host_workspace_bytes + preview_host;
 }
@@ -197,7 +203,7 @@ void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_
               "pack AoS Raw input");
   } else if (layout == WorkspaceLayout::kSoA) {
     if (!input.real || !input.imaginary) throw std::invalid_argument("compqsim: null SoA Raw pack input");
-    hipLaunchKernelGGL(pack_planes, dim3(partial_count(n)), dim3(kThreads), 0, stream,
+    launch_pack_planes(partial_count(n), kThreads, stream,
                        input, n, output);
     checked(hipGetLastError(), "pack SoA Raw input");
   } else throw std::invalid_argument("compqsim: unsupported Raw pack layout");
@@ -273,7 +279,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
     throw std::invalid_argument("compqsim: invalid decode buffers or count");
   if (meta.representation == compqsim::compression::Representation::kRaw) {
     if (p.workspace_layout == WorkspaceLayout::kSoA) {
-      hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+      launch_unpack_planes(p.blocks, kThreads, p.stream,
                          static_cast<const float2*>(packet), p.n, output);
       checked(hipGetLastError(), "unpack Raw block");
     } else if (output.aos != packet)
@@ -307,7 +313,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       if (p.workspace_layout == WorkspaceLayout::kSoA) {
         decode_chunk(packet, meta.payload_len, params->error_bound,
                      reinterpret_cast<float*>(p.concat.data));
-        hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+        launch_unpack_planes(p.blocks, kThreads, p.stream,
                            static_cast<const float2*>(p.concat.data), p.n, output);
         checked(hipGetLastError(), "unpack native block");
       } else {
@@ -333,7 +339,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       decode_chunk(base_pointer + chunks[c].offset, chunks[c].length, chunks[c].bound, destination);
       if (p.workspace_layout == WorkspaceLayout::kSoA) {
         const auto view = offset_view(output, chunk_start);
-        hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+        launch_unpack_planes(p.blocks, kThreads, p.stream,
                            static_cast<const float2*>(p.trial.data), p.chunk_amplitudes, view);
         checked(hipGetLastError(), "unpack native chunk");
       }
@@ -476,7 +482,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
                 static_cast<const float*>(slot.inputs.data) + dest.plane * p.native_values);
             const auto view = offset_view(items[dest.item].output,
                                           std::size_t(dest.chunk) * p.chunk_amplitudes);
-            hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+            launch_unpack_planes(p.blocks, kThreads, p.stream,
                                decoded, p.chunk_amplitudes, view);
             checked(hipGetLastError(), "unpack batched native reload");
           }
@@ -495,3 +501,5 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
   return 0;
 }
 
+
+}  // namespace compqsim::backend::hip

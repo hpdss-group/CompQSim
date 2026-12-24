@@ -239,7 +239,7 @@ __device__ inline void save_real_rice_plan(QuotedRicePlan& slot,const RicePlan* 
 // The layout kernel reserved disjoint extents, including the directory.
 // Writes every subchunk directly into its final packet offset using wave64
 // BIT/RZE (full_chunk::pack) or register-staged Rice without a scratch copy.
-__global__ __launch_bounds__(TPB) void pack_real_chunks(
+static __global__ __launch_bounds__(TPB) void pack_real_chunks(
     const unsigned* labels, byte* packets, const Chunk* chunks, PackRecord* records,
     const byte* selected, const byte* modes, const RealRicePlanCache* cache, Geometry g) {
   __shared__ unsigned long long work[full_chunk::work_bytes / sizeof(unsigned long long)];
@@ -311,7 +311,7 @@ __device__ inline bool validate_real_header(const unsigned char* packet, float b
 }
 
 template<WorkspaceLayout Layout>
-__global__ __launch_bounds__(TPB) void parse_real_packets(const RealDecodeItem* real_items,
+static __global__ __launch_bounds__(TPB) void parse_real_packets(const RealDecodeItem* real_items,
                                                           ChunkInfo* chunks_out,
                                                           PacketInfo* infos, Geometry g) {
   __shared__ unsigned seg_sums[TPB];
@@ -408,7 +408,7 @@ __global__ __launch_bounds__(TPB) void parse_real_packets(const RealDecodeItem* 
 }
 
 template<WorkspaceLayout Layout>
-__global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_items,
+static __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_items,
                                                      const ChunkInfo* chunk_infos,
                                                      const PacketInfo* packet_infos,
                                                     unsigned* failures, Geometry g) {
@@ -491,7 +491,7 @@ struct RealBatch {
   RealDecodeItem items[native_codec::detail::batch_max_packets];
 };
 
-__global__ __launch_bounds__(TPB) void decode_real_resident_chunks(RealBatch batch,
+static __global__ __launch_bounds__(TPB) void decode_real_resident_chunks(RealBatch batch,
                                                                    unsigned* failures,
                                                                    Geometry g) {
   __shared__ unsigned long long work[full_chunk::work_bytes / sizeof(unsigned long long)];

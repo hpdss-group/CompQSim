@@ -1,3 +1,24 @@
+#include "backend/hip/codec/native_structure_codec_internal.hpp"
+#include "backend/hip/codec/native_bit_rate.hpp"
+#include "backend/hip/codec/native_real_codec.hpp"
+#include "backend/hip/codec/native_template_hip.hpp"
+#include "backend/hip/codec/engine/dither_entropy.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+namespace compqsim::backend::hip::native_structure_detail {
+namespace {
+namespace real = native_real_codec;
+namespace pinned = native_codec::bit_packets;
+namespace pattern = compq_template;
+using native_codec::detail::byte;
+using native_codec::detail::CS;
+using native_codec::detail::TPB;
+
 // Data-only rate estimates. These scratch labels and offsets never enter a
 // packet, its quality certificate, or either production key stream.
 
@@ -307,3 +328,45 @@ struct RealPrekeyRoute {
   pinned::Device<Chunk> quotes;
   PinnedHost<Chunk> host_quotes;
 };
+
+}  // namespace
+
+struct RealPrekeyRouteBox::Impl : RealPrekeyRoute {
+  using RealPrekeyRoute::RealPrekeyRoute;
+};
+
+RealPrekeyRouteBox::RealPrekeyRouteBox(std::size_t count, hipStream_t queue, unsigned amplitudes)
+    : impl_(std::make_unique<Impl>(count, queue, amplitudes)) {}
+RealPrekeyRouteBox::~RealPrekeyRouteBox() = default;
+
+std::uint64_t RealPrekeyRouteBox::device_bytes(std::size_t count) {
+  return RealPrekeyRoute::device_bytes(count);
+}
+std::uint64_t RealPrekeyRouteBox::host_bytes(std::size_t count) {
+  return RealPrekeyRoute::host_bytes(count);
+}
+bool RealPrekeyRouteBox::can_quote() const { return impl_->can_quote(); }
+void RealPrekeyRouteBox::reset() { impl_->reset(); }
+void RealPrekeyRouteBox::set_stock_affine_direction(long double direction) {
+  impl_->stock_affine_direction = direction;
+}
+void RealPrekeyRouteBox::set_stage_budget(double energy, std::uint64_t amplitudes) {
+  impl_->stage_energy = energy;
+  impl_->stage_amplitudes = amplitudes;
+}
+PrekeyScreenResult RealPrekeyRouteBox::screen(const float2* source, unsigned blocks,
+                                              std::size_t consecutive) {
+  auto r = impl_->screen(source, blocks, consecutive);
+  return {r.input, std::move(r.rows)};
+}
+void RealPrekeyRouteBox::prefetch(const float2* input, std::size_t blocks) {
+  impl_->prefetch(input, blocks);
+}
+std::vector<char> RealPrekeyRouteBox::quote_real_window(
+    const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
+    Initial input, const std::vector<compq_template::BlockFeatures>& rows,
+    bool all_unmasked) {
+  return impl_->quote_real_window(source, blocks, offer, input, rows, all_unmasked);
+}
+
+}  // namespace compqsim::backend::hip::native_structure_detail

@@ -52,11 +52,41 @@ std::vector<orbit_alias_table::Record> build_alias_table(
 // packets only after the producer has passed its normal commit checks.
 // 测试专用跨阶段预取观察器(内部符号,不进公开 API,无热路径同步)。
 struct StagePrefetchObserver {
+  struct HandoffKey {
+    std::size_t producer_stage = 0;
+    BlockId block = 0;
+    int dst_rank = -1;
+    bool operator==(const HandoffKey& o) const noexcept {
+      return producer_stage == o.producer_stage && block == o.block && dst_rank == o.dst_rank;
+    }
+    bool operator<(const HandoffKey& o) const noexcept {
+      if (producer_stage != o.producer_stage) return producer_stage < o.producer_stage;
+      if (block != o.block) return block < o.block;
+      return dst_rank < o.dst_rank;
+    }
+  };
+  struct PacketKey {
+    std::size_t producer_stage = 0;
+    BlockId block = 0;
+    bool operator==(const PacketKey& o) const noexcept {
+      return producer_stage == o.producer_stage && block == o.block;
+    }
+    bool operator<(const PacketKey& o) const noexcept {
+      if (producer_stage != o.producer_stage) return producer_stage < o.producer_stage;
+      return block < o.block;
+    }
+  };
+
   std::uint64_t stages_started = 0;
   std::uint64_t packets_sent = 0;
   std::uint64_t packets_received = 0;
   std::uint64_t packets_consumed = 0;
   std::uint64_t duplicates_suppressed = 0;
+  std::vector<std::size_t> started_stage_indices;
+  std::vector<HandoffKey> sent_keys;
+  std::vector<HandoffKey> suppressed_keys;
+  std::vector<PacketKey> received_keys;
+  std::vector<PacketKey> consumed_keys;
 };
 
 void set_stage_prefetch_observer_for_test(StagePrefetchObserver* observer) noexcept;

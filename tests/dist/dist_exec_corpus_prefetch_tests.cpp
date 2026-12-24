@@ -226,12 +226,16 @@ namespace {
 
 struct StagePrefetchObserverGuard {
   compqsim::window_detail::StagePrefetchObserver observer;
-  StagePrefetchObserverGuard() {
+  compqsim::window_detail::StagePrefetchObserver* prev = nullptr;
+  StagePrefetchObserverGuard()
+      : prev(compqsim::window_detail::stage_prefetch_observer_for_test()) {
     compqsim::window_detail::set_stage_prefetch_observer_for_test(&observer);
   }
   ~StagePrefetchObserverGuard() {
-    compqsim::window_detail::set_stage_prefetch_observer_for_test(nullptr);
+    compqsim::window_detail::set_stage_prefetch_observer_for_test(prev);
   }
+  StagePrefetchObserverGuard(const StagePrefetchObserverGuard&) = delete;
+  StagePrefetchObserverGuard& operator=(const StagePrefetchObserverGuard&) = delete;
 };
 
 // 构造全局 X^n 对称多层电路,在多阶段配对调度下可触发跨阶段预取。
@@ -242,7 +246,6 @@ Circuit build_x_symmetric_multistage_circuit(int n_qubits, int layers,
   CircuitBuilder b(n_qubits);
   for (int q = 0; q < active_qubits; ++q) b.h(q);
   for (int layer = 0; layer < layers; ++layer) {
-    // 每层选用不同跨距的 RZZ(CX-RZ-CX) 迫使 planner 切分为多个相邻 stage。
     const int stride = 1 + ((layer * 5 + 3) % (active_qubits - 1));
     for (int q = 0; q < active_qubits; ++q) {
       const int target = (q + stride) % active_qubits;
@@ -261,18 +264,30 @@ Circuit build_x_symmetric_multistage_circuit(int n_qubits, int layers,
   return b.build();
 }
 
+template <class T>
+void check_unique_and_equal_sets(std::vector<T> a, std::vector<T> b) {
+  std::sort(a.begin(), a.end());
+  std::sort(b.begin(), b.end());
+  CHECK(std::adjacent_find(a.begin(), a.end()) == a.end());
+  CHECK(std::adjacent_find(b.begin(), b.end()) == b.end());
+  CHECK(a == b);
+}
+
 }  // namespace
 
+// 标记为 [.] 避免在单机 dist_exec_np1/2/4/8 中被静默执行并计为 PASS;
+// 仅在显式按标签/名称或由独立 2 节点 CTest 触发时运行,拓扑或构建不符时明确失败。
 TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
-          "[dist][multinode][stage-prefetch]") {
+          "[.][dist][multinode][stage-prefetch]") {
   const World w = world();
   const auto mesh = compqsim::communication::session_topology();
 #if COMPQSIM_CONTRACT_CHECKS
-  return;
+  FAIL("NOT_APPLICABLE: cross-stage prefetch empirical test requires Release build (CONTRACT=OFF)");
 #endif
-  if (!mesh || mesh->node_count != 2 || !mesh->homogeneous() || w.size < 2) {
-    return;
-  }
+  REQUIRE(mesh != nullptr);
+  REQUIRE(mesh->node_count == 2);
+  REQUIRE(mesh->homogeneous());
+  REQUIRE(w.size >= 2);
 
   // 选择 n_qubits / group_qubits 使 group_count = 2 * R,落入 [2R, 4R] 预取区间。
   int log2_r = 0;
@@ -304,7 +319,7 @@ TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
   };
 
   // 场景 1 & 场景 5 & 场景 6:
-  // 满足完整条件 + 连续多阶段满足条件 + 已提前发送块不被普通交换重发。
+  // 满足完整条件 + 连续多阶段触发 + 逐包身份/去重集合精确一致 + 禁用预取同电路振幅对照。
   const Circuit sym_multi = build_x_symmetric_multistage_circuit(n_qubits, 5);
   {
     StagePrefetchObserverGuard guard;
@@ -319,18 +334,31 @@ TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
     const std::uint64_t total_consumed = sum_u64(obs.packets_consumed);
     const std::uint64_t total_dedup = sum_u64(obs.duplicates_suppressed);
 
-    // 场景 1: 所有 rank 一致启动跨阶段预取,实际发送并消费非空载荷。
     CHECK(min_stages == max_stages);
-    CHECK(min_stages >= 2);  // 场景 5: 连续多阶段满足条件。
+    CHECK(min_stages >= 2);
+    // 明确证明存在相邻连续阶段触发预取(s[i+1] == s[i] + 1),而非仅累计次数 >= 2。
+    bool has_consecutive_stages = false;
+    for (std::size_t i = 1; i < obs.started_stage_indices.size(); ++i) {
+      if (obs.started_stage_indices[i] == obs.started_stage_indices[i - 1] + 1) {
+        has_consecutive_stages = true;
+        break;
+      }
+    }
+    CHECK(has_consecutive_stages);
     CHECK(total_sent > 0);
     CHECK(total_recv == total_sent);
     CHECK(total_consumed == total_recv);
-    // 场景 6: 已提前发送的块在普通交换中被精确去重,不向同一目标重发。
     CHECK(total_dedup == total_sent);
+    // 逐包身份与唯一性校验:
+    // 1) 每个 (producer_stage, block, dst_rank) 至多发送一次,且与普通交换去重集合完全一致;
+    // 2) 每个 rank 接收到的 (producer_stage, block) 无重复且与下一阶段消费集合完全一致。
+    check_unique_and_equal_sets(obs.sent_keys, obs.suppressed_keys);
+    check_unique_and_equal_sets(obs.received_keys, obs.consumed_keys);
+
     const double base_norm = res.norm();
     CHECK(std::abs(base_norm - 1.0) <= 0.05);
 
-    // 场景 2: 任一 rank 设置显式设备预算 -> 全体 rank 关闭跨阶段预取。
+    // 场景 2: 任一 rank 设置显式设备预算 -> 全体 rank 关闭跨阶段预取,并与预取版做振幅对照。
     StagePrefetchObserverGuard budget_guard;
     Options budget_opt = base_options();
     if (w.rank == 0) budget_opt.device_memory_budget_mb = 4096;
@@ -341,17 +369,38 @@ TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
     CHECK(sum_u64(budget_guard.observer.packets_consumed) == 0);
     CHECK(sum_u64(budget_guard.observer.duplicates_suppressed) == 0);
     CHECK(std::abs(budget_res.norm() - base_norm) <= 1e-3);
+
+    // 跨全部 rank 抽样 64 个基态振幅,比对预取版与禁用预取版的相对 L2 误差与保真度代理。
+    const std::uint64_t dim = std::uint64_t{1} << n_qubits;
+    const std::uint64_t stride = std::max<std::uint64_t>(1, dim / 64);
+    double diff_sq = 0.0;
+    double ref_sq = 0.0;
+    double pref_sq = 0.0;
+    std::complex<double> inner{0.0, 0.0};
+    for (std::uint64_t idx = 0; idx < dim; idx += stride) {
+      const auto a = res.amplitude(idx);
+      const auto b = budget_res.amplitude(idx);
+      const auto d = a - b;
+      diff_sq += std::norm(d);
+      pref_sq += std::norm(a);
+      ref_sq += std::norm(b);
+      inner += std::conj(a) * b;
+    }
+    if (ref_sq > 0.0 && pref_sq > 0.0) {
+      const double rel_l2 = std::sqrt(diff_sq / ref_sq);
+      const double sampled_fid = std::abs(inner) / std::sqrt(pref_sq * ref_sq);
+      CHECK(rel_l2 <= 0.08);
+      CHECK(sampled_fid >= 0.99);
+    }
   }
 
-  // 场景 3: 后继阶段不满足配对条件 -> 不触发跨阶段预取。
+  // 场景 3: 后继阶段不满足配对条件 -> 明确验证规划确为多阶段,且因非配对原因关闭预取。
   {
     CircuitBuilder b(n_qubits);
     for (int q = 0; q < n_qubits; ++q) b.h(q);
-    // 前半段仅在低 group_qubits 内局部作用且保持 X^n 对称 -> 单一配对 stage。
     b.cnot(0, 1);
     b.rz(0.27, 1);
     b.cnot(0, 1);
-    // 后半段用 RZ + RY 彻底破坏全部 X/Y/Z Pauli 对称性并跨最高外层比特纠缠 -> 后继 stage 非配对。
     for (int q = 0; q < n_qubits; ++q) {
       b.rz(0.37 + 0.02 * q, q);
       b.ry(0.29 + 0.01 * q, q);
@@ -359,6 +408,8 @@ TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
     b.cnot(0, n_qubits - 1);
     b.cnot(1, n_qubits - 2);
     const Circuit asym_next = b.build();
+    const auto planned = compqsim::plan(asym_next, base_options(), w.size);
+    REQUIRE(planned.stages.size() >= 2);
     StagePrefetchObserverGuard guard;
     auto res = simulate(asym_next, base_options());
     CHECK(max_u64(guard.observer.stages_started) == 0);
@@ -366,7 +417,7 @@ TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
     CHECK(std::abs(res.norm() - 1.0) <= 0.05);
   }
 
-  // 场景 4: 部分 rank 无可发块(高外层比特恒为 |0>,对应全零块) -> 集体顺序仍一致。
+  // 场景 4: 部分 rank 无可发块(高外层比特恒为 |0>,对应全零块) -> 集体顺序与逐包身份仍一致。
   {
     const Circuit partial_zero =
         build_x_symmetric_multistage_circuit(n_qubits, 4, n_qubits - 1, false);
@@ -385,6 +436,8 @@ TEST_CASE("two-node Release cross-stage prefetch empirical matrix",
     CHECK(max_u64(obs.packets_sent) > 0);
     CHECK(total_recv == total_sent);
     CHECK(total_consumed == total_recv);
+    check_unique_and_equal_sets(obs.sent_keys, obs.suppressed_keys);
+    check_unique_and_equal_sets(obs.received_keys, obs.consumed_keys);
     CHECK(std::abs(res.norm() - 1.0) <= 0.05);
   }
 }

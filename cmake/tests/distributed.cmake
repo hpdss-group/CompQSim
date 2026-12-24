@@ -109,4 +109,15 @@ if(COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
     LABELS "extended;multinode;mpi" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1800
     SKIP_RETURN_CODE 77)
 
+
+  # Dedicated 2-node Release cross-stage prefetch empirical test (NOT_APPLICABLE under Contract).
+  if(NOT COMPQSIM_ENABLE_CONTRACT_CHECKS)
+    add_test(NAME dist_stage_prefetch_2node
+      COMMAND bash -c "if [ -z \"$COMPQSIM_MPI_HOSTS\" ]; then echo 'SKIP: set COMPQSIM_MPI_HOSTS with 2 homogeneous nodes'; exit 77; fi; exec bash \"${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh\" 4 \"$<TARGET_FILE:compqsim_dist_tests>\" \"[stage-prefetch]\""
+    )
+    set_tests_properties(dist_stage_prefetch_2node PROPERTIES
+      LABELS "multinode;dist;hip;mpi"
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK "compqsim_gpu")
+  endif()
 endif()

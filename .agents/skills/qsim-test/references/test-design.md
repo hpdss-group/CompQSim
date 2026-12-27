@@ -40,7 +40,7 @@
 
 ## 可运行的当前 API 示例
 
-这是测试写法示范；已有类似覆盖时扩展现有测试，不直接重复加入仓库。当前 API 只有 h/x/cnot；不虚构尚未实现的 execute 接口。
+这是测试写法示范；已有类似覆盖时扩展现有测试，不直接重复加入仓库。完整门集、barrier 和 measure 见 [CircuitBuilder](../../../../include/compqsim/circuit_builder.hpp)。
 
 ```cpp
 #include <catch2/catch_test_macros.hpp>

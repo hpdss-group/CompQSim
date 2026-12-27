@@ -1,85 +1,37 @@
 ---
 name: qsim-test
-description: 为 CompQSim 的 C++/HIP 实现增加、选择、运行和诊断测试，覆盖构建隔离、量子门与结果接口、分段物化和编码写回、设备及分布式回归。用于修复缺陷、修改执行路径、补充测试和验证改动；数值验收见附带规范，跨模拟器完整性能研究另用性能 skill。
+description: 为 CompQSim 的缺陷修复和行为变更选择、编写、执行或诊断 CPU、HIP 与 MPI/RCCL 测试，核对实际覆盖和数值证据。
 ---
 
 # CompQSim 测试
 
-产出与本次改动对应的可执行证据：测试检查了什么、确实执行了哪些用例、在哪个源码和环境下运行、结果与验证缺口。默认复用 CMake/CTest 和 Catch2 v3，不另建一套测试框架。
+从本次改动可能破坏的行为选择最小充分验证。复用 CMake、CTest 和 Catch2 v3。
+按需查阅 [当前测试覆盖](../../../tests/COVERAGE.md) 和 [开发指南](../../../docs/development.md) 的当前分支部分。
+以实际检出目录和构建环境为准。下表按受影响的行为选用，单个改动无需遍历整行。远程工具仅在需要且可用时使用。
 
-## 先确认当前工程
+## 选择验证范围
 
-先阅读相关 diff、失败输出或源文件，再加载本 skill。远程连接采用已有 `compqsim-remote-work`；在 `/workspace/CompQSim` 读取适用 `AGENTS.md`、开发文档、CMake 预设和测试注册。`/workspace/Ref` 仅作参考，所有 CompQSim 构建与测试在实际容器执行。
-
-当前入口线索：`tests/unit` → `compqsim_tests`/`catch_discover_tests`，`tests/headers` → 公开头文件编译目标，`tests/hip` → 设备测试。工程状态、预设和阶段能力随开发变化，先从当前源码、开发文档和验收材料核实；历史快照见来源文件。占位异常与只构造电路的示例通过，不能当作模拟正确性证据。
-
-## 测试设计的工程原则
-
-**先明确类型，再选择硬件。** 单元测试验证一个组件契约；集成测试验证真实组件交接；端到端测试从公共入口验证用户结果。回归是测试目的，可属于任一类型。HIP 单门测试可以是设备组件测试，多卡数并不定义测试层级。
-
-- 新增或改变可观测逻辑时补对应正常、边界及错误路径；纯文档、机械改名和没有行为差异的低风险修改不为凑数量新增测试。
-- 单元测试优先小、确定、独立；没有设备需求的逻辑留在 CPU。真实状态传递、门 kernel 和通信路径由集成或设备测试验证。
-- 每个新增用例能回答“哪一种合理但错误的实现会使它失败”。无法回答时先改输入/断言，避免只增加绿色用例。
-- fixture 复用初始化机制，每个用例重建可变状态；oracle 与实际输出分开。前置尺寸/指针检查用 `REQUIRE`，之后才索引并以 `CHECK` 汇总独立差异。
-- bug 尽量做到原实现失败→修复通过；重构保留语义和原测试，优化验证开启路径确实被执行。没有可运行旧版本时说明替代证据，不虚构复现。
-
-设计或审核测试时读取 [test-design.md](references/test-design.md)，其中包含 Catch2 示例、隔离、参数化、故障注入和测试有效性审查。
-
-## 选择最小充分覆盖
-
-开始修改前写一段简短测试计划：行为契约、触发缺陷的输入、独立期望来源、所需设备、通过条件。按改动选择下表中的必需部分，无需每次遍历所有组合。
-
-| 改动 | 应选择的验证 |
+| 变更 | 重点验证 |
 | --- | --- |
-| 构建、公开头文件、依赖边界 | CPU 独立构建、头文件目标、依赖守卫；影响 HIP 时增加真实 HIP 构建与烟雾 |
-| Builder、配置、解析器 | CPU 正常/错误输入和边界；改变电路语义时增加与直接 Builder 路径的结果对照 |
-| CPU 门、位映射、Result | 独立小规模 FP64 reference、非对称输入、相位敏感电路、完整输出和物理不变量 |
-| Planner、分段、物化、缓存、写回 | Raw 分段执行对稠密参考；覆盖跨块门、不同合法分段和块顺序、写回后再次读取 |
-| codec | Raw/无损精确往返；有损 codec 独立误差预算；必须补完整电路的多次编解码回归 |
-| HIP 门或设备调度 | CPU/reference 对真实 HIP；线程尾部、布局边界、同步和错误传播；不能以烟雾替代门正确性 |
-| 内存池、生命周期 | 重复运行、复用/清空、部分初始化失败、释放和预算边界；CPU ASan/UBSan |
-| MPI/RCCL、跨卡块交换 | 每 rank 日志与失败聚合、局部/非局部门、恢复全局索引后对单卡/参考；有超时及资源清理 |
-| 性能优化 | 先通过语义回归，再运行受影响的同口径 A/B 性能回归；完整对外比较移交性能 skill |
+| 构建、公开头、依赖 | CPU 独立构建、`compqsim_public_headers`、`deps_guard`，影响 HIP 时补设备构建 |
+| Builder、QASM、配置 | 正常、非法及边界输入，检查门顺序、参数、barrier 和末尾 readout |
+| Planner、位映射 | CPU 检查计划覆盖、依赖顺序、容量与所选电路的一致性，执行语义变化时用小电路跨块、跨划分对独立参考 |
+| HIP 门、物化、写回 | `hip_executor_kernel`、`hip_runtime_core`，检查非对称输入、相位、布局边界和写回后重读 |
+| 原生压缩、预算、包格式 | 控制器和格式单测、`hip_codec_operators`、`compression_matrix_np1`、`compression_matrix_np2`，按影响补多轮电路和黄金包回归 |
+| 内存、生命周期 | 准入边界、租约释放、重复运行、失败清理和 Host 降级，分别检查宿主净化器与设备路径 |
+| MPI/RCCL、分布式结果 | `rccl_exchange_np*`、`dist_exec_np*`，检查持有者变化、集体调用顺序、超时与各 rank 失败传播 |
+| 性能优化 | 先验证语义和优化路径命中，再按 [性能技能](../qsim-performance-benchmark/SKILL.md) 做同条件 A/B |
 
-测试分层、注册及现有命令见 [coverage-and-execution.md](references/coverage-and-execution.md)。涉及量子语义或 codec 时读取 [quantum-correctness.md](references/quantum-correctness.md)。涉及设备生命周期、通信、性能或失败归因时读取 [evidence-and-performance.md](references/evidence-and-performance.md)。需要解释设计依据或追溯参考时读取 [sources-and-adaptation.md](references/sources-and-adaptation.md)。这些文件中的未来覆盖是按功能启用的规范，不是已存在的测试。
+- 写或审核用例时参考 [测试设计](references/test-design.md)。明确哪种错误实现会使断言失败。修复尽量先复现，保留失败输入。
+- 涉及门、查询或 codec 时读 [数值验收](references/quantum-correctness.md)。独立参考不得复用候选算法。禁止为通过测试而修改 oracle、golden、输入规模或容差。
+- 涉及设备生命周期、分布式或失败归因时读 [证据与诊断](references/evidence-and-performance.md)。追溯设计依据时再读 [历史来源](references/sources-and-adaptation.md)。
 
-## 三档阶梯：按改动面选最低充分档位
+## 执行和交付
 
-统一入口 `scripts/run_tests.sh <fast|premerge|extended>`，档位累计，成本差两个数量级。**默认从最低充分档位起，上调要有明确理由；重量级档位不是"更稳妥"，只是更慢。**
+按 [构建、筛选与注册](references/coverage-and-execution.md) 确认预设和实际用例。优先定向复现，再按影响面扩展到
+`bash scripts/run_tests.sh fast`、`premerge` 或 `extended`。运行 GPU 前按项目要求取得共享锁并核对节点空闲。
+纯文档修改核对相关链接和示例。脚本改动验证实际分支和错误路径。
 
-| 档位 | 实测成本 | 内容 | 何时运行 |
-| --- | --- | --- | --- |
-| fast | ≈16 s（138 项） | 纯 CPU 单元 + 依赖守卫 + CLI | 每轮修改的默认反馈；文档/脚本/纯逻辑改动通常到此为止 |
-| premerge | ctest ≈1 min + 两固定构建全目标 | + 小规模 HIP/codec/公共 API/最小 MPI、Debug 契约负例 | 改动触及 HIP kernel、runtime 执行路径、公共 API、MPI 会话；或合入前 |
-| extended | ≈44 min（含冻结基线腿 ≈9 min、临时 profiling 构建） | + 4/8 rank、24q 语料、集体探针、冻结基线 | 改动触及交换层/window_driver/distributed_simulator、codec 误差界；或里程碑/发布验收 |
-
-加快进度的首选是缩小范围，不是升档：
-
-- 定向运行：任意档位透传 `-- -R '<正则>'`（如 `run_tests.sh premerge -- -R 'd4' --output-on-failure`）；extended 即使定向也要先付三构建成本，排查优先在 premerge 档。
-- 最快内环：只构建受影响目标再跑单用例（`cmake --build build/dtk-hip-release --target <目标> -j` 后 `ctest --preset dtk-hip-release -R '<名字>'`），不经整档。
-- 某档失败先 `-R` 定向复现、修复，再跑一次所在档确认；不反复整档重跑。
-- 只改文档/注释/脚本时不跑设备档；fast 的 deps_guard 已覆盖依赖边界。
-
-## 写能检测错误的测试
-
-- 一个用例说明一个行为或失败模式；用小型参数化覆盖相关维度。确定 seed，同时保存实际电路和参数，避免只靠随机库重放。
-- bug 修复尽可能先在原始实现复现，再证明修复后通过；保留失败输入成为回归。对已有脏工作区，不用 reset/checkout 覆盖其他改动。
-- 数学 reference 不复用候选的门 kernel、位映射、planner 或 codec。跨 CPU/HIP 一致只是一项证据，共享实现仍可能一起出错。
-- 断言值、状态、异常或契约内资源行为。只打印、只检查返回 0、只断言 mock 被调用、只比较容器赋值，不足以验证数值执行。
-- 改优化路径既检查输出，也确认该用例实际触发了该路径；关闭优化和未触发的对照有助于定位错误。
-- 不默默改变 oracle、golden、seed、shots、规模或容差让失败变绿。合法契约更新时说明原因，独立重算并审阅差异。
-- 测试数据默认小而本地可得，不要求下载全部参考项目或将它们全部编译。外部模拟器适配放在测试侧，记录版本和语义转换。
-
-## 运行并保留证据
-
-先配置和构建所选预设，确认 CTest 收集到预期用例，再执行最窄相关测试；修复后运行表中所需相邻和集成回归。CPU debug/release 覆盖算术和运行行为；新增 HIP 代码在真正可见的 DTK 设备上验证。
-
-HIP 非交互会话先 `source /opt/dtk/env.sh`。CPU 独立构建按仓库 CPU 路径，不主动注入 DTK；已加载环境的 CPU 成功不能单独证明完全脱离 HIP。
-
-区分 `PASS`、`FAIL`、`SKIP`、`BLOCKED`、`NOT_RUN`；零收集、过滤漏测、全跳过和只有配置成功都不是通过。必需硬件路径缺设备时可完成 CPU 工作，但结论须为部分验证。只有运行完成、有效断言通过的用例才计入成功。
-
-## 交付门槛
-
-报告本次行为、新增/修改用例及它防止的错误，附测试类型与所需硬件、源码身份、实际命令、收集/执行/跳过数量、退出码、日志位置及误差指标。尚未运行的硬件/规模写明具体原因和待运行命令。现有未提交工程需记录 relevant diff/文件摘要，单独 HEAD 不足以标识被测代码。
-
-必要用例出现数值不匹配、NaN/Inf、超时、资源泄漏或性能超出既定预算时保留失败，不用重试覆盖第一次结果。修复后重跑受影响范围；要求均满足才报告本次改动验证完成。
+运行测试时报告实际命令、执行和跳过数量、结果及缺口。区分 `PASS`、`FAIL`、`SKIP`、`BLOCKED`、`NOT_RUN`。
+零收集、全跳过和仅编译成功均不能证明行为通过。设备不可用时继续 CPU 验证，列出待跑命令。
+保留首次失败及复测记录。正式验收补充源码身份（含相关未提交差异）、构建、环境、退出码、日志与数值指标。

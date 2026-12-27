@@ -1,82 +1,50 @@
-## Repository Guidelines
+# CompQSim
 
-Before running any performance benchmarks, always check whether other workloads or processes are using the target nodes. Avoid nodes with active workloads and select idle nodes to ensure reliable and reproducible measurements.
+## Scope and evidence
 
-### Skills
+- Inspect the relevant source, diff, failure or document first. Check assumptions against evidence.
+- Read the applicable `.agents/skills/<name>/SKILL.md` before acting on a matching task.
+  Use explicitly requested skills. Load supporting references only as needed.
+  If no skill applies, continue with the relevant project files.
+- Prefer the simplest correct change. Follow local conventions and preserve user edits,
+  failure records and unrelated files.
+- For complex or risky work, state material assumptions, a short plan and verification criteria.
+  Ask only when a missing decision materially affects the result.
+- Get explicit maintainer approval before architectural refactoring or creating or changing skills.
+  Treat redesigns of public contracts, block protocols or cross-module ownership as architectural changes.
+  For issues outside scope, report the impact, proposed fix, benefits, risks and affected modules.
 
-The `.agents/skills/` directory contains structured guides for common repository tasks. Skills are mandatory context, not optional reference material.
+## Project contracts
 
-For every task, follow this order:
+- See `docs/architecture.md` for ownership and execution. Persist encoded blocks.
+  Materialize dense amplitudes only in temporary device workspaces. Exchange encoded block
+  payloads via RCCL with MPI coordination.
+- Use one MPI rank per device and the same SPMD path for single and multiple ranks.
+  Call collective queries with identical arguments in the same order on every rank.
+  `stats()` and `num_qubits()` are local reads. See `include/compqsim/result.hpp`.
+- Preserve the distinction between coordinated configuration errors and execution failures
+  that require a rank-local diagnostic and `MPI_Abort(42)`.
+- Keep device allocation out of planner and gate indexing and codec algorithms out of runtime.
+  Keep HIP and MPI types out of public headers and core. Use C++17 and target-scoped CMake settings.
+  Check dependency changes with `bash scripts/check_deps.sh`.
+- For builds and tests, use the current sections of `docs/development.md` and `tests/COVERAGE.md`.
+  Verify presets and commands against `CMakePresets.json`, `scripts/run_tests.sh` and the test
+  registrations in `CMakeLists.txt` or the CMake files it includes.
+  Flag discrepancies between intended contracts and actual behavior.
 
-1. **Inspect the relevant artifact first.** Read the commit, PR, error log, source file, test output, or other material involved in the task before reasoning about it.
+## Verification and resources
 
-2. **Load the relevant skill.** Identify the applicable skill from `.agents/skills/` and read its `SKILL.md`.
-
-3. **Reason and act.** Only after the relevant skill has been loaded should you diagnose the issue, propose a plan, modify code, or provide an answer.
-
-Do not skip or reorder these steps. Infer the appropriate skill from the task and repository context; do not wait for the user to name it.
-
-## Engineering Principles
-
-Before acting, evaluate the task independently.
-
-Identify flawed assumptions, missing information, risks, trade-offs, and plausible alternatives. Do not simply agree with the request.
-
-Distinguish clearly between facts, inferences, and opinions. If you disagree with an assumption or proposed approach, explain why.
-
-### 1. Think Before Coding
-
-Do not make silent assumptions.
-
-Before implementation:
-
-- State important assumptions and uncertainties.
-- Identify ambiguous requirements rather than choosing an interpretation silently.
-- Prefer simpler approaches when they satisfy the requirements.
-- Ask questions only when missing information materially affects implementation.
-- For multi-step tasks, provide a short plan and define how each step will be verified.
-
-### 2. Simplicity First
-
-Use the minimum implementation necessary to solve the requested problem.
-
-- Do not add features that were not requested.
-- Avoid unnecessary abstractions, configurability, and speculative error handling.
-- Prefer the simplest correct implementation.
-- Simplify solutions that are clearly more complex than necessary.
-
-### 3. Surgical Changes
-
-Modify only what the task requires.
-
-- Do not refactor, reformat, rename, or clean up unrelated code.
-- Follow the existing code style and repository conventions.
-- Remove only code that becomes unused as a direct result of the requested change.
-- Report unrelated issues instead of fixing them unless explicitly requested.
-
-Every changed line should be traceable to the task.
-
-### 4. Goal-Driven Execution
-
-Define measurable success criteria and verify them.
-
-Examples:
-
-- Reproduce bugs before fixing them when practical.
-- Test validation logic against invalid inputs.
-- Ensure refactors preserve existing behavior.
-- Run the relevant tests, checks, builds, benchmarks, or static analysis required by the task.
-
-Do not consider a task complete until the relevant verification has passed, or clearly report what could not be verified and why.
-
-## Repository Evolution
-
-This repository is under active development. Its architecture, module boundaries, interfaces, and repository-level Skills are still evolving.
-
-If development reveals architectural issues, recurring problems, missing workflows, or reusable engineering practices:
-
-- Do not perform architectural refactoring or create or modify Skills without explicit approval.
-- Report the issue, proposed solution, rationale, expected benefits, risks, and affected scope.
-- Make architectural or Skill changes only after explicit maintainer approval.
-
-Continuous improvement is encouraged, but architecture and Skill evolution must remain reviewable and controlled.
+- Use `qsim-test` for test selection, bug fixes and behavior changes. Reproduce bugs when practical.
+  Configure the preset if needed. For broad CPU feedback use `bash scripts/run_tests.sh fast`.
+  Production simulation requires HIP and MPI. For documentation edits check affected links and examples.
+- For codec changes consult `docs/fidelity-profiles.md`. Never weaken independent references,
+  thresholds or golden data to make a test pass. Check path activation and retained output when
+  claiming codec coverage.
+- Use `qsim-performance-benchmark` for performance comparisons and multicard acceptance.
+  Use device-specific skills for matching toolchain, communication or kernel tasks.
+- Follow the project GPU locking procedure. Before any benchmark, check workloads on all target
+  nodes with `bash scripts/check_nodes_idle.sh`, passing remote hosts as additional arguments.
+  Keep the log and verify active jobs. Use only idle nodes. If uncertain, defer measurement.
+  Never stop other workloads.
+- Verify the affected behavior and report actual results and remaining gaps. Empty selections
+  and skipped tests cannot establish a pass. Continue independent work if hardware is unavailable.

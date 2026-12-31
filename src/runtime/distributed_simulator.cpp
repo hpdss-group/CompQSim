@@ -86,11 +86,24 @@ constexpr std::uint64_t RunStats::* kSummedStats[] = {
     &RunStats::oom_recovered,
     &RunStats::oom_spilled,
     &RunStats::device_reuse_hits,
+    &RunStats::committed_rounded_bytes,
+    &RunStats::committed_fragmentation_bytes,
+    &RunStats::host_retiring_bytes,
+    &RunStats::host_idle_reclaimable_bytes,
+    &RunStats::host_idle_reusable_only_bytes,
+    &RunStats::device_idle_reclaimable_bytes,
+    &RunStats::device_idle_reusable_only_bytes,
+    &RunStats::device_idle_free_failed_bytes,
+    &RunStats::device_retiring_bytes,
+    &RunStats::host_returned_bytes,
+    &RunStats::device_returned_bytes,
 };
 
 constexpr std::uint64_t RunStats::* kMaxStats[] = {
     &RunStats::stages,
     &RunStats::host_peak_transient_bytes,
+    &RunStats::host_peak_bytes,
+    &RunStats::host_committed_peak_bytes,
     &RunStats::device_pool_peak_bytes,
     &RunStats::comm_rounds,
     &RunStats::comm_waves,
@@ -360,6 +373,9 @@ void reduce_run_stats(RunStats& merged, const Options& effective,
   if constexpr (kProfiling) {
     merged.host_peak_transient_bytes =
         memory::MemoryManager::instance().host_transient_peak();
+    merged.host_peak_bytes = memory::MemoryManager::instance().host_peak_bytes();
+    merged.host_committed_peak_bytes =
+        memory::MemoryManager::instance().host_committed_peak_bytes();
     reduce_global_stats(merged);
   }
 }
@@ -574,7 +590,19 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       schedule.shift = executor_policy == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
       seed.emplace(execution_plan.layout, execution_plan.stages.front().inner, schedule);
     }
-    initialize_state(state, effective, *context, &reclaim_fn, seed ? &*seed : nullptr);
+    {
+      // Single coordinated initialization admission: each rank commits its
+      // actual device placement and prices the Host remainder once before
+      // publication. The reduction is unconditional so participation never
+      // diverges across ranks.
+      auto init_plan = prepare_initialization(state, effective, &reclaim_fn,
+                                              seed ? &*seed : nullptr);
+      if (!communication::allreduce_and(init_plan.admitted)) {
+        throw UniformConfigError("initialization host budget exceeded");
+      }
+      initialize_state(state, effective, *context, std::move(init_plan),
+                       seed ? &*seed : nullptr);
+    }
     if (!seed) seed.emplace(StageDistribution::initial(execution_plan.layout, R));
     runtime::reclaim_host_pressure(effective);
     check_host_budget(effective, 0, 0);

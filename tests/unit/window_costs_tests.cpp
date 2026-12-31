@@ -54,7 +54,7 @@ class AdmissionAllocator final : public mem::DeviceAllocator {
   void* allocate(std::uint64_t) override {
     return reinterpret_cast<void*>(std::uintptr_t{0x100000} + ++allocations_ * 0x10000);
   }
-  void deallocate(void*) override {}
+  bool deallocate(void*) override { return true; }
   std::uint64_t free_bytes() const override { return total; }
   std::uint64_t total_bytes() const override { return total; }
   void copy_d2h(const void*, void*, std::uint64_t) override {}
@@ -315,15 +315,13 @@ TEST_CASE("stage alias plan routes first-touch owner transfers and local metadat
   rank0_state.publish(std::move(alias_block));
   CompressedState rank1_state = make_state(layout, 1, 2, 5, {});
   const auto source_flow = plan_input_flow(it, window, current, rank0_state,
-                                           it.blocks_per_group(), 0, nullptr, nullptr,
-                                           &source_plan);
+                                           it.blocks_per_group(), 0, nullptr, &source_plan);
   CHECK(source_flow.expected_arrivals == 0);
   REQUIRE(source_flow.outbound.size() == 1);
   REQUIRE(source_flow.outbound[0].blocks.size() == 1);
   CHECK(source_flow.outbound[0].blocks[0]->id == 6);  // alias metadata not sent
   const auto dest_flow = plan_input_flow(it, window, current, rank1_state,
-                                         it.blocks_per_group(), 1, nullptr, nullptr,
-                                         &dest_plan);
+                                         it.blocks_per_group(), 1, nullptr, &dest_plan);
   CHECK(dest_flow.expected_arrivals == 1);
   CHECK(std::find(dest_flow.owner_arrival_ids.begin(), dest_flow.owner_arrival_ids.end(), 6) !=
         dest_flow.owner_arrival_ids.end());
@@ -359,17 +357,16 @@ TEST_CASE("local alias synthesis avoids the window kAlias envelope charge",
   const WindowSchedule window = scheduler.schedule(schedule, 1, 1);
   CompressedState state = make_state(layout, 1, 2, 5, {3});
   const auto without = transient_footprints(it, window, current, state,
-                                            it.blocks_per_group(), 100, 1, nullptr, nullptr,
-                                            nullptr);
+                                            it.blocks_per_group(), 100, 1, nullptr, nullptr);
   const auto with = transient_footprints(it, window, current, state,
-                                         it.blocks_per_group(), 100, 1, nullptr, nullptr,
-                                         &plan);
+                                         it.blocks_per_group(), 100, 1, nullptr, &plan);
   REQUIRE(without.size() == 1);
   CHECK(with[0] < without[0]);
   CHECK(without[0] - with[0] == 100 + kMaxEnvelopeBytes);
 }
 
-TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {
+TEST_CASE("window direct enumeration derives flow and costs from the source distribution",
+          "[window-costs]") {
   const StateLayout layout(7, 2);
   const std::vector<std::uint32_t> inner{2};
   const BlockGroupIterator it(layout, inner);
@@ -410,48 +407,47 @@ TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {
         if (full.group_count() > 1) windows.push_back(full.prefix(1));
         for (const WindowSchedule& window : windows) {
           for (int me = 0; me < ranks; ++me) {
-            CompressedState sparse_state = make_rank_state(me);
-            const auto local_index =
-                StageLocalIndex::build(it, sched, sparse_state);
-            CompressedState fallback_state = make_rank_state(me);
-
-            const auto flow_sparse = plan_input_flow(it, window, source, sparse_state, bpg, me,
-                                                     &registry, &local_index);
-            const auto flow_fallback = plan_input_flow(it, window, source, fallback_state, bpg,
-                                                       me, &registry, nullptr);
-            CHECK(flow_sparse.expected_arrivals == flow_fallback.expected_arrivals);
-            CHECK(flow_sparse.sent_ids == flow_fallback.sent_ids);
-            CHECK(flow_sparse.local_input_ids == flow_fallback.local_input_ids);
-            REQUIRE(flow_sparse.outbound.size() == flow_fallback.outbound.size());
-            for (std::size_t oi = 0; oi < flow_sparse.outbound.size(); ++oi) {
-              CHECK(flow_sparse.outbound[oi].dst == flow_fallback.outbound[oi].dst);
-              REQUIRE(flow_sparse.outbound[oi].blocks.size() ==
-                      flow_fallback.outbound[oi].blocks.size());
-              for (std::size_t bi = 0; bi < flow_sparse.outbound[oi].blocks.size(); ++bi) {
-                CHECK(flow_sparse.outbound[oi].blocks[bi]->id ==
-                      flow_fallback.outbound[oi].blocks[bi]->id);
+            CompressedState state = make_rank_state(me);
+            std::set<BlockId> expected_sent;
+            std::uint64_t expected_arrivals = 0;
+            std::uint64_t local_blocks = 0;
+            for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+              const auto group = window.group_at(i);
+              const int executor = window.executor_at(i);
+              for (std::uint64_t r = 0; r < bpg; ++r) {
+                const BlockId id = it.block_id(group, r);
+                const bool held_here = source.holder(id) == me;
+                if (executor == me) {
+                  ++local_blocks;
+                  if (!held_here && registry.count({id, me}) == 0) ++expected_arrivals;
+                } else if (held_here && registry.count({id, executor}) == 0) {
+                  expected_sent.insert(id);
+                }
               }
             }
 
-            const auto footprints_sparse = transient_footprints(
-                it, window, source, sparse_state, bpg, 100, me, &registry, &local_index);
-            const auto footprints_fallback = transient_footprints(
-                it, window, source, fallback_state, bpg, 100, me, &registry, nullptr);
-            CHECK(footprints_sparse == footprints_fallback);
+            const auto flow = plan_input_flow(it, window, source, state, bpg, me, &registry);
+            CHECK(flow.expected_arrivals == expected_arrivals);
+            CHECK(std::set<BlockId>(flow.sent_ids.begin(), flow.sent_ids.end()) ==
+                  expected_sent);
+            std::set<BlockId> outbound_ids;
+            for (const auto& peer : flow.outbound) {
+              for (const auto* block : peer.blocks) outbound_ids.insert(block->id);
+            }
+            CHECK(outbound_ids == expected_sent);
+
+            const auto footprints = transient_footprints(it, window, source, state, bpg, 100,
+                                                         me, &registry);
+            CHECK(footprints.size() == window.group_count());
 
             for (const bool transactional : {false, true}) {
-              const auto costs_sparse = persistent_prefix_costs(
-                  it, window, source, sparse_state, bpg, 100, me, transactional, 100, 13,
-                  &registry, &local_index);
-              const auto costs_fallback = persistent_prefix_costs(
-                  it, window, source, fallback_state, bpg, 100, me, transactional, 100, 13,
-                  &registry, nullptr);
-              REQUIRE(costs_sparse.size() == costs_fallback.size());
-              for (std::size_t ci = 0; ci < costs_sparse.size(); ++ci) {
-                CHECK(costs_sparse[ci].payload_blocks == costs_fallback[ci].payload_blocks);
-                CHECK(costs_sparse[ci].block_capacity == costs_fallback[ci].block_capacity);
-                CHECK(costs_sparse[ci].host_only == costs_fallback[ci].host_only);
-              }
+              const auto costs = persistent_prefix_costs(it, window, source, state, bpg, 100,
+                                                         me, transactional, 100, 13, &registry);
+              REQUIRE(costs.size() == window.group_count());
+              const std::uint64_t rounded = mem::MemoryManager::round_capacity(100);
+              const std::uint64_t pending_blocks = (100 - 1) / rounded + 1;
+              CHECK(costs.back().payload_blocks == pending_blocks + local_blocks);
+              for (const auto& cost : costs) CHECK(cost.block_capacity == rounded);
             }
           }
         }
@@ -461,65 +457,70 @@ TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {
   }
 }
 
-TEST_CASE("stage local index retire set is held plus alias-only extras",
+TEST_CASE("direct window enumeration retires held blocks plus alias-only extras",
           "[window-costs]") {
   const StateLayout layout(6, 2);
   const BlockGroupIterator it(layout, {2});
   const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
-  // 本 rank 持有 {1,5,9};alias 表含已持有(5,重复项)、未持有(7,3)与重复(7)。
-  CompressedState state = make_state(layout, 0, 2, 5, {1, 5, 9});
+  const WindowScheduler scheduler(2);
+  const std::set<BlockId> held{1, 5, 9};
   const std::vector<std::pair<BlockId, BlockId>> alias_table{
       {5, 1}, {7, 5}, {3, 9}, {7, 5}};
 
-  const auto idx = StageLocalIndex::build(it, sched, state, &alias_table);
-  const auto ids = [&](const StageLocalIndex& index, const StageLocalIndex::Rows& rows) {
-    std::vector<BlockId> out;
-    index.for_window(rows, 0, it.group_count(),
-                     [&](std::uint64_t, BlockId id) { out.push_back(id); });
+  const auto collect = [&](bool with_alias) {
+    std::set<BlockId> out;
+    std::set<BlockId> seen;
+    for (std::uint64_t visit = 0; visit < it.group_count(); ++visit) {
+      const auto window = scheduler.schedule(sched, visit, 1);
+      const auto group = window.group_at(0);
+      for (std::uint64_t slot = 0; slot < it.blocks_per_group(); ++slot) {
+        const BlockId id = it.block_id(group, slot);
+        const bool alias_extra =
+            with_alias && held.count(id) == 0 &&
+            std::any_of(alias_table.begin(), alias_table.end(),
+                        [&](const auto& pair) { return pair.first == id; });
+        if ((held.count(id) != 0 || alias_extra) && seen.insert(id).second) out.insert(id);
+      }
+    }
     return out;
   };
-  CHECK(ids(idx, idx.held) == std::vector<BlockId>{1, 5, 9});
-  CHECK(ids(idx, idx.retire_extra) == std::vector<BlockId>{3, 7});
-  const auto plain = StageLocalIndex::build(it, sched, state);
-  CHECK(ids(plain, plain.held) == ids(idx, idx.held));
-  CHECK(ids(plain, plain.retire_extra).empty());
+  CHECK(collect(false) == held);
+  CHECK(collect(true) == std::set<BlockId>{1, 3, 5, 7, 9});
 
   // Zero-length payload must not throw in owner_transfer_charge.
   CHECK(owner_transfer_charge(0, 7, true) == 43);
   CHECK(owner_transfer_charge(0, 7, false) == 43);
 }
 
-TEST_CASE("stage local index preserves visit order and the exclusive end at full key width",
+TEST_CASE("direct window enumeration reaches sparse blocks at the last visit",
           "[window-costs]") {
-  // 33 id bits + 31 visit bits fill uint64_t exactly. With 34 id bits
-  // the last visit must not wrap into an earlier one.
+  // Direct enumeration has no packed (visit,id) key, so the 33/34-bit
+  // boundary is now a sparse-window reachability check: the first and last
+  // windows must be found without scanning or allocating for every block.
   for (const unsigned d : {33u, 34u}) {
     CAPTURE(d);
     const StateLayout layout(d + 2, 2);
-    const BlockGroupIterator it(layout, {3, 5});  // Slots occupy id bits 1 and 3.
+    const BlockGroupIterator it(layout, {3, 5});
     const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
+    const WindowScheduler scheduler(2);
     const auto last = layout.num_blocks() - 1;
     const auto end = it.group_count();
-    const auto state = make_state(layout, 0, 2, 5, {0, 1, 2, 4, 8, 9, 10, last - 2, last});
-    const std::vector<std::pair<BlockId, BlockId>> aliases{
-        {3, 1}, {last, 1}, {last - 8, 1}, {3, 1}};
-    const auto index = StageLocalIndex::build(it, sched, state, &aliases);
-    CHECK(std::holds_alternative<StageLocalIndex::PackedRows>(index.held) == (d == 33));
-    const auto window = [&](const StageLocalIndex::Rows& rows, std::uint64_t a, std::uint64_t b) {
-      std::vector<BlockId> result;
-      index.for_window(rows, a, b, [&](std::uint64_t visit, BlockId id) {
-        CHECK(visit >= a);
-        CHECK(visit < b);
-        result.push_back(id);
-      });
-      return result;
+    const std::set<BlockId> held{0, 1, 2, 4, 8, 9, 10, last - 2, last};
+    const auto direct_ids = [&](std::uint64_t visit, std::uint64_t count) {
+      std::set<BlockId> out;
+      const auto window = scheduler.schedule(sched, visit, count);
+      for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+        const auto group = window.group_at(i);
+        for (std::uint64_t slot = 0; slot < it.blocks_per_group(); ++slot) {
+          const BlockId id = it.block_id(group, slot);
+          if (held.count(id) != 0) out.insert(id);
+        }
+      }
+      return out;
     };
-    CHECK(window(index.held, 0, 2) == std::vector<BlockId>{0, 2, 8, 10, 1, 9});
-    CHECK(window(index.held, 2, 3) == std::vector<BlockId>{4});
-    CHECK(window(index.held, 3, end - 1).empty());
-    CHECK(window(index.held, end - 1, end) == std::vector<BlockId>{last - 2, last});
-    CHECK(window(index.held, end, end).empty());
-    CHECK(window(index.retire_extra, 0, end) == std::vector<BlockId>{3, last - 8});
+    CHECK(direct_ids(0, 2) == std::set<BlockId>{0, 1, 2, 8, 9, 10});
+    CHECK(direct_ids(2, 1) == std::set<BlockId>{4});
+    CHECK(direct_ids(end - 1, 1) == std::set<BlockId>{last - 2, last});
   }
 }
 
@@ -538,7 +539,7 @@ TEST_CASE("persistent staging delta tracks host outbound payloads, not envelopes
   CompressedState source = make_state(layout, 0, 2, kPayload, all_ids(layout));
   const auto costs_at = [&](std::uint64_t current_staging) {
     return persistent_prefix_costs(it, window, dist, source, it.blocks_per_group(), kPayload, 0,
-                                   false, 0, 0, nullptr, nullptr, nullptr, current_staging);
+                                   false, 0, 0, nullptr, nullptr, current_staging);
   };
   const auto costs = costs_at(0);
   const auto covered = costs_at(2 * kPayload);
@@ -561,10 +562,9 @@ TEST_CASE("persistent staging delta is gated to sharded states", "[window-costs]
   CompressedState solo = make_state(layout, 0, 1, kPayload, all_ids(layout));
   const auto sharded_costs = persistent_prefix_costs(
       it, window, dist, sharded, it.blocks_per_group(), kPayload, 0, false, 0, 0, nullptr,
-      nullptr, nullptr, 0);
+      nullptr, 0);
   const auto solo_costs = persistent_prefix_costs(it, window, dist, solo, it.blocks_per_group(),
-                                                  kPayload, 0, false, 0, 0, nullptr, nullptr,
-                                                  nullptr, 0);
+                                                  kPayload, 0, false, 0, 0, nullptr, nullptr, 0);
   // 同一窗口:分片状态多计两块出边 staging(2x4096),单 rank 状态零计价。
   CHECK(sharded_costs.back().host_only - solo_costs.back().host_only == 2 * kPayload);
 }
@@ -725,15 +725,15 @@ TEST_CASE("footprint pricing must precede registering delivered owner keys",
   const WindowSchedule window = scheduler.schedule(schedule, 0, 2);
   CompressedState state = make_state(layout, 1, 2, 5, {1, 3});
   OwnerRegistry registry;
-  const auto flow = plan_input_flow(it, window, current, state, it.blocks_per_group(),
-                                    1, &registry, nullptr, &plan);
+  const auto flow = plan_input_flow(it, window, current, state, it.blocks_per_group(), 1,
+                                    &registry, &plan);
   REQUIRE_FALSE(flow.delivered_owner_keys.empty());
 
   const auto fp_before_register = transient_footprints(
-      it, window, current, state, it.blocks_per_group(), 100, 1, &registry, nullptr, &plan);
+      it, window, current, state, it.blocks_per_group(), 100, 1, &registry, &plan);
   for (const auto& key : flow.delivered_owner_keys) registry.insert(key);
   const auto fp_after_register = transient_footprints(
-      it, window, current, state, it.blocks_per_group(), 100, 1, &registry, nullptr, &plan);
+      it, window, current, state, it.blocks_per_group(), 100, 1, &registry, &plan);
 
   REQUIRE(fp_before_register.size() == 2);
   REQUIRE(fp_after_register.size() == 2);

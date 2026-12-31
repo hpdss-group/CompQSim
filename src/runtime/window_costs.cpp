@@ -37,15 +37,7 @@ bool registry_hit(const OwnerRegistry* registry, BlockId id, int dest) {
 template <typename OnHeld>
 void for_each_window_held(const BlockGroupIterator& it, const WindowSchedule& window,
                           const StageDistribution& source, std::uint64_t bpg, int me,
-                          const StageLocalIndex* local_index, OnHeld&& on_held) {
-  if (local_index != nullptr) {
-    local_index->for_window(local_index->held, window.visit_begin(), window.visit_end(),
-                            [&](std::uint64_t visit, BlockId id) {
-      const auto i = visit - window.visit_begin();
-      on_held(i, window.executor_at(i), id);
-    });
-    return;
-  }
+                          OnHeld&& on_held) {
   for (std::uint64_t i = 0; i < window.group_count(); ++i) {
     const std::uint64_t g = window.group_at(i);
     const int executor = window.executor_at(i);
@@ -59,15 +51,7 @@ void for_each_window_held(const BlockGroupIterator& it, const WindowSchedule& wi
 template <typename OnLocalGroup>
 void for_each_window_local_group(const BlockGroupIterator& it, const WindowSchedule& window,
                                  std::uint64_t bpg, int me,
-                                 const StageLocalIndex* local_index,
                                  OnLocalGroup&& on_local_group) {
-  if (local_index != nullptr) {
-    if (const auto local_idx = window.local_index(me)) {
-      const std::uint64_t g = window.group_at(*local_idx);
-      for (std::uint64_t r = 0; r < bpg; ++r) on_local_group(*local_idx, it.block_id(g, r));
-    }
-    return;
-  }
   for (std::uint64_t i = 0; i < window.group_count(); ++i) {
     if (window.executor_at(i) != me) continue;
     const std::uint64_t g = window.group_at(i);
@@ -109,10 +93,9 @@ class WindowTransferPlanner {
   WindowTransferPlanner(const BlockGroupIterator& it, const WindowSchedule& window,
                         const StageDistribution& source, const CompressedState& state,
                         std::uint64_t bpg, int me, const OwnerRegistry* registry,
-                        const StageLocalIndex* local_index,
                         const StageAliasPlan* alias_plan)
       : it_(it), window_(window), source_(source), state_(state), bpg_(bpg), me_(me),
-        registry_(registry), local_index_(local_index), alias_plan_(alias_plan),
+        registry_(registry), alias_plan_(alias_plan),
         owner_events_(alias_plan_
                           ? alias_plan_->transfers_in_window(
                                 window.visit_begin(), window.visit_end(), registry, me)
@@ -120,7 +103,7 @@ class WindowTransferPlanner {
 
   void run() {
     // 1) Held blocks on this rank that target a remote executor.
-    for_each_window_held(it_, window_, source_, bpg_, me_, local_index_,
+    for_each_window_held(it_, window_, source_, bpg_, me_,
                          [&](std::uint64_t i, int executor, BlockId id) {
                            if (executor == me_) {
                              if constexpr (kContractChecks) local_input_.insert(id);
@@ -145,7 +128,7 @@ class WindowTransferPlanner {
                          });
     // 2) Local groups on this rank: identify arrivals, cache hits and local
     // kAlias synthesis.
-    for_each_window_local_group(it_, window_, bpg_, me_, local_index_,
+    for_each_window_local_group(it_, window_, bpg_, me_,
                                 [&](std::uint64_t i, BlockId id) {
                                   PlannedLocalBlock local;
                                   local.position = i;
@@ -207,7 +190,6 @@ class WindowTransferPlanner {
   std::uint64_t bpg_;
   int me_;
   const OwnerRegistry* registry_;
-  const StageLocalIndex* local_index_;
   const StageAliasPlan* alias_plan_;
   std::vector<OwnerTransferEvent> owner_events_;
   std::vector<PlannedLocalBlock> local_blocks_;
@@ -304,42 +286,6 @@ std::vector<OwnerTransferEvent> StageAliasPlan::transfers_in_window(
   return result;
 }
 
-StageLocalIndex StageLocalIndex::build(
-    const BlockGroupIterator& it, const StageSchedule& schedule,
-    const CompressedState& state,
-    const std::vector<std::pair<BlockId, BlockId>>* alias_table) {
-  StageLocalIndex idx;
-  idx.id_bits_ = static_cast<unsigned>(it.layout().num_qubits - it.layout().block_qubits);
-  idx.id_mask_ = it.layout().num_blocks() - 1;
-  const auto fill = [&](auto& held, auto& extra, auto encode) {
-    const auto key = [&](BlockId id) {
-      return encode(schedule.visit_index(it.locate(id).group), id);
-    };
-    held.reserve(state.held_count());
-    state.for_each_held([&](BlockId id, const compression::CompressedBlock&) {
-      held.push_back(key(id));
-    });
-    std::sort(held.begin(), held.end());
-    if (!alias_table || alias_table->empty()) return;
-    std::decay_t<decltype(held)> aliases;
-    aliases.reserve(alias_table->size());
-    for (const auto& alias : *alias_table) aliases.push_back(key(alias.first));
-    std::sort(aliases.begin(), aliases.end());
-    const auto end = std::unique(aliases.begin(), aliases.end());
-    std::set_difference(aliases.begin(), end, held.begin(), held.end(),
-                        std::back_inserter(extra));
-  };
-  const auto max_visit = std::numeric_limits<std::uint64_t>::max() >> idx.id_bits_;
-  if (it.group_count() - 1 <= max_visit) {
-    fill(std::get<PackedRows>(idx.held), std::get<PackedRows>(idx.retire_extra),
-         [&](std::uint64_t visit, BlockId id) { return (visit << idx.id_bits_) | id; });
-  } else {
-    fill(idx.held.emplace<WideRows>(), idx.retire_extra.emplace<WideRows>(),
-         [](std::uint64_t visit, BlockId id) { return Wide{visit, id}; });
-  }
-  return idx;
-}
-
 // 输入交换的发送意图与流量对价(单计数):
 //   到达核对以 expected_arrivals 与交换后块数一致为准;缺哪块由随后
 //   按组绑定的按 id 查找指出。发送意图持有指向本地持有块的非拥有指针:
@@ -350,15 +296,13 @@ StageLocalIndex StageLocalIndex::build(
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
                            std::uint64_t bpg, int me, const OwnerRegistry* registry,
-                           const StageLocalIndex* local_index,
                            const StageAliasPlan* alias_plan) {
   if constexpr (!kContractChecks) {
     // Both the source distribution and the scheduler assign every block to rank zero.
     if (state.shard_size() == 1) return {};
   }
   WindowFlow flow;
-  WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, local_index,
-                                alias_plan);
+  WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, alias_plan);
   planner.run();
   std::map<int, communication::OutboundBlocks> by_dst;
   for (const auto& [key, entry] : planner.entries()) {
@@ -408,10 +352,8 @@ std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
     const StageDistribution& source, const CompressedState& state,
     std::uint64_t bpg, std::uint64_t capacity_bound,
-    int me, const OwnerRegistry* registry, const StageLocalIndex* local_index,
-    const StageAliasPlan* alias_plan) {
-  WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, local_index,
-                                alias_plan);
+    int me, const OwnerRegistry* registry, const StageAliasPlan* alias_plan) {
+  WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, alias_plan);
   planner.run();
   std::vector<std::uint64_t> footprints(static_cast<std::size_t>(window.group_count()), 0);
   for (const auto& local : planner.local_blocks()) {
@@ -451,17 +393,16 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const CompressedState& state, std::uint64_t bpg,
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
-    const OwnerRegistry* registry, const StageLocalIndex* local_index,
-    const StageAliasPlan* alias_plan, std::uint64_t current_staging_bytes) {
+    const OwnerRegistry* registry, const StageAliasPlan* alias_plan,
+    std::uint64_t current_staging_bytes) {
   const std::uint64_t rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
   const std::uint64_t pending_blocks =
       pending_payload == 0 ? 0 : (pending_payload - 1) / rounded_capacity + 1;
   // 落点槽(round_capacity)+信封+块头;不再叠加 capacity_bound 上界
   // (同一落点在容量估算中已由 rounded_capacity 覆盖,旧 MPI 口径重复计价)。
   const std::uint64_t inbound_host_charge = kMaxEnvelopeBytes + rounded_capacity +
-      sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
-  WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, local_index,
-                                alias_plan);
+      memory::block_metadata_upper_bytes();
+  WindowTransferPlanner planner(it, window, source, state, bpg, me, registry, alias_plan);
   planner.run();
   const auto w = static_cast<std::size_t>(window.group_count());
   std::vector<std::uint64_t> delta_peak(w, 0), delta_host(w, 0), delta_staging(w, 0);
@@ -470,7 +411,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const bool replaces_block = !transactional && state.is_held(local.id);
     ++delta_peak[idx];
     if (!replaces_block)
-      delta_host[idx] += memory::kBlockMetaOverheadBytes;
+      delta_host[idx] += memory::block_metadata_upper_bytes();
     if (!local.held_here && !local.registry_hit && !local.local_synthesis) {
       delta_host[idx] += inbound_host_charge;
       delta_staging[idx] += capacity_bound;  // 入边落 Host 时的最坏 staging 需求
@@ -585,7 +526,6 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
   const std::uint64_t pending_payload = in.pending_payload;
   const std::uint64_t pending_meta = in.pending_meta;
   const OwnerRegistry* registry = in.registry;
-  const StageLocalIndex* local_index = in.local_index;
   const StageAliasPlan* alias_plan = in.alias_plan;
   const bool check_transient = window_budget != 0 || kContractChecks;
   const bool check_persistent =
@@ -594,8 +534,7 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
   std::vector<std::uint64_t> footprints;
   if (check_transient) {
     footprints = transient_footprints(it, candidate, source, state, bpg,
-                                      capacity_bound, me, registry, local_index,
-                                      alias_plan);
+                                      capacity_bound, me, registry, alias_plan);
     w = longest_admissible_prefix(footprints, window_budget);
   }
   const std::uint64_t transient_width = w;
@@ -603,8 +542,7 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
     const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
                                                bpg, capacity_bound, me,
                                                transactional, pending_payload, pending_meta,
-                                               registry, local_index, alias_plan,
-                                               in.current_staging_bytes);
+                                               registry, alias_plan, in.current_staging_bytes);
     while (w > 0 && !persistent_admissible(costs[w - 1], options, in.host_occupied_delta)) --w;
   }
   // Any persistent truncation (not only a zero width) may be caused by

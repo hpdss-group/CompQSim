@@ -107,19 +107,24 @@ class HipDeviceAllocator final : public DeviceAllocator {
     return p;
   }
 
-  void deallocate(void* p) override {
+  bool deallocate(void* p) override {
     if (p == nullptr) {
-      return;
+      return true;
     }
     // Deallocation runs on teardown/reclaim paths where throwing would
-    // terminate the process or skip ledger cleanup; mirror close_ipc_buffer.
-    // A failed hipSetDevice leaves nothing safe to free, so skip the free
-    // (and clear the pending error) instead of propagating an exception.
-    if (hipSetDevice(device_id_) == hipSuccess) {
-      static_cast<void>(hipFree(p));  // 释放失败不可恢复:不抛出双杀
-    } else {
+    // terminate the process or skip ledger cleanup; report failure instead
+    // so callers do not count the capacity as returned. A failed
+    // hipSetDevice leaves nothing safe to free.
+    if (hipSetDevice(device_id_) != hipSuccess) {
       static_cast<void>(hipGetLastError());
+      return false;
     }
+    const hipError_t err = hipFree(p);
+    if (err != hipSuccess) {
+      static_cast<void>(hipGetLastError());
+      return false;
+    }
+    return true;
   }
 
   std::uint64_t free_bytes() const override {

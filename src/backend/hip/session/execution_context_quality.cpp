@@ -243,10 +243,14 @@ void HipExecutionContext::begin_compression_stage(const CompressionStageConfig& 
                                  -1.L, 0.L, stage.numeric_bound}, stage.stage);
     if (!exact) structure_codec_->configure_budget_route_stage(stage.energy_lower_bound, stage.amplitudes);
   }
+  // The seal hook is pure peak sampling: keep it out of formal builds.
+  // Budget safety comes from the reserved bound, not from sampling.
+  if constexpr (kProfiling || kContractChecks) {
+    quality_state_.set_seal_peak_hook([this] { report_ledger(); });
+  }
   quality_state_.begin_stage(
       {stage.held_blocks, stage.blocks_per_group, stage.rank_count, exact, stage.schedule,
-       !options_.host_memory_budget_mb && !options_.window_host_budget_mb,
-       stage.reduce_only},
+       true, stage.reduce_only},
       [this](std::uint64_t additional) { require_host_capacity(additional); });
   report_ledger();
 }

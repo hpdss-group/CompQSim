@@ -8,7 +8,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "compqsim/options.hpp"
@@ -133,48 +132,6 @@ inline WindowFlow plan_routed_input_flow(
   return flow;
 }
 
-// Stage 级本地索引(仅含本 rank 持有或须由本 rank 退休的块,O(num_blocks / R)):
-// 按 (visit, slot, id) 升序,支持各窗口 O(local_in_window + bpg) 稀疏查询。
-struct StageLocalIndex {
-  // For a fixed visit, increasing slot bits occupy increasing inner bit
-  // positions. Sorting by (visit,id) thus preserves (visit,slot,id) order.
-  using Wide = std::pair<std::uint64_t, BlockId>;
-  using PackedRows = std::vector<std::uint64_t>;
-  using WideRows = std::vector<Wide>;
-  using Rows = std::variant<PackedRows, WideRows>;
-
-  Rows held;
-  Rows retire_extra;  // Sorted, unique alias ids not already in held.
-
-  static StageLocalIndex build(
-      const BlockGroupIterator& it, const StageSchedule& schedule,
-      const CompressedState& state,
-      const std::vector<std::pair<BlockId, BlockId>>* alias_table = nullptr);
-
-  template <class F>
-  void for_window(const Rows& rows, std::uint64_t first, std::uint64_t last, F&& emit) const {
-    const auto scan = [&](const auto& entries, auto visit, auto id) {
-      const auto less = [&](const auto& key, std::uint64_t v) { return visit(key) < v; };
-      auto pos = std::lower_bound(entries.begin(), entries.end(), first, less);
-      const auto end = std::lower_bound(pos, entries.end(), last, less);
-      for (; pos != end; ++pos) emit(visit(*pos), id(*pos));
-    };
-    if (const auto* packed = std::get_if<PackedRows>(&rows)) {
-      // Compare decoded visits: shifting the exclusive end can overflow
-      // even when the largest valid packed key fits exactly in 64 bits.
-      scan(*packed, [&](std::uint64_t key) { return key >> id_bits_; },
-           [&](std::uint64_t key) { return key & id_mask_; });
-    } else {
-      scan(std::get<WideRows>(rows), [](const Wide& key) { return key.first; },
-           [](const Wide& key) { return key.second; });
-    }
-  }
-
- private:
-  unsigned id_bits_ = 0;
-  BlockId id_mask_ = 0;
-};
-
 // 输入交换的发送意图与流量对价(单计数):到达核对以 expected_arrivals
 // 与交换后块数一致为准;发送意图持有指向本地持有块的非拥有指针,
 // begin() 打包即拷贝;发送完成的块随后撤销(最后一次使用之后)。
@@ -187,7 +144,6 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
                            const StageDistribution& source, CompressedState& state,
                            std::uint64_t bpg, int me,
                            const OwnerRegistry* registry = nullptr,
-                           const StageLocalIndex* local_index = nullptr,
                            const StageAliasPlan* alias_plan = nullptr);
 
 // 单个阶段起始 owner 传输的峰值增量(RCCL 口径,计划 C6):arena 双向容量已在
@@ -205,7 +161,6 @@ std::vector<std::uint64_t> transient_footprints(
     const StageDistribution& source, const CompressedState& state,
     std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, const OwnerRegistry* registry = nullptr,
-    const StageLocalIndex* local_index = nullptr,
     const StageAliasPlan* alias_plan = nullptr);
 
 struct PersistentPrefixCost {
@@ -223,7 +178,6 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const OwnerRegistry* registry = nullptr,
-    const StageLocalIndex* local_index = nullptr,
     const StageAliasPlan* alias_plan = nullptr,
     std::uint64_t current_staging_bytes = 0);
 
@@ -264,7 +218,6 @@ struct AdmissionInputs {
   std::uint64_t pending_payload = 0;
   std::uint64_t pending_meta = 0;
   const OwnerRegistry* registry = nullptr;
-  const StageLocalIndex* local_index = nullptr;
   const StageAliasPlan* alias_plan = nullptr;
   // 会话 transport 当前 pinned staging 占用(准入时由 pipeline 填入;默认 0)。
   std::uint64_t current_staging_bytes = 0;

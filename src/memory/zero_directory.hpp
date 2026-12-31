@@ -16,6 +16,7 @@ class ZeroPage {
   bool insert_word(unsigned index, std::uint64_t mask) noexcept {
     if (index >= bits_.size() || !mask || (bits_[index] & mask)) return false;
     bits_[index] |= mask;
+    count_ += static_cast<unsigned>(__builtin_popcountll(mask));
     return true;
   }
 
@@ -25,8 +26,11 @@ class ZeroPage {
     const std::uint64_t m = std::uint64_t{1} << (offset & 63u);
     if (!(w & m)) return false;
     w &= ~m;
+    --count_;
     return true;
   }
+
+  bool empty() const noexcept { return count_ == 0; }
 
   bool contains(unsigned offset) const {
     check(offset);
@@ -50,6 +54,7 @@ class ZeroPage {
     if (offset >= 1024u) throw std::out_of_range("ZeroPage offset out of range");
   }
   std::array<std::uint64_t, 16> bits_{};
+  unsigned count_ = 0;
 };
 
 class ZeroDirectory {
@@ -71,6 +76,7 @@ class ZeroDirectory {
     auto page = pages_.find(id >> 10);
     if (page == pages_.end() || !page->second.erase(static_cast<unsigned>(id & 1023))) return false;
     --size_;
+    if (page->second.empty()) pages_.erase(page);
     return true;
   }
 
@@ -82,9 +88,12 @@ class ZeroDirectory {
 
   std::uint64_t size() const noexcept { return size_; }
 
+  static constexpr std::uint64_t page_bytes() noexcept {
+    return sizeof(std::map<BlockId, ZeroPage>::value_type) + 4 * sizeof(void*);
+  }
+
   std::uint64_t bytes() const noexcept {
-    return static_cast<std::uint64_t>(pages_.size()) *
-           (sizeof(std::map<BlockId, ZeroPage>::value_type) + 4 * sizeof(void*));
+    return static_cast<std::uint64_t>(pages_.size()) * page_bytes();
   }
 
   template <class Fn>

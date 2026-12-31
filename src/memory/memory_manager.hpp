@@ -47,11 +47,27 @@ namespace memory {
 inline constexpr std::uint64_t kBlockMetaOverheadBytes =
     sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
 
-// 四口径核算。
+// Safe per-block metadata upper bound across representations: an explicit
+// block costs kBlockMetaOverheadBytes, while one isolated canonical zero
+// can cost a whole ZeroDirectory page.
+inline constexpr std::uint64_t block_metadata_upper_bytes() noexcept {
+  return kBlockMetaOverheadBytes > ZeroDirectory::page_bytes()
+             ? kBlockMetaOverheadBytes
+             : ZeroDirectory::page_bytes();
+}
+
+// 四口径核算。reserved_in_use 是活跃租出容量,不含 retiring;
+// 池物理容量 = reserved_in_use + retiring + idle_reclaimable +
+// idle_reusable_only + idle_free_failed(Host 的 reusable-only 恒为 0)。
 struct Accounting {
   std::uint64_t payload_bytes = 0;             // 有效载荷(已发布记录)
-  std::uint64_t reserved_in_use = 0;           // 在用物理分配(租约持有中)
+  std::uint64_t rounded_bytes = 0;             // 按实际长度对齐的最小容量
+  std::uint64_t reserved_in_use = 0;           // 活跃租出容量(不含退休中)
   std::uint64_t reserved_idle_retained = 0;    // 池空闲保留
+  std::uint64_t retiring_bytes = 0;            // 已归还租约、读租约未清零的槽位
+  std::uint64_t idle_reclaimable_bytes = 0;    // 可整分配物理归还的空闲容量
+  std::uint64_t idle_reusable_only_bytes = 0;  // 部分在用页中的空闲容量
+  std::uint64_t idle_free_failed_bytes = 0;    // 空闲但底层释放失败,不可计入可回收量
 };
 
 // Host 资源只读快照:所有准入公式共用同一事实来源。occupied_bytes() 是
@@ -110,6 +126,11 @@ struct DeviceMeters {
   std::uint64_t device_reuse_hits = 0;       // 空闲槽复用次数
   std::uint64_t device_retained_now_bytes = 0;  // 当前池保留(在用+空闲)
   std::uint64_t device_retained_peak_bytes = 0; // 池保留水位(自分配器挂载起)
+  std::uint64_t device_idle_reclaimable_bytes = 0;
+  std::uint64_t device_idle_reusable_only_bytes = 0;
+  std::uint64_t device_idle_free_failed_bytes = 0;
+  std::uint64_t device_retiring_bytes = 0;
+  std::uint64_t device_returned_bytes = 0;  // 进程累计物理归还量
 };
 
 class MemoryManager {
@@ -139,6 +160,8 @@ class MemoryManager {
   void discard_zero_remainder(std::uint64_t set_id, std::uint64_t expected);
   bool has_block(std::uint64_t set_id, BlockId id) const noexcept;
   void install_block(std::uint64_t set_id, compression::CompressedBlock&& block);
+  void install_block_once(std::uint64_t set_id, compression::CompressedBlock&& block);
+  void install_block_replace(std::uint64_t set_id, compression::CompressedBlock&& block);
   const compression::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
   std::uint64_t block_count(std::uint64_t set_id) const;
   // 撤销:移除记录并释放载荷租约(③:原持有者在最后一次使用后调用)。
@@ -209,6 +232,11 @@ class MemoryManager {
   std::uint64_t reclaimable_bytes(int device_id) const;
   std::uint64_t reclaim_device_idle(int device_id,
                                     std::uint64_t target = std::numeric_limits<std::uint64_t>::max());
+  std::uint64_t reclaim_device_after_stage(int device_id);
+  std::uint64_t reclaim_host_idle(std::uint64_t target);
+  std::uint64_t returned_bytes(MemoryTier tier) const noexcept;
+  std::uint64_t run_returned_bytes(MemoryTier tier) const noexcept;
+  void invalidate_device_free_cache(int device_id);
   // 设备指针访问(仅 Device 槽;Host 槽抛错)。
   const void* device_read(const BufferHandle& handle) const;
   void* device_write(const BufferHandle& handle, std::uint64_t len);
@@ -253,6 +281,7 @@ class MemoryManager {
   // 增加的时刻),窗口/阶段间以最大值保留。reset 以当前账本总量为
   // 新运行的起点(已存活的旧结果等既存占用计入起点)。
   std::uint64_t host_transient_peak() const;
+  std::uint64_t host_peak_bytes() const;
   void reset_host_transient_peak();
 
   // 空闲容量回收:归还池空闲保留(仅未租出槽),返回回收字节数。
@@ -270,7 +299,11 @@ class MemoryManager {
                                   std::uint64_t bytes);
   // Host 查询缓存登记(同口径,计入 Host 侧占用)。
   void note_external_host_usage(const std::string& key, std::uint64_t bytes);
+  void update_host_charge(const std::string& key, std::uint64_t allocated_bytes,
+                          std::uint64_t reserved_bytes);
   std::uint64_t external_host_bytes() const;
+  std::uint64_t host_reservation_bytes() const noexcept { return host_reservation_total_; }
+  std::uint64_t host_committed_peak_bytes() const;
 
   // ---- 工作区扩容准入(分配器 meta/staging 扩容点复核)----
   // 按峰值增量与当前操作显式预算(ScratchBudget,调用方逐次传递)复核
@@ -315,11 +348,16 @@ class MemoryManager {
     std::uint64_t generation = 0;   // 0 = 从未租出;每次租出/归还推进
     bool leased = false;
     bool retiring = false;       // payload 租约已归还、读租约未清零:物理槽仍在用
+    std::uint64_t free_failed_epoch = 0;  // 非 0 表示底层释放失败的回收代次
     std::uint32_t read_leases = 0;  // 活跃只读租约计数
     bool fresh = true;
+    bool is_free_failed() const noexcept { return free_failed_epoch != 0; }
     // A fresh page segment is held for another packet in its size class.
     bool reusable(std::uint64_t requested, int device) const noexcept {
-      return generation && read_leases == 0 && !retiring &&
+      // A failed physical allocation is quarantined: it cannot be borrowed
+      // again until a later free succeeds and destroys the slot. This keeps
+      // free_failed disjoint from pinned/reusable classifications.
+      return generation && read_leases == 0 && !retiring && !is_free_failed() &&
              (device < 0 || device_id == device) && (!fresh || capacity == requested);
     }
     std::uint8_t segment = 0;
@@ -345,6 +383,11 @@ class MemoryManager {
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
   Slot& leased_host_slot(const BufferHandle& handle, std::uint64_t len, const char* op) const;
   std::uint64_t reclaim(bool host, bool device, int device_id, std::uint64_t target);
+  void destroy_slot(Slot& slot) noexcept;
+  std::uint64_t reclaim_host_slots(std::uint64_t target);
+  std::uint64_t release_device_allocation(Slot& slot, std::uint64_t epoch);
+  std::uint64_t reclaim_device_pass(int device_id, std::uint64_t target,
+                                    bool retry_failed, std::uint64_t epoch);
   void reserve_reclaim_indices(std::size_t additional);
   // ④修正:层级占用增量记账(分配尝试频繁,核算必须 O(1) —— 逐槽扫描
   // 会造成 O(n²) 的灾难性退化)。free 读取按时间缓存(自动预算路径的
@@ -354,6 +397,8 @@ class MemoryManager {
     std::uint64_t in_use = 0;
     std::uint64_t idle = 0;
     std::uint64_t pinned = 0;  // 包含在 idle 中,与在租槽同页,可复用但不可回收。
+    std::uint64_t retiring = 0;
+    std::uint64_t free_failed = 0;  // idle 中底层释放失败的部分
   };
   // 单次 free 采样的完整周期状态(读数/时点/池自身净增,同生同灭)。
   struct DeviceFreeSample {
@@ -367,7 +412,7 @@ class MemoryManager {
   // 与最后一个读租约释放共用;到达点须保证无活跃读租约。
   void finish_slot_release(Slot& slot);
   void note_leased(const Slot& slot);
-  void note_host_transient();
+  void note_host_transient() const;
   void note_released(const Slot& slot);
   void note_idle_gone(const Slot& slot);
   TierCounters& counters_for(const Slot& slot);
@@ -440,9 +485,26 @@ class MemoryManager {
   std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
     return std::chrono::steady_clock::now();
   };
-  std::map<std::string, std::uint64_t> external_host_;
-  std::uint64_t external_host_total_ = 0;  // external_host_ 值之和(增量维护)
-  std::uint64_t host_transient_peak_bytes_ = 0;
+  // One record per owner carries both actual allocations and unfulfilled
+  // reservations, so a pair update allocates at most the (pre-inserted)
+  // nodes and then mutates without allocation.
+  struct HostCharge {
+    std::uint64_t allocated = 0;
+    std::uint64_t reserved = 0;
+  };
+  std::map<std::string, HostCharge> host_charges_;
+  std::uint64_t external_host_total_ = 0;  // allocated 之和(增量维护)
+  mutable std::uint64_t host_transient_peak_bytes_ = 0;
+  mutable std::uint64_t host_peak_bytes_ = 0;
+  mutable std::uint64_t host_committed_peak_bytes_ = 0;
+  std::uint64_t host_reservation_total_ = 0;  // reserved 之和(增量维护)
+  std::uint64_t host_returned_baseline_ = 0;
+  std::uint64_t device_returned_baseline_ = 0;
+  std::uint64_t host_returned_bytes_ = 0;
+  std::uint64_t device_returned_bytes_ = 0;
+  std::uint64_t host_pool_allocs_ = 0;
+  std::uint64_t host_reuse_hits_ = 0;
+  std::uint64_t reclaim_epoch_ = 0;
   std::uint64_t active_read_leases_ = 0;  // 全局活跃读租约计数(finalize 断言)
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计

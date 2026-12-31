@@ -107,10 +107,6 @@ HipExecutionContext::HipExecutionContext(const Options& options, const Execution
     structure_capacity_ = profile.structure_capacity;
     stats_.native_batch_capacity_blocks = batch_width_;
     const auto resident_bytes = profile.device_bytes(second_bank);
-    require_device_capacity(resident_bytes, admission);
-    require_host_capacity(profile.host_bytes());
-    // Reserve the complete footprint before creating any private buffers.
-    publish_ledger(resident_bytes, profile.host_bytes());
     const auto staging_bytes = context_planning::staging_slot_bytes(raw_block_bytes_);
     const auto rep = lossy ? compression::representation_for_options_codec(options_.codec)
                            : compression::Representation::kRaw;
@@ -120,6 +116,44 @@ HipExecutionContext::HipExecutionContext(const Options& options, const Execution
         lossy ? profile.io_bytes : 0, structure_capacity_, staging_bytes,
         profile.alias_reload_bytes, norm_audit_};
     prior_accounting_bytes_ = profile.prior_host_bytes;
+    // A cache hit transfers ownership of already-allocated resources without
+    // new physical allocations, but it must still realize any idle pool
+    // reclamation that device_admission / host_capacity_fits relied on so
+    // the post-transfer occupancy stays within the active budgets.
+    bool cache_hit = ContextResourcePool::instance().matches(options_.device_id, pool_key_);
+    if (cache_hit) {
+      auto hit_admission = admission;
+      if (resident_bytes && hit_admission.fits(resident_bytes) &&
+          hit_admission.room - resident_bytes < hit_admission.reclaimable) {
+        const auto need = hit_admission.reclaimable - (hit_admission.room - resident_bytes);
+        manager.reclaim_device_idle(options_.device_id, need);
+        hit_admission = device_admission(options_);
+      }
+      if (!hit_admission.fits(resident_bytes) ||
+          (resident_bytes && hit_admission.room - resident_bytes < hit_admission.reclaimable)) {
+        WorkspaceBankPool::instance().evict_idle(options_.device_id);
+        manager.invalidate_device_free_cache(options_.device_id);
+        hit_admission = device_admission(options_);
+      }
+      cache_hit = hit_admission.fits(resident_bytes) &&
+                  (!resident_bytes ||
+                   hit_admission.room - resident_bytes >= hit_admission.reclaimable);
+      if (cache_hit && options_.host_memory_budget_mb != 0 &&
+          !host_capacity_fits(profile.host_bytes())) {
+        const auto budget = options_.host_memory_budget_mb << 20;
+        const auto occupied = manager.host_usage().occupied_bytes();
+        const auto deficit = occupied > budget ? (occupied - budget) + profile.host_bytes()
+                                               : profile.host_bytes() - (budget - occupied);
+        manager.reclaim_host_idle(deficit);
+        cache_hit = host_capacity_fits(profile.host_bytes());
+      }
+    }
+    if (!cache_hit) {
+      require_device_capacity(resident_bytes, admission);
+      require_host_capacity(profile.host_bytes());
+    }
+    // Reserve the complete footprint before creating any private buffers.
+    publish_ledger(resident_bytes, profile.host_bytes());
     if (auto cached = ContextResourcePool::instance().acquire(pool_key_)) {
       stream_ = cached->stream;
       cached->stream = nullptr;
@@ -924,6 +958,12 @@ void HipExecutionContext::require_device_capacity(std::uint64_t required, Device
     memory::MemoryManager::instance().reclaim_device_idle(options_.device_id, need);
     capacity = device_admission(options_);
   }
+  if (!capacity.fits(required)) {
+    ContextResourcePool::instance().evict(options_.device_id);
+    WorkspaceBankPool::instance().evict_idle(options_.device_id);
+    memory::MemoryManager::instance().invalidate_device_free_cache(options_.device_id);
+    capacity = device_admission(options_);
+  }
   if (!capacity.fits(required) || (required && capacity.room - required < capacity.reclaimable))
     throw std::invalid_argument("compqsim: device memory budget exceeded before context allocation: occupied " +
                                 std::to_string(capacity.occupied) + ", additional " + std::to_string(required) +
@@ -939,6 +979,10 @@ void HipExecutionContext::require_device_capacity(std::uint64_t required) const 
 bool HipExecutionContext::host_capacity_fits(std::uint64_t additional) const {
   if (options_.host_memory_budget_mb == 0) return true;
   auto& manager = memory::MemoryManager::instance();
+  // Cached context host bytes are not part of current occupied usage on a
+  // miss (that cache is evicted before allocation) and are not additional
+  // on a hit (ownership transfers). The active ledger, published by this
+  // context, is the single source of truth.
   const auto occupied = manager.host_usage().occupied_bytes();
   const auto budget = options_.host_memory_budget_mb << 20;
   return occupied <= budget && additional <= budget - occupied;
@@ -947,7 +991,16 @@ bool HipExecutionContext::host_capacity_fits(std::uint64_t additional) const {
 
 void HipExecutionContext::require_host_capacity(std::uint64_t additional) const {
   if (host_capacity_fits(additional)) return;
-  memory::MemoryManager::instance().reclaim_idle(false);
+  auto& manager = memory::MemoryManager::instance();
+  const auto budget = options_.host_memory_budget_mb << 20;
+  const auto occupied = manager.host_usage().occupied_bytes();
+  const auto deficit = occupied > budget ? (occupied - budget) + additional
+                                         : additional - (budget - occupied);
+  manager.reclaim_host_idle(deficit);
+  if (host_capacity_fits(additional)) return;
+  ContextResourcePool::instance().evict(options_.device_id);
+  WorkspaceBankPool::instance().evict_idle(options_.device_id);
+  memory::MemoryManager::instance().invalidate_device_free_cache(options_.device_id);
   if (!host_capacity_fits(additional))
     throw std::invalid_argument("compqsim: host memory budget exceeded before context allocation");
 }
@@ -1117,9 +1170,22 @@ void HipExecutionContext::publish_ledger(std::uint64_t device, std::uint64_t hos
     manager.note_external_device_usage(options_.device_id, ledger_key_, device);
     ledger_device_bytes_ = device;
   }
-  if (host != ledger_host_bytes_) {
-    manager.note_external_host_usage(ledger_key_, host);
+  // Keep the unfulfilled part of the quality reservation occupied for the
+  // whole stage: allocations made by other containers see
+  // actual quality bytes + remaining reservation, which together equal the
+  // bound reserved at begin_stage. The pair update converts reservation to
+  // actual allocation atomically, so peaks never see a transient overlap.
+  // Cleared when the stage is taken (the caller leases the taken records
+  // immediately) or when the context is released.
+  const bool releasing = device == 0 && host == 0;
+  const std::uint64_t bound = quality_state_.reserved_bytes();
+  const std::uint64_t actual = quality_state_.host_bytes();
+  const std::uint64_t remaining =
+      (!releasing && quality_state_.collecting() && bound > actual) ? bound - actual : 0;
+  if (host != ledger_host_bytes_ || remaining != quality_reservation_bytes_) {
+    manager.update_host_charge(ledger_key_, host, remaining);
     ledger_host_bytes_ = host;
+    quality_reservation_bytes_ = remaining;
   }
 }
 
@@ -1223,6 +1289,13 @@ void HipExecutionContext::release_resources() noexcept {
     CachedContextResources res;
     res.key = pool_key_;
     res.device_bytes = device_bytes();
+    res.host_bytes = (staging_ ? 4 * staging_->slot_bytes() : 0) +
+                     (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
+                     std::uint64_t(resident_status_.capacity()) * sizeof(int) +
+                     prior_accounting_bytes_ +
+                     (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(
+                                             structure_capacity_, static_cast<unsigned>(block_amplitudes_))
+                                       : 0);
     res.stream = stream_;
     stream_ = nullptr;
     res.banks = std::move(banks_);

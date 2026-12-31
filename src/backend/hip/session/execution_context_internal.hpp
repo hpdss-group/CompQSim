@@ -147,6 +147,7 @@ struct ContextResourceKey {
 struct CachedContextResources {
   ContextResourceKey key{};
   std::uint64_t device_bytes = 0;
+  std::uint64_t host_bytes = 0;
   hipStream_t stream = nullptr;
   std::unique_ptr<WorkspaceBanks> banks;
   CodecSession codecs;
@@ -170,6 +171,7 @@ struct CachedContextResources {
       stream = nullptr;
     }
     device_bytes = 0;
+    host_bytes = 0;
   }
   ~CachedContextResources() { release(); }
   CachedContextResources() = default;
@@ -178,6 +180,7 @@ struct CachedContextResources {
   CachedContextResources(CachedContextResources&& o) noexcept
       : key(o.key),
         device_bytes(o.device_bytes),
+        host_bytes(o.host_bytes),
         stream(o.stream),
         banks(std::move(o.banks)),
         codecs(std::move(o.codecs)),
@@ -188,6 +191,7 @@ struct CachedContextResources {
         resident_status(std::move(o.resident_status)) {
     o.stream = nullptr;
     o.device_bytes = 0;
+    o.host_bytes = 0;
     o.key.device_id = -1;
   }
   CachedContextResources& operator=(CachedContextResources&& o) noexcept {
@@ -195,6 +199,7 @@ struct CachedContextResources {
       release();
       key = o.key;
       device_bytes = o.device_bytes;
+      host_bytes = o.host_bytes;
       stream = o.stream;
       banks = std::move(o.banks);
       codecs = std::move(o.codecs);
@@ -205,6 +210,7 @@ struct CachedContextResources {
       resident_status = std::move(o.resident_status);
       o.stream = nullptr;
       o.device_bytes = 0;
+      o.host_bytes = 0;
       o.key.device_id = -1;
     }
     return *this;
@@ -262,6 +268,18 @@ class ContextResourcePool {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = slots_.find(device_id);
     return it == slots_.end() ? 0 : it->second.device_bytes;
+  }
+
+  std::uint64_t cached_host_bytes(int device_id) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = slots_.find(device_id);
+    return it == slots_.end() ? 0 : it->second.host_bytes;
+  }
+
+  bool matches(int device_id, const ContextResourceKey& key) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = slots_.find(device_id);
+    return it != slots_.end() && it->second.key == key;
   }
 
   ~ContextResourcePool() {
@@ -499,6 +517,7 @@ class HipExecutionContext : public ExecutionContext {
   std::unique_ptr<PinnedStaging> staging_;
   std::string ledger_key_;
   std::uint64_t ledger_device_bytes_ = 0, ledger_host_bytes_ = 0;
+  std::uint64_t quality_reservation_bytes_ = 0;
   double host_submit_ms_ = 0.0;
   bool device_window_open_ = false;
   hipEvent_t device_start_ = nullptr;

@@ -11,11 +11,15 @@
 #include <utility>
 #include <vector>
 
+#include "backend/execution_context.hpp"
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
+#include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
+#include "memory/zero_directory.hpp"
 #include "support/block_fixture.hpp"
 #include "state/compressed_state.hpp"
+#include "runtime/runtime.hpp"
 
 using compqsim::BlockId;
 using compqsim::CompressedState;
@@ -27,7 +31,251 @@ namespace {
 
 using compqsim::test::raw_meta;
 
+struct NullExecutionContext final : compqsim::ExecutionContext {
+  compqsim::RunStats stats_{};
+  std::uint64_t workspace_amplitudes() const override { return 1024; }
+  void upload_block(std::uint64_t, const cf::BlockMeta&, const std::byte*,
+                    std::uint64_t) override {}
+  void upload_block_device(std::uint64_t, const cf::BlockMeta&, const void*,
+                           std::uint64_t) override {}
+  void decode_block(std::uint64_t, const cf::BlockMeta&) override {}
+  void apply_gates_ws(const compqsim::PreparedGate*, std::size_t, std::uint32_t) override {}
+  void set_valid_range(std::uint64_t) override {}
+  void scale_working_set(std::complex<double>) override {}
+  compqsim::EncodedResult encode_block(std::uint64_t, std::uint32_t) override { return {}; }
+  void persist(const compqsim::EncodedResult&, std::byte*, std::uint64_t) override {}
+  void persist_to_device(const compqsim::EncodedResult&, void*, std::uint64_t) override {}
+  void persist_async(const compqsim::EncodedResult&, std::byte*, std::uint64_t) override {}
+  bool poll_persists() override { return false; }
+  void read_workspace(std::byte*, std::uint64_t) override {}
+  void synchronize() override {}
+  void begin_compression_stage(const compqsim::CompressionStageConfig&) override {}
+  void write_zero_quality(std::uint64_t, std::size_t) override {}
+  std::vector<cf::BlockQuality> take_trial_quality() override { return {}; }
+  const compqsim::RunStats& stats() const override { return stats_; }
+  compqsim::RunStats& stats() override { return stats_; }
+};
+
+struct InitFakeDeviceAllocator final : mem::DeviceAllocator {
+  std::uint64_t total_b = 512ULL << 20;
+  std::uint64_t free_b = 512ULL << 20;
+  std::uint64_t succeed_limit = 0;  // 0 = unlimited unless always_oom
+  bool always_oom = false;
+  std::uint64_t alloc_count = 0;
+  std::uint64_t live_allocs = 0;
+  std::uint64_t next_addr = 0x20000000ull;
+
+  void* allocate(std::uint64_t bytes) override {
+    if (always_oom || (succeed_limit != 0 && alloc_count >= succeed_limit) || bytes > free_b) {
+      throw mem::DeviceOOMError("injected init device OOM");
+    }
+    ++alloc_count;
+    ++live_allocs;
+    free_b -= bytes;
+    void* p = reinterpret_cast<void*>(next_addr);
+    next_addr += 0x1000000ull;
+    return p;
+  }
+  bool deallocate(void* p) override {
+    if (!p) return true;
+    --live_allocs;
+    return true;
+  }
+  std::uint64_t free_bytes() const override { return free_b; }
+  std::uint64_t total_bytes() const override { return total_b; }
+  void copy_d2h(const void*, void*, std::uint64_t) override {}
+  void copy_h2d(const void*, void*, std::uint64_t) override {}
+};
+
+struct ExternalHostGuard {
+  std::string key;
+  ExternalHostGuard(std::string k, std::uint64_t bytes) : key(std::move(k)) {
+    mem::MemoryManager::instance().note_external_host_usage(key, bytes);
+  }
+  ~ExternalHostGuard() {
+    mem::MemoryManager::instance().note_external_host_usage(key, 0);
+  }
+};
+
 }  // namespace
+
+TEST_CASE("initialization cost is a joint maximum-coexistence estimate", "[state][init-cost]") {
+  compqsim::Options options;
+  options.codec = "native";
+  const StateLayout layout(28, 10);  // 262144 blocks, 8192-byte blocks
+  CompressedState owner(layout, 0, 2);
+  const auto owner_cost = compqsim::initialization_cost(owner, options);
+  CHECK(owner_cost.directory_bytes == 256 * mem::ZeroDirectory::page_bytes());
+  CHECK(owner_cost.explicit_metadata_bytes == mem::kBlockMetaOverheadBytes);
+  CHECK(owner_cost.persistent_payload_bytes == 8192);
+  CHECK(owner_cost.temporary_bytes == 8192);
+  CHECK(owner_cost.total() == 256 * mem::ZeroDirectory::page_bytes() +
+                                  mem::kBlockMetaOverheadBytes + 8192 + 8192);
+
+  CompressedState peer(layout, 1, 8);
+  const auto peer_cost = compqsim::initialization_cost(peer, options);
+  // Rotating peer touches every directory page but owns no seed payload.
+  CHECK(peer_cost.directory_bytes == 256 * mem::ZeroDirectory::page_bytes());
+  CHECK(peer_cost.explicit_metadata_bytes == 0);
+  CHECK(peer_cost.persistent_payload_bytes == 0);
+  CHECK(peer_cost.temporary_bytes == 0);
+}
+
+TEST_CASE("initialization admission enforces exact host budget and handles device OOM",
+          "[state][init-cost]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle(true);
+  NullExecutionContext ctx;
+  const StateLayout layout(16, 14);  // 4 blocks × 131,072 B
+  constexpr std::uint64_t kBudgetBytes = 1ULL << 20;
+  constexpr std::uint64_t kBlockBytes = 131072;
+  constexpr std::uint64_t kMetaBytes = 4 * mem::kBlockMetaOverheadBytes;
+  constexpr std::uint64_t kAllHostCost = 4 * kBlockBytes + kMetaBytes + kBlockBytes;
+
+  SECTION("all-host placement accepts exact budget and rejects one byte over") {
+    compqsim::Options opts;
+    opts.codec = "raw";
+    opts.device_id = 9101;  // no device allocator attached
+    opts.host_memory_budget_mb = 1;
+
+    {
+      CompressedState state(layout);
+      const std::uint64_t base = mgr.host_usage().occupied_bytes();
+      REQUIRE(base + kAllHostCost <= kBudgetBytes);
+      const std::uint64_t exact_fill = kBudgetBytes - base - kAllHostCost;
+      ExternalHostGuard existing("test:init:exact", exact_fill);
+      mgr.reset_host_transient_peak();
+      REQUIRE_NOTHROW(compqsim::initialize_state(state, opts, ctx));
+      CHECK(state.held_count() == 4);
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+      CHECK(mgr.host_peak_bytes() <= kBudgetBytes);
+#endif
+      CHECK(mgr.host_usage().occupied_bytes() <= kBudgetBytes);
+    }
+    mgr.reclaim_idle();
+
+    {
+      CompressedState state(layout);
+      const std::uint64_t base = mgr.host_usage().occupied_bytes();
+      const std::uint64_t exact_fill = kBudgetBytes - base - kAllHostCost;
+      ExternalHostGuard existing("test:init:over1", exact_fill + 1);
+      REQUIRE_THROWS_AS(compqsim::initialize_state(state, opts, ctx), std::invalid_argument);
+      CHECK(state.held_count() == 0);
+    }
+    mgr.reclaim_idle();
+  }
+
+  SECTION("continuous device OOM after optimistic precheck cannot exceed host budget") {
+    constexpr int kOomDev = 9102;
+    auto alloc = std::make_unique<InitFakeDeviceAllocator>();
+    alloc->always_oom = true;
+    mgr.attach_device_allocator(kOomDev, std::move(alloc));
+
+    compqsim::Options opts;
+    opts.codec = "raw";
+    opts.device_id = kOomDev;
+    opts.host_memory_budget_mb = 1;
+
+    // Enough room if payloads landed on device, but NOT enough when OOM spills to Host.
+    const std::uint64_t base = mgr.host_usage().occupied_bytes();
+    const std::uint64_t fill = 600000;
+    REQUIRE(base + fill + kMetaBytes + kBlockBytes <= kBudgetBytes);
+    REQUIRE(base + fill + kAllHostCost > kBudgetBytes);
+
+    ExternalHostGuard existing("test:init:oom", fill);
+    CompressedState state(layout);
+    mgr.reset_host_transient_peak();
+    REQUIRE_THROWS_AS(compqsim::initialize_state(state, opts, ctx), std::invalid_argument);
+    CHECK(state.held_count() == 0);
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+    CHECK(mgr.host_peak_bytes() <= kBudgetBytes);
+#endif
+    CHECK(mgr.host_usage().occupied_bytes() <= kBudgetBytes);
+    mgr.reclaim_idle(true);
+  }
+
+  SECTION("partial device placement releases leases on rejection and bounds host peak on accept") {
+    constexpr int kPartDev = 9103;
+    auto alloc = std::make_unique<InitFakeDeviceAllocator>();
+    // Keep physical room < 128 MiB so each block allocates individually;
+    // the first 2 blocks succeed on device and the 3rd triggers OOM.
+    alloc->total_b = 128ULL << 20;
+    alloc->free_b = 96ULL << 20;
+    alloc->succeed_limit = 2;
+    auto* raw_alloc = alloc.get();
+    mgr.attach_device_allocator(kPartDev, std::move(alloc));
+
+    compqsim::Options opts;
+    opts.codec = "raw";
+    opts.device_id = kPartDev;
+    opts.host_memory_budget_mb = 1;
+
+    const std::uint64_t partial_host_cost = 2 * kBlockBytes + kMetaBytes + kBlockBytes;
+
+    // Rejection releases pre-acquired device leases cleanly.
+    {
+      CompressedState state(layout);
+      const std::uint64_t base = mgr.host_usage().occupied_bytes();
+      ExternalHostGuard existing("test:init:part-reject",
+                                 kBudgetBytes - base - partial_host_cost + 1);
+      REQUIRE_THROWS_AS(compqsim::initialize_state(state, opts, ctx), std::invalid_argument);
+      CHECK(state.held_count() == 0);
+      CHECK(mgr.global_accounting(compqsim::MemoryTier::kDevice).reserved_in_use == 0);
+    }
+    mgr.reclaim_idle(true);
+    CHECK(raw_alloc->live_allocs == 0);
+
+    // Acceptance with exact partial-host budget succeeds within budget.
+    raw_alloc->alloc_count = 0;
+    raw_alloc->free_b = 96ULL << 20;
+    {
+      CompressedState state(layout);
+      const std::uint64_t base = mgr.host_usage().occupied_bytes();
+      ExternalHostGuard existing("test:init:part-ok",
+                                 kBudgetBytes - base - partial_host_cost);
+      mgr.reset_host_transient_peak();
+      REQUIRE_NOTHROW(compqsim::initialize_state(state, opts, ctx));
+      CHECK(state.held_count() == 4);
+      std::uint64_t on_device = 0, on_host = 0;
+      state.for_each_held([&](BlockId, const cf::CompressedBlock& b) {
+        if (b.payload.tier == compqsim::MemoryTier::kDevice) ++on_device;
+        else ++on_host;
+      });
+      CHECK(on_device == 2);
+      CHECK(on_host == 2);
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+      CHECK(mgr.host_peak_bytes() <= kBudgetBytes);
+#endif
+    }
+    mgr.reclaim_idle(true);
+  }
+
+  SECTION("all-device placement does not charge persistent host payload bytes") {
+    constexpr int kFullDev = 9104;
+    auto alloc = std::make_unique<InitFakeDeviceAllocator>();
+    mgr.attach_device_allocator(kFullDev, std::move(alloc));
+
+    compqsim::Options opts;
+    opts.codec = "raw";
+    opts.device_id = kFullDev;
+    opts.host_memory_budget_mb = 1;
+
+    const std::uint64_t dev_only_host_cost = kMetaBytes + kBlockBytes;
+    CompressedState state(layout);
+    const std::uint64_t base = mgr.host_usage().occupied_bytes();
+    ExternalHostGuard existing("test:init:all-dev", kBudgetBytes - base - dev_only_host_cost);
+    mgr.reset_host_transient_peak();
+    REQUIRE_NOTHROW(compqsim::initialize_state(state, opts, ctx));
+    CHECK(state.held_count() == 4);
+    state.for_each_held([&](BlockId, const cf::CompressedBlock& b) {
+      CHECK(b.payload.tier == compqsim::MemoryTier::kDevice);
+    });
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+    CHECK(mgr.host_peak_bytes() <= kBudgetBytes);
+#endif
+    mgr.reclaim_idle(true);
+  }
+}
 
 TEST_CASE("block meta defaults", "[state][format]") {
   const cf::BlockMeta meta;
@@ -56,6 +304,9 @@ TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {
   const StateLayout layout(4, 2);  // 4 blocks × 4 amplitudes
   CompressedState state(layout);
   CHECK(state.held_count() == 0);
+  CHECK_THROWS_AS(state.replace(mem::make_block(0, raw_meta(4, 32), std::byte{0xAB}, 32)),
+                  std::invalid_argument);
+  CHECK(state.held_count() == 0);
 
   state.publish(mem::make_block(0, raw_meta(4, 32), std::byte{0xAB}, 32));
   CHECK(state.is_held(0));
@@ -67,8 +318,10 @@ TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {
   state.publish(mem::make_block(1, raw_meta(4, 32), std::byte{0}, 32));
   CHECK(state.held_count() == 3);
 
-  // 替换(发布同 id):字节量随之更新,旧载荷租约释放。
-  state.publish(mem::make_block(2, raw_meta(4, 32), std::byte{0xCD}, 32));
+  // Raw 原位替换必须显式走 replace;字节量随之更新,旧载荷租约释放。
+  CHECK_THROWS_AS(state.publish(mem::make_block(2, raw_meta(4, 32), std::byte{0xCD}, 32)),
+                  std::invalid_argument);
+  state.replace(mem::make_block(2, raw_meta(4, 32), std::byte{0xCD}, 32));
   CHECK(state.held_count() == 3);
   CHECK(mem::block_payload_read(state.read_held(2))[0] == std::byte{0xCD});
   CHECK(mem::MemoryManager::instance()
@@ -177,9 +430,17 @@ TEST_CASE("implicit zeros preserve held state", "[state]") {
     b.meta.params = cf::ZeroParams{};
     state.publish(std::move(b));
   };
+  const auto replace_zero = [&state](BlockId id) {
+    cf::CompressedBlock b;
+    b.id = id;
+    b.meta.representation = cf::Representation::kZero;
+    b.meta.amplitude_count = 4;
+    b.meta.params = cf::ZeroParams{};
+    state.replace(std::move(b));
+  };
   const std::vector<BlockId> ids{1024, 0, 262143, 64, 1025, 63, 1023};
   for (const BlockId id : ids) publish_zero(id);
-  for (const BlockId id : ids) publish_zero(id);
+  CHECK_THROWS_AS(publish_zero(64), std::invalid_argument);
   CHECK(state.held_count() == ids.size());
   for (const BlockId id : ids) {
     CHECK(state.is_held(id));
@@ -198,7 +459,7 @@ TEST_CASE("implicit zeros preserve held state", "[state]") {
   CHECK(state.read_held(262143).id == 262143);
   CHECK(&state.read_held(64) == held64_address);
   CHECK(held64.id == 64);
-  state.publish(mem::make_block(64, raw_meta(4, 32), std::byte{0xAB}, 32));
+  state.replace(mem::make_block(64, raw_meta(4, 32), std::byte{0xAB}, 32));
   CHECK(state.held_count() == ids.size());
   const auto& raw64 = state.read_held(64);
   CHECK(raw64.id == 64);
@@ -221,14 +482,14 @@ TEST_CASE("implicit zeros preserve held state", "[state]") {
     }
   });
   CHECK(seen == std::vector<BlockId>({0, 63, 64, 1023, 1024, 1025, 262143}));
-  publish_zero(64);
+  replace_zero(64);
   CHECK(state.held_count() == ids.size());
   const auto& zero64 = state.read_held(64);
   CHECK(zero64.id == 64);
   CHECK(zero64.meta.representation == cf::Representation::kZero);
   CHECK(zero64.meta.payload_len == 0);
   CHECK(std::holds_alternative<cf::ZeroParams>(zero64.meta.params));
-  state.publish(mem::make_block(1023, raw_meta(4, 32), std::byte{0xCD}, 32));
+  state.replace(mem::make_block(1023, raw_meta(4, 32), std::byte{0xCD}, 32));
   state.retract(1023);
   state.retract(0);
   CHECK_FALSE(state.is_held(1023));
@@ -299,4 +560,21 @@ TEST_CASE("zero directory metadata savings and on-demand cache", "[compressed_st
   REQUIRE(mgr.metadata_bytes() == before_is_held);
   s.retract(4096);
   REQUIRE(mgr.metadata_bytes() == base + sparse_bytes);
+}
+
+TEST_CASE("zero directory releases empty pages when the last proof is erased",
+          "[compressed_state][zero_directory]") {
+  mem::ZeroDirectory directory;
+  for (BlockId id = 0; id < 2048; ++id) REQUIRE(directory.insert(id));
+  REQUIRE(directory.size() == 2048);
+  REQUIRE(directory.bytes() > 0);
+  for (BlockId id = 0; id < 1024; ++id) REQUIRE(directory.erase(id));
+  CHECK_FALSE(directory.contains(0));
+  CHECK(directory.contains(1024));
+  const auto one_page_bytes = directory.bytes();
+  for (BlockId id = 1024; id < 2048; ++id) REQUIRE(directory.erase(id));
+  CHECK(directory.size() == 0);
+  CHECK(directory.bytes() == 0);
+  CHECK_FALSE(directory.erase(0));
+  CHECK(one_page_bytes > 0);
 }

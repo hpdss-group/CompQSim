@@ -53,7 +53,8 @@ class DeviceAllocator {
   // 分配设备内存(设备容量耗尽抛 DeviceOOMError;其余失败抛 std::runtime_error)。
   virtual void* allocate(std::uint64_t bytes) = 0;
   // 归还设备内存(调用前须保证无在途 stream 操作引用该缓冲)。
-  virtual void deallocate(void* p) = 0;
+  // 返回 false 表示底层释放失败:调用方不得把该容量计为已归还。
+  virtual bool deallocate(void* p) = 0;
   // 设备当前空闲/总容量字节(预算公式:可用空闲容量 = max(0, 空闲 − 安全余量))。
   virtual std::uint64_t free_bytes() const = 0;
   virtual std::uint64_t total_bytes() const = 0;

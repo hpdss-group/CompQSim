@@ -300,8 +300,26 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   }
 
   if (w.size >= 4) {
-    // (b) 通过创建、触发窗口准入拒绝:设备自动预算,Host 仅容上下文
-    // (pinned ~16MiB)而非 16MiB 输出组的持久集中增量。
+    // (b) 通过上下文创建、触发初始化联合准入拒绝:Host 仅容上下文
+    // (pinned ~16MiB),不足以容纳初始化种子临时量(4MiB)。
+    Options init_tight;
+    init_tight.codec = "raw";
+    init_tight.block_qubits = 19;
+    init_tight.group_qubits = 21;
+    init_tight.host_memory_budget_mb = 18;
+    bool rejected_at_init = false;
+    try {
+      auto result = compqsim::simulate(circuit, init_tight);
+    } catch (const compqsim::UniformConfigError& error) {
+      rejected_at_init = true;
+      CHECK(std::string(error.what()).find("initialization host budget exceeded") !=
+            std::string::npos);
+    }
+    REQUIRE(rejected_at_init);
+
+    // (c) 通过创建与初始化、触发窗口准入拒绝:设备自动预算,Host 容
+    // 上下文(pinned ~16MiB)与单块种子临时量(4MiB),但不容 16MiB 输出组
+    // 的持久集中增量。
     Options tight;
     tight.codec = "raw";
     tight.block_qubits = 19;

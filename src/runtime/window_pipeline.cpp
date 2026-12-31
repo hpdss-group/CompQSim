@@ -210,7 +210,9 @@ ComputedGroup compute_window_group(
 // 的在用容量覆盖,见 MemoryManager::host_transient_peak)。
 void publish_outputs(CompressedState& state, const Options& options,
                      std::vector<compression::CompressedBlock> outputs,
-                     std::uint64_t block_bytes, StagePacketTotals* totals) {
+                     std::uint64_t block_bytes, StagePacketTotals* totals,
+                     bool first_publish_only, const StageDistribution* source_distribution,
+                     int me) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (const auto& block : outputs) {
     switch (payload_bound_violation(block.meta.payload_len, block_bytes,
@@ -233,7 +235,16 @@ void publish_outputs(CompressedState& state, const Options& options,
   }
   for (auto& block : outputs) {
     if (totals) totals->add(block.meta);
-    state.publish(std::move(block));  // 发布:替换或安装当前记录
+    if (first_publish_only) {
+      state.publish(std::move(block));
+    } else if (source_distribution != nullptr && source_distribution->holder(block.id) == me) {
+      // Expected local Raw update: replace() rejects a missing block, so an
+      // early retirement cannot be silently repaired here.
+      state.replace(std::move(block));
+    } else {
+      // Expected Raw migration-in: publish() rejects a duplicate install.
+      state.publish(std::move(block));
+    }
   }
   // 提交点安全点:先在本地确认真实压力并回收(预取在途时回收内部自动
   // 跳过),再持久量复查(本 rank 持有量判定,失败归执行类 Abort)。
@@ -292,7 +303,6 @@ struct StageView {
   int me = 0;
   std::uint64_t bpg = 0;
   std::uint64_t group_count = 0;
-  const StageLocalIndex* local_ptr = nullptr;
   const ZeroGroupCoverage* coverage = nullptr;
   bool bulk_eligible = false;
 };
@@ -369,14 +379,6 @@ void retire_window_inputs(const StageView& view, const WindowSchedule& window,
     if (local_group && !flow.local_zero)
       view.run.route->for_ids(view.it, *local_group, view.me,
                               [&](BlockId id) { source_retirement.consume(id); });
-    return;
-  }
-  if (view.local_ptr != nullptr) {
-    for (const auto* entries : {&view.local_ptr->held, &view.local_ptr->retire_extra}) {
-      view.local_ptr->for_window(
-          *entries, window.visit_begin(), window.visit_end(),
-          [&](std::uint64_t, BlockId id) { source_retirement.consume(id); });
-    }
     return;
   }
   for (std::uint64_t i = 0; i < window.group_count(); ++i) {
@@ -490,12 +492,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
       pauli_orbit::proves_global_residency(
           state.layout(), current.iterator().inner(), current.schedule(), it.inner(),
           decision.schedule, state.shard_size(), session_topology_value.get());
-  std::optional<StageLocalIndex> local_index;
-  if (!run.route && (state.shard_size() > 1 || controlled)) {
-    local_index.emplace(StageLocalIndex::build(
-        it, decision.schedule, state, controlled ? alias_table : nullptr));
-  }
-  const StageLocalIndex* local_ptr = local_index ? &*local_index : nullptr;
     // 窗口按访问序(cursor)推进;窗口描述按值持有 StageSchedule。
     // Only a static route with fixed windows and no alias trial can use
     // this proof. All eligibility inputs are shared plan facts. Bound the
@@ -507,7 +503,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         group_count <= (1u << 20) && group_count >= 8ULL * static_cast<unsigned>(state.shard_size()))
       coverage.emplace(it);
     const bool bulk_eligible = coverage && use_zero_directory(options, state.layout());
-    const StageView stage_view{it, run, me, bpg, group_count, local_ptr,
+    const StageView stage_view{it, run, me, bpg, group_count,
                                coverage ? &*coverage : nullptr, bulk_eligible};
     std::optional<SourceRetirement> source_retirement;
     if (controlled)
@@ -539,7 +535,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
     };
     const AdmissionInputs base_admission{current, state, options, bpg, block_bytes,
                                          window_budget, me, 0, controlled, 0, 0,
-                                         registry, local_ptr, alias_plan};
+                                         registry, alias_plan};
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand,
                      bool allow_staging_release) {
       AdmissionInputs inputs = base_admission;
@@ -591,7 +587,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
 
     auto input_flow = [&](const WindowSchedule& w) {
       if (!run.route)
-        return plan_input_flow(it, w, current, state, bpg, me, registry, local_ptr, alias_plan);
+        return plan_input_flow(it, w, current, state, bpg, me, registry, alias_plan);
       return plan_routed_input_flow(it, w, *run.route, state, me,
                                     coverage ? &*coverage : nullptr, no_wire_traffic);
     };
@@ -647,7 +643,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
 
     const auto footprints_of = [&](const WindowSchedule& w) {
       return transient_footprints(it, w, current, state, bpg, block_bytes, me, registry,
-                                  local_ptr, alias_plan);
+                                  alias_plan);
     };
     struct SubmittedWindow {
       WindowFlow flow;
@@ -717,7 +713,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
           const auto pending_blocks = local_group ? bpg : 0;
           pending_payload = pending_blocks *
               memory::MemoryManager::round_capacity(block_bytes);
-          pending_meta = pending_blocks * memory::kBlockMetaOverheadBytes;
+          pending_meta = pending_blocks * memory::block_metadata_upper_bytes();
         }
         const AdmitResult next_res = admit(
             next_cursor, WindowDemand{coexistence, pending_payload, pending_meta}, false);
@@ -827,7 +823,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
         packet_totals.bytes += bpg * compression::kEnvelopePrefixSize;
       }
       publish_outputs(destination, options, std::move(outputs), block_bytes,
-                      controlled ? &packet_totals : nullptr);
+                      controlled ? &packet_totals : nullptr, controlled, &current, me);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       if (source_retirement) {
         if (!retire_early) retire_inputs();

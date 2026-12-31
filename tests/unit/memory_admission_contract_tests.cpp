@@ -82,9 +82,16 @@ class FakeAllocator final : public mem::DeviceAllocator {
     return p;
   }
 
-  void deallocate(void* p) override {
+  bool fail_dealloc = false;
+  void* fail_ptr = nullptr;
+  std::uint64_t failed_dealloc_calls = 0;
+  bool deallocate(void* p) override {
     if (p == nullptr) {
-      return;
+      return true;
+    }
+    if (fail_dealloc || p == fail_ptr) {
+      ++failed_dealloc_calls;
+      return false;
     }
     ++dealloc_calls;
     const auto it = live.find(p);
@@ -92,6 +99,7 @@ class FakeAllocator final : public mem::DeviceAllocator {
       free_b += it->second;
       live.erase(it);
     }
+    return true;
   }
 
   std::uint64_t free_bytes() const override {
@@ -273,6 +281,105 @@ TEST_CASE("workspace reclamation preserves live, reusable and peer-device slots"
   CHECK(fx.fake->free_samples == samples);
   CHECK(fx.mgr.reclaim_device_idle(kDev,3*MIB) == MIB);
   CHECK(fx.mgr.device_occupied_bytes(kDev) == MIB);
+  fx.check_identity();
+}
+
+TEST_CASE("stage watermark reclaims only above the high watermark", "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  HandleGuard live(fx.mgr, fx.mgr.allocate_payload(64 * MIB, MemoryTier::kDevice, kDev));
+  const auto* live_ptr = fx.mgr.device_read(live.handle);
+  {
+    HandleGuard idle80(fx.mgr, fx.mgr.allocate_payload(80 * MIB, MemoryTier::kDevice, kDev));
+    HandleGuard idle16(fx.mgr, fx.mgr.allocate_payload(16 * MIB, MemoryTier::kDevice, kDev));
+  }
+  const auto before = fx.mgr.global_accounting(MemoryTier::kDevice);
+  CHECK(before.idle_reclaimable_bytes == 96 * MIB);
+  CHECK(before.idle_reusable_only_bytes == 0);
+  const std::uint64_t returned_before = fx.mgr.returned_bytes(MemoryTier::kDevice);
+  CHECK(fx.mgr.reclaim_device_after_stage(kDev) == 80 * MIB);
+  const auto after = fx.mgr.global_accounting(MemoryTier::kDevice);
+  CHECK(after.idle_reclaimable_bytes == 16 * MIB);
+  CHECK(after.reserved_in_use == 64 * MIB);
+  CHECK(fx.mgr.returned_bytes(MemoryTier::kDevice) == returned_before + 80 * MIB);
+  CHECK(fx.mgr.device_read(live.handle) == live_ptr);
+  CHECK(fx.mgr.reclaim_device_after_stage(kDev) == 0);
+  fx.check_identity();
+}
+
+TEST_CASE("failed device free is not counted as returned capacity", "[memory][contract]") {
+  Fixture fx;
+  {
+    HandleGuard payload(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kDevice, kDev));
+  }
+  const std::uint64_t returned_before = fx.mgr.returned_bytes(MemoryTier::kDevice);
+  fx.fake->fail_dealloc = true;
+  CHECK(fx.mgr.reclaim_device_idle(kDev, MIB) == 0);
+  CHECK(fx.mgr.returned_bytes(MemoryTier::kDevice) == returned_before);
+  CHECK(device_idle_now() == MIB);
+  CHECK(fx.mgr.reclaimable_bytes(kDev) == 0);
+  CHECK(fx.mgr.global_accounting(MemoryTier::kDevice).idle_free_failed_bytes == MIB);
+  CHECK(fx.mgr.device_admissible_blocks(kDev, 2, 2 * MIB, 1) == 0);
+  CHECK(fx.fake->live_bytes() == MIB);
+  fx.fake->fail_dealloc = false;
+  CHECK(fx.mgr.reclaim_device_idle(kDev, MIB) == MIB);
+  CHECK(fx.mgr.returned_bytes(MemoryTier::kDevice) == returned_before + MIB);
+  CHECK(device_idle_now() == 0);
+  fx.check_identity();
+}
+
+TEST_CASE("failed page free is quarantined from reuse and accounting", "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  {
+    HandleGuard page(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 256, 4));
+    REQUIRE_FALSE(page.handle.null());
+    CHECK(page.handle.capacity == 512 * KIB);
+  }
+  fx.fake->fail_dealloc = true;
+  CHECK(fx.mgr.reclaim_device_idle(kDev) == 0);
+  fx.fake->fail_dealloc = false;
+  const auto failed = fx.mgr.global_accounting(MemoryTier::kDevice);
+  CHECK(failed.idle_free_failed_bytes == 2 * MIB);
+  CHECK(failed.idle_reclaimable_bytes == 0);
+  CHECK(fx.mgr.reclaimable_bytes(kDev) == 0);
+
+  // Re-requesting the same size must not borrow the failed page (which
+  // would make its siblings both pinned and free-failed); a fresh physical
+  // allocation is used instead and every classification stays disjoint.
+  HandleGuard again(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 256, 4));
+  REQUIRE_FALSE(again.handle.null());
+  const auto after = fx.mgr.global_accounting(MemoryTier::kDevice);
+  CHECK(after.reserved_in_use == 512 * KIB);
+  CHECK(after.idle_free_failed_bytes == 2 * MIB);
+  CHECK(after.idle_reusable_only_bytes == 1536 * KIB);
+  CHECK(after.idle_reclaimable_bytes == 0);
+  CHECK(after.reserved_in_use + after.retiring_bytes + after.idle_reclaimable_bytes +
+            after.idle_reusable_only_bytes + after.idle_free_failed_bytes ==
+        fx.mgr.device_occupied_bytes(kDev));
+  fx.check_identity();
+}
+
+TEST_CASE("mixed failed and normal slots reclaim the normal slot first",
+          "[memory][contract]") {
+  Fixture fx;
+  void* failing_ptr = nullptr;
+  {
+    HandleGuard large(fx.mgr, fx.mgr.allocate_payload(2 * MIB, MemoryTier::kDevice, kDev));
+    failing_ptr = const_cast<void*>(fx.mgr.device_read(large.handle));
+    HandleGuard small(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kDevice, kDev));
+  }
+  fx.fake->fail_ptr = failing_ptr;
+  // Largest-first execution tries the 2 MiB slot once, fails and quarantines
+  // it (without immediately retrying in the same call), then continues to
+  // the 1 MiB slot instead of stopping at the target.
+  CHECK(fx.mgr.reclaim_device_idle(kDev, 2 * MIB) == MIB);
+  CHECK(fx.fake->failed_dealloc_calls == 1);
+  CHECK(fx.mgr.reclaimable_bytes(kDev) == 0);
+  CHECK(fx.mgr.global_accounting(MemoryTier::kDevice).idle_free_failed_bytes == 2 * MIB);
+  CHECK(fx.mgr.device_admissible_blocks(kDev, 6, 4 * MIB, 1) == 1);
+  HandleGuard got(fx.mgr, fx.mgr.try_allocate_device(4 * MIB, kDev, 6));
+  REQUIRE_FALSE(got.handle.null());
+  CHECK(fx.mgr.reclaimable_bytes(kDev) == 0);
+  fx.fake->fail_ptr = nullptr;
   fx.check_identity();
 }
 

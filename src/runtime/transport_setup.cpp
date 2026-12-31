@@ -76,17 +76,15 @@ bool release_idle_staging() {
   return true;
 }
 
-std::uint64_t reclaim_host_pressure(const Options& options, std::uint64_t pending_bytes,
-                                    std::uint64_t block_count) {
+std::uint64_t reclaim_host_pressure(const Options& options, std::uint64_t additional_bytes) {
   if (options.host_memory_budget_mb == 0) return 0;
   auto& manager = memory::MemoryManager::instance();
   const std::uint64_t budget = options.host_memory_budget_mb << 20;
-  const std::uint64_t meta = block_count * memory::kBlockMetaOverheadBytes;
   const auto required = [&] {
-    return manager.host_usage().occupied_bytes() + pending_bytes + meta;
+    return manager.host_usage().occupied_bytes() + additional_bytes;
   };
   if (required() <= budget) return 0;
-  std::uint64_t reclaimed = manager.reclaim_idle(false);
+  std::uint64_t reclaimed = manager.reclaim_host_idle(required() - budget);
   if (required() > budget) {
     auto* transport = communication::detail::session_bulk_slot().transport.get();
     const std::uint64_t staging = transport != nullptr ? transport->staging_in_use() : 0;

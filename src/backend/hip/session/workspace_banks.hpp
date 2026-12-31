@@ -29,6 +29,7 @@ class WorkspaceBankPool {
   }
 
   void* acquire(int device_id, std::uint64_t bytes) {
+    std::vector<Entry> mismatched;
     {
       std::lock_guard<std::mutex> lock(mu_);
       auto& vec = slots_[device_id];
@@ -40,11 +41,10 @@ class WorkspaceBankPool {
         }
       }
       // Mismatched geometry: release stale cached workspaces on this device before hipMalloc.
-      for (auto& e : vec) {
-        if (e.ptr) static_cast<void>(hipFree(e.ptr));
-      }
+      mismatched = std::move(vec);
       vec.clear();
     }
+    if (!mismatched.empty()) free_entries(device_id, mismatched, true);
     void* ptr = nullptr;
     hip_check(hipMalloc(&ptr, bytes), "hipMalloc(workspace)");
     return ptr;
@@ -70,6 +70,18 @@ class WorkspaceBankPool {
     return sum;
   }
 
+  std::uint64_t evict_idle(int device_id) {
+    std::vector<Entry> dropped;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = slots_.find(device_id);
+      if (it == slots_.end()) return 0;
+      dropped = std::move(it->second);
+      slots_.erase(it);
+    }
+    return free_entries(device_id, dropped, true);
+  }
+
 
   ~WorkspaceBankPool() {
     std::lock_guard<std::mutex> lock(mu_);
@@ -82,6 +94,31 @@ class WorkspaceBankPool {
   }
 
  private:
+  std::uint64_t free_entries(int device_id, std::vector<Entry>& entries,
+                             bool throw_on_error) {
+    std::uint64_t bytes = 0;
+    std::vector<Entry> failed;
+    hipError_t first_error = hipSuccess;
+    for (const auto& e : entries) {
+      if (!e.ptr) continue;
+      const hipError_t status = hipFree(e.ptr);
+      if (status == hipSuccess) {
+        bytes += e.bytes;
+      } else {
+        if (first_error == hipSuccess) first_error = status;
+        static_cast<void>(hipGetLastError());
+        failed.push_back(e);
+      }
+    }
+    if (!failed.empty()) {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto& vec = slots_[device_id];
+      vec.insert(vec.end(), failed.begin(), failed.end());
+      if (throw_on_error) hip_check(first_error, "hipFree(workspace)");
+    }
+    return bytes;
+  }
+
   mutable std::mutex mu_;
   std::unordered_map<int, std::vector<Entry>> slots_;
 };

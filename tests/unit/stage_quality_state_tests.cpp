@@ -170,13 +170,13 @@ TEST_CASE("stage quality begin charges retained buffers and full growth buffers"
   for (std::uint64_t group = 0; group < 64; ++group) state.write_zero(group, 2);
   const auto first = state.take();
   REQUIRE(first.size() == 128);
-  // take() moves the quality buffer out but retains marker capacity. The next
-  // same-size stage therefore charges only the quality buffer.
-  CHECK(state.host_bytes() == 128);
+  // take() transfers the whole stage and releases retained marker capacity,
+  // so the next stage starts empty and charges both buffers again.
+  CHECK(state.host_bytes() == 0);
   amounts.clear();
   state.begin_stage(config(128, 2, 1, false), record);
   REQUIRE(amounts.size() == 1);
-  CHECK(amounts[0] == std::uint64_t{128} * sizeof(BlockQuality));
+  CHECK(amounts[0] == std::uint64_t{128} * sizeof(BlockQuality) + 128);
 
   for (std::uint64_t group = 0; group < 64; ++group) state.write_zero(group, 2);
   REQUIRE(state.take().size() == 128);
@@ -390,6 +390,127 @@ TEST_CASE("sealed prefix plus out-of-order suffix retain FP64 order", "[stage-qu
   REQUIRE(result.local_sums()[2] == 1.);
   REQUIRE(result.local_sums()[6] == 384.);
   REQUIRE_THROWS_AS(std::move(result).materialize(), std::logic_error);
+}
+
+TEST_CASE("sparse stage quality covers narrow groups and reserves the simultaneous bound",
+          "[stage-quality-state]") {
+  for (const std::uint64_t width : {8u, 16u, 32u}) {
+    CAPTURE(width);
+    const std::size_t groups = 8;
+    const std::size_t held = static_cast<std::size_t>(width * groups);
+    auto cfg = config(held, width, 1, false);
+    cfg.allow_sparse = true;
+    cfg.reduce_only = true;
+
+    StageQualityState state;
+    std::uint64_t charged = 0;
+    state.begin_stage(cfg, [&](std::uint64_t amount) { charged += amount; });
+    CHECK(charged > held * 48);
+    CHECK(charged <= groups * 256 + held * (sizeof(BlockQuality) + 1) + width * 48);
+
+    REQUIRE(state.begin_group(0));
+    for (std::uint64_t slot = 0; slot < width; ++slot)
+      state.write_bound(slot, quality(1., 1., slot == 0 ? 0.25 : 0.));
+    state.finish_group();
+    for (std::uint64_t group = 1; group < groups; ++group) state.write_zero(group, width);
+    auto records = state.take_for_reduction();
+    CHECK(records.size() == held);
+    CHECK(records.local_sums()[0] == double(width));
+    CHECK(records.local_sums()[4] == 0.25);
+
+    StageQualityState limited;
+    bool called = false;
+    CHECK_THROWS_AS(limited.begin_stage(cfg, [&](std::uint64_t amount) {
+                      called = true;
+                      CHECK(amount == charged);
+                      throw std::invalid_argument("budget");
+                    }),
+                    std::invalid_argument);
+    CHECK(called);
+    CHECK_FALSE(limited.collecting());
+  }
+}
+
+TEST_CASE("seal peak hook observes conversion while both arrays are live",
+          "[stage-quality-state]") {
+  auto cfg = config(256, 64, 1, false);
+  cfg.allow_sparse = true;
+  cfg.reduce_only = true;
+  StageQualityState state;
+  std::uint64_t peak = 0;
+  state.set_seal_peak_hook([&] { peak = std::max(peak, state.host_bytes()); });
+  state.begin_stage(cfg, [](std::uint64_t) {});
+  REQUIRE(state.begin_group(0));
+  for (unsigned slot = 0; slot < 64; ++slot) state.write_bound(slot, quality(1., 1., 0.));
+  const auto before = state.host_bytes();
+  state.finish_group();
+  CHECK(peak == before + 64 * 48);
+  CHECK(state.host_bytes() == before - 64 * (sizeof(BlockQuality) + 1) + 64 * 48);
+}
+
+TEST_CASE("stage quality transitions do not retain capacity outside the reserve",
+          "[stage-quality-state]") {
+  StageQualityState state;
+  const auto run_reverse = [&](const StageQualityState::StageConfig& cfg) {
+    std::uint64_t charged = 0;
+    state.begin_stage(cfg, [&](std::uint64_t amount) { charged += amount; });
+    const auto groups = cfg.held_blocks / cfg.blocks_per_group;
+    for (std::size_t step = 0; step < groups; ++step) {
+      const auto group = groups - 1 - step;
+      REQUIRE(state.begin_group(group));
+      for (std::uint64_t slot = 0; slot < cfg.blocks_per_group; ++slot) state.write_bound(slot, {});
+      state.finish_group();
+      CHECK(state.host_bytes() <= charged);
+    }
+    CHECK(state.take_for_reduction().size() == cfg.held_blocks);
+    CHECK(state.host_bytes() == 0);
+    return charged;
+  };
+
+  SECTION("exact then sparse") {
+    auto exact = config(512, 64, 1, true);
+    run_reverse(exact);
+    auto sparse = config(512, 8, 1, false);
+    sparse.allow_sparse = true;
+    sparse.reduce_only = true;
+    run_reverse(sparse);
+  }
+  SECTION("sparse then exact") {
+    auto sparse = config(512, 8, 1, false);
+    sparse.allow_sparse = true;
+    sparse.reduce_only = true;
+    run_reverse(sparse);
+    run_reverse(config(512, 64, 1, true));
+  }
+  SECTION("large then small") {
+    run_reverse(config(512, 64, 1, true));
+    auto sparse = config(64, 8, 1, false);
+    sparse.allow_sparse = true;
+    sparse.reduce_only = true;
+    run_reverse(sparse);
+  }
+}
+
+TEST_CASE("sparse quality reservation covers out-of-order arrival", "[stage-quality-state]") {
+  for (const std::uint64_t width : {8u, 16u, 32u, 64u}) {
+    CAPTURE(width);
+    auto cfg = config(static_cast<std::size_t>(width * 8), width, 1, false);
+    cfg.allow_sparse = true;
+    cfg.reduce_only = true;
+    StageQualityState state;
+    std::uint64_t charged = 0;
+    state.begin_stage(cfg, [&](std::uint64_t amount) { charged += amount; });
+    CHECK(state.reserved_bytes() == charged);
+    for (unsigned step = 0; step < 8; ++step) {
+      const auto group = (step + 1) % 8;
+      REQUIRE(state.begin_group(group));
+      for (std::uint64_t slot = 0; slot < width; ++slot) state.write_bound(slot, {});
+      state.finish_group();
+      CHECK(state.host_bytes() <= charged);
+    }
+    CHECK(state.take_for_reduction().size() == width * 8);
+    CHECK(state.reserved_bytes() == 0);
+  }
 }
 
 TEST_CASE("compact quality requires reduction-only, unbounded lossy stages and complete slices",

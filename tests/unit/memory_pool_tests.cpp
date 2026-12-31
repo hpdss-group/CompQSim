@@ -270,6 +270,7 @@ TEST_CASE("accounting identity counts each physical allocation once", "[memory]"
 
   const mem::Accounting set_acc = mgr.set_accounting(set);
   CHECK(set_acc.payload_bytes == 128 + 64);            // 有效载荷 = Σ payload_len
+  CHECK(set_acc.rounded_bytes == 128 + 64);            // 对齐容量(本身已对齐)
   CHECK(set_acc.reserved_in_use == 128 + 64);          // 集合在用 = 已发布容量
 
   const mem::Accounting global = mgr.global_accounting(MemoryTier::kHost);
@@ -296,6 +297,22 @@ TEST_CASE("accounting identity counts each physical allocation once", "[memory]"
   const mem::Accounting drained = mgr.global_accounting(MemoryTier::kHost);
   CHECK(drained.reserved_in_use == 0);
   CHECK(drained.reserved_idle_retained == 0);
+}
+
+TEST_CASE("set accounting separates payload, rounded and leased capacities", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle();
+  const BufferHandle warm = mgr.allocate_payload(1024 * 1024);
+  mgr.release_payload(warm);
+  const std::uint64_t set = mgr.create_auto_set();
+  mgr.install_block(set, mem::make_block(1, raw_meta(4, 1000), std::byte{0}, 1000));
+  const mem::Accounting acc = mgr.set_accounting(set);
+  CHECK(acc.payload_bytes == 1000);
+  CHECK(acc.rounded_bytes == mem::MemoryManager::round_capacity(1000));
+  CHECK(acc.reserved_in_use == 1024 * 1024);  // reused oversized slot
+  CHECK(acc.reserved_in_use > acc.rounded_bytes);
+  mgr.destroy_set(set);
+  mgr.reclaim_idle();
 }
 
 TEST_CASE("reclaim idle releases only unleased buffers", "[memory]") {
@@ -326,6 +343,24 @@ TEST_CASE("reclaim idle releases only unleased buffers", "[memory]") {
 // reuse the already-counted large idle slot for the smaller payload;
 // exact-match allocation stacked a new slot on top of the retained idle
 // capacity and the execution peak exceeded the admitted Host budget.
+TEST_CASE("quantitative host reclaim releases only the requested idle capacity", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle();
+  const BufferHandle live = mgr.allocate_payload(64);
+  const BufferHandle small = mgr.allocate_payload(128);
+  const BufferHandle large = mgr.allocate_payload(4096);
+  mgr.release_payload(small);
+  mgr.release_payload(large);
+  const std::uint64_t returned_before = mgr.returned_bytes(MemoryTier::kHost);
+  CHECK(mgr.reclaim_host_idle(128) == 4096);
+  CHECK(mgr.returned_bytes(MemoryTier::kHost) == returned_before + 4096);
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained == 128);
+  CHECK(mgr.host_read(live, 64) != nullptr);
+  mgr.release_payload(live);
+  mgr.reclaim_host_idle(std::numeric_limits<std::uint64_t>::max());
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained == 0);
+}
+
 TEST_CASE("host allocation reuses larger idle slot for smaller payload", "[memory]") {
   auto& mgr = mem::MemoryManager::instance();
   mgr.reclaim_idle();
@@ -402,6 +437,24 @@ TEST_CASE("host ledger transient peak retains maxima across sizes and phases", "
   CHECK(usage.reserved_idle_retained >= 16384);
   mgr.reclaim_idle();
 }
+
+TEST_CASE("reservation conversion does not create a transient peak overlap", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reset_host_transient_peak();
+  mgr.update_host_charge("test:charge", 640, 49280 - 640);
+  const std::uint64_t physical_before = mgr.host_peak_bytes();
+  const std::uint64_t committed_before = mgr.host_committed_peak_bytes();
+  mgr.update_host_charge("test:charge", 6336, 49280 - 6336);
+  // Physical peak grows by the newly allocated 5696 bytes only; the
+  // committed peak stays at the reserved bound instead of seeing
+  // actual+old-reservation overlap.
+  CHECK(mgr.host_peak_bytes() == physical_before + 5696);
+  CHECK(mgr.host_committed_peak_bytes() == committed_before);
+  CHECK(mgr.host_reservation_bytes() == 49280 - 6336);
+  CHECK(mgr.host_usage().occupied_bytes() >= 49280);
+  mgr.update_host_charge("test:charge", 0, 0);
+  CHECK(mgr.host_reservation_bytes() == 0);
+}
 #endif
 
 TEST_CASE("round capacity stays bounded and monotone", "[memory]") {
@@ -439,6 +492,16 @@ TEST_CASE("host and device ledger leases move without double registration", "[me
     CHECK(mgr.external_host_bytes() == host_base + 8192);
   }
   CHECK(mgr.external_host_bytes() == host_base);
+}
+
+TEST_CASE("clearing a missing host charge is a no-op", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  const std::uint64_t base = mgr.external_host_bytes();
+  const std::uint64_t reserved_base = mgr.host_reservation_bytes();
+  REQUIRE_NOTHROW(mgr.note_external_host_usage("test:never-registered", 0));
+  REQUIRE_NOTHROW(mgr.update_host_charge("test:never-registered", 0, 0));
+  CHECK(mgr.external_host_bytes() == base);
+  CHECK(mgr.host_reservation_bytes() == reserved_base);
 }
 
 TEST_CASE("external device ledger handles multiple keys and repeated clears without underflow",

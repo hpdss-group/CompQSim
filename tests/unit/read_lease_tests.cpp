@@ -39,7 +39,13 @@ TEST_CASE("read lease rejects writes and defers slot reuse", "[memory][lease]") 
   // 逻辑移除:payload_bytes 立即清零,物理槽仍在用(retiring)。
   m.remove_block(set, 1);
   CHECK(m.set_accounting(set).payload_bytes == 0);
-  CHECK(m.global_accounting(compqsim::MemoryTier::kHost).reserved_in_use >= handle.capacity);
+  const auto accounting = m.global_accounting(compqsim::MemoryTier::kHost);
+  CHECK(accounting.retiring_bytes == handle.capacity);
+  CHECK(accounting.reserved_in_use + accounting.retiring_bytes >= handle.capacity);
+  CHECK(accounting.reserved_in_use + accounting.retiring_bytes +
+            accounting.idle_reclaimable_bytes + accounting.idle_reusable_only_bytes ==
+        accounting.reserved_in_use + accounting.retiring_bytes +
+            accounting.reserved_idle_retained);
   CHECK_NOTHROW(m.host_read(handle, 8));  // 租约期读仍可达
   CHECK_THROWS(m.host_write(handle, 8));
 

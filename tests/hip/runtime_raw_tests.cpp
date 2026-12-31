@@ -352,9 +352,8 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
 TEST_CASE("device spill respects host budget; persistent check rejects overflow",
           "[runtime][raw]") {
   // ②语义:设备层先驻留,容量不足降级 Host(可完成路径);Host 预算
-  // 约束 Host 层占用 —— 16 MiB 状态、设备预算 8 MiB(够建上下文,容不下
-  // 全部块 → 部分降级)、Host 预算 1 MiB:初始化逐块检查预算并拒绝
-  // 后续增长；已发布的前缀仍是精确初态，尚未执行任何门。
+  // 约束 Host 层占用 —— 16 MiB 状态、设备预算 8 MiB(够建上下文)、
+  // Host 预算 1 MiB:初始化联合准入在首次发布前整体拒绝。
   const Circuit circuit = CircuitBuilder(21).h(0).cnot(0, 9).build();
   Options options = compqsim::test::runtime_options(13, 15);
   options.host_memory_budget_mb = 1;
@@ -363,20 +362,8 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   const ExecutionPlan p = plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p, {}, compqsim::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
-  const auto spills_before = compqsim::memory::MemoryManager::instance().device_spill_count();
+  // Joint initialization admission rejects before any publication: no
+  // partial prefix, no device spills during a doomed initialization.
   REQUIRE_THROWS_AS(initialize_state(state, options, *context), std::invalid_argument);
-  CHECK(compqsim::memory::MemoryManager::instance().device_spill_count() > spills_before);
-  REQUIRE(state.held_count() > 0);
-  CHECK(state.held_count() < state.initial_block_count());
-  std::vector<StateAmplitude> after(p.layout.block_amplitudes());
-  state.for_each_held([&](compqsim::BlockId id, const auto& block) {
-    CAPTURE(id);
-    REQUIRE(block.meta.representation == compqsim::compression::Representation::kRaw);
-    std::memcpy(after.data(), state.host_materialize(id), p.layout.block_bytes());
-    CHECK(after[0] == (id == 0 ? StateAmplitude(1.0f, 0.0f)
-                               : StateAmplitude(0.0f, 0.0f)));
-    CHECK(std::all_of(after.begin() + 1, after.end(), [](StateAmplitude amplitude) {
-      return amplitude == StateAmplitude(0.0f, 0.0f);
-    }));
-  });
+  CHECK(state.held_count() == 0);
 }

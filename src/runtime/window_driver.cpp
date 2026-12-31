@@ -535,6 +535,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               state.state_metadata_bytes()});
       stats.encode_round_error_bounds.push_back(0.0);
     }
+    // The swapped-out candidate now owns only the previous state. Release it
+    // before the stage-boundary watermark reclaim so its payloads can become
+    // idle; live read leases and prefetched packets remain in use and are
+    // never selected by the whole-allocation reclaim.
+    candidate.reset();
+    memory::MemoryManager::instance().reclaim_device_after_stage(options.device_id);
     if (stage_capture) stage_capture(stage_capture_user, si, state);
     current = std::move(next_distribution);
     if constexpr (kProfiling) stats.stages++;
@@ -554,10 +560,24 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const memory::Accounting set_acc = manager.set_accounting(state.storage_set());
     stats.persistent_payload_bytes = set_acc.payload_bytes;
     stats.persistent_reserved_bytes = set_acc.reserved_in_use;
+    stats.committed_rounded_bytes = set_acc.rounded_bytes;
+    stats.committed_fragmentation_bytes =
+        set_acc.reserved_in_use > set_acc.rounded_bytes
+            ? set_acc.reserved_in_use - set_acc.rounded_bytes
+            : 0;
     const memory::Accounting host_all = manager.global_accounting(MemoryTier::kHost);
     stats.pool_idle_retained_bytes = host_all.reserved_idle_retained;
+    stats.host_retiring_bytes = host_all.retiring_bytes;
+    stats.host_idle_reclaimable_bytes = host_all.idle_reclaimable_bytes;
+    stats.host_idle_reusable_only_bytes = host_all.idle_reusable_only_bytes;
+    stats.host_returned_bytes = manager.run_returned_bytes(MemoryTier::kHost);
     const memory::Accounting device_all = manager.global_accounting(MemoryTier::kDevice);
     stats.device_resident_bytes = device_all.reserved_in_use;
+    stats.device_idle_reclaimable_bytes = device_all.idle_reclaimable_bytes;
+    stats.device_idle_reusable_only_bytes = device_all.idle_reusable_only_bytes;
+    stats.device_idle_free_failed_bytes = device_all.idle_free_failed_bytes;
+    stats.device_retiring_bytes = device_all.retiring_bytes;
+    stats.device_returned_bytes = manager.run_returned_bytes(MemoryTier::kDevice);
     stats.device_spill_count = manager.device_spill_count();
     // OOM 恢复计量(进程累计;跨 rank 求和见 reduce_global_stats)。
     const memory::DeviceMeters meters = manager.device_meters(-1);

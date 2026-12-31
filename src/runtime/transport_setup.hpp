@@ -66,8 +66,7 @@ bool release_idle_staging();
 // staging 空闲可释放时才释放 staging;返回实际回收字节数(池 + staging)。
 // 预算为 0(不限)时零动作返回 0。不隐藏在任何纯查询函数内。
 std::uint64_t reclaim_host_pressure(const Options& options,
-                                    std::uint64_t pending_bytes = 0,
-                                    std::uint64_t block_count = 0);
+                                    std::uint64_t additional_bytes = 0);
 
 }  // namespace runtime
 }  // namespace compqsim

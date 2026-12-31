@@ -287,8 +287,12 @@ struct SimulationResult::Impl {
     const auto found = remote_aliases_by_owner.find(owner);
     return found == remote_aliases_by_owner.end() ? kEmpty : found->second;
   }
-  std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
-  std::string index_key() const { return "queryindex:" + std::to_string(run_id); }
+  // Keys are materialized once at construction (make_simulation_result);
+  // teardown paths reuse the stored strings and never allocate a key.
+  const std::string& cache_key() const { return cache_key_; }
+  const std::string& index_key() const { return index_key_; }
+  std::string cache_key_;
+  std::string index_key_;
   std::optional<memory::HostLease> index_reservation_;  // 未结算索引预约(析构/结算自动清零)
   // 索引占用计账:远程记录向量容量 + 桶数组 + 条目 + 每 owner 序列向量
   // 容量(节点管理开销按条目粗略上界计入);空索引不计费。
@@ -566,6 +570,8 @@ SimulationResult make_simulation_result(SimulationResultParts&& parts) {
   impl->stats = std::move(parts.stats);
   impl->options = std::move(parts.options);
   impl->run_id = parts.run_id;
+  impl->cache_key_ = "querycache:" + std::to_string(parts.run_id);
+  impl->index_key_ = "queryindex:" + std::to_string(parts.run_id);
   impl->device_id = parts.device_id;
   impl->transport_fixed_context_bytes = parts.transport_fixed_context_bytes;
   impl->transport_min_workspace_bytes = parts.transport_min_workspace_bytes;

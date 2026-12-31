@@ -123,7 +123,14 @@ void CompressedState::publish(compression::CompressedBlock&& block) {
   if (set_ == 0) {
     throw_invalid("publish: null state facade");
   }
-  memory::MemoryManager::instance().install_block(set_, std::move(block));
+  memory::MemoryManager::instance().install_block_once(set_, std::move(block));
+}
+
+void CompressedState::replace(compression::CompressedBlock&& block) {
+  if (set_ == 0) {
+    throw_invalid("replace: null state facade");
+  }
+  memory::MemoryManager::instance().install_block_replace(set_, std::move(block));
 }
 
 void CompressedState::retract(BlockId id) {

@@ -13,6 +13,7 @@
 #include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -154,18 +155,23 @@ class StageQualityState {
     bool exact = true;
     // 本阶段执行几何;未设(valid()==false)时按普通调度以 rank_count 合成。
     StageSchedule schedule;
-    // Lazy allocation is allowed only without a collective memory quota.
+    // Sparse allocation is allowed under a quota only because begin_stage
+    // reserves the simultaneous descriptor/residual/active-group bound.
     bool allow_sparse = false;
     bool reduce_only = false;
   };
 
   // Keep the original upfront reservation for bounded and exact trials.
-  // For wide, lossy groups, keep one descriptor per group.
+  // For lossy groups, keep one descriptor per group and reserve a bound
+  // that holds for every arrival order: every group may retain its full
+  // records, plus one group may additionally hold residuals while it is
+  // being sealed.
   template <typename RequireHostCapacity>
   void begin_stage(const StageConfig& config,
                    RequireHostCapacity&& require_host_capacity) {
     collect_quality_ = false;
     compact_ = false;
+    reserved_bytes_ = 0;
     next_ordinal_ = 0;
     held_trial_blocks_ = config.held_blocks;
     stage_blocks_per_group_ = config.blocks_per_group;
@@ -178,16 +184,47 @@ class StageQualityState {
       throw std::length_error(
           "compqsim: trial quality stage size exceeds the vector limit");
     }
-    if (config.allow_sparse && !config.exact && stage_blocks_per_group_ >= 64 &&
+    if (config.allow_sparse && !config.exact && stage_blocks_per_group_ >= 8 &&
         held_trial_blocks_ / stage_blocks_per_group_ >= 2 &&
         held_trial_blocks_ % stage_blocks_per_group_ == 0) {
       const auto groups = held_trial_blocks_ / stage_blocks_per_group_;
-      require_host_capacity(groups * sizeof(StageQualityRecords::Group));
+      const bool compact_possible = config.reduce_only && groups >= 4;
+      const auto checked_product = [](std::uint64_t a, std::uint64_t b) {
+        if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a)
+          throw std::length_error("compqsim: trial quality reservation overflows");
+        return a * b;
+      };
+      const auto checked_add = [](std::uint64_t a, std::uint64_t b) {
+        if (b > std::numeric_limits<std::uint64_t>::max() - a)
+          throw std::length_error("compqsim: trial quality reservation overflows");
+        return a + b;
+      };
+      const std::uint64_t residual_bytes =
+          sizeof(StageQualityRecords::ResidualRecord);
+      // finish_group() disables compaction permanently on the first
+      // out-of-order arrival, after which every remaining group retains
+      // full records. The only order-independent bound is therefore the
+      // full-record retention for all held blocks plus the residual array
+      // of the one group that may be sealing at the same time.
+      const std::uint64_t retained_per_block = sizeof(compression::BlockQuality) + 1;
+      const std::uint64_t active_bytes =
+          compact_possible
+              ? checked_product(stage_blocks_per_group_, residual_bytes)
+              : 0;
+      const std::uint64_t reserve =
+          checked_add(checked_add(checked_product(groups, sizeof(StageQualityRecords::Group)),
+                                  checked_product(held_trial_blocks_, retained_per_block)),
+                      active_bytes);
+      reserved_bytes_ = reserve;
+      require_host_capacity(reserve);
       records_ = {};
       records_.count_ = held_trial_blocks_;
       records_.groups_.resize(groups);
-      compact_ = config.reduce_only && groups >= 4;
-      quality_written_.clear();
+      compact_ = compact_possible;
+      // The sparse path does not use the dense written bitmap. Release any
+      // capacity retained from a previous exact/dense stage instead of
+      // letting it leak into this stage's host_bytes() outside the reserve.
+      std::vector<std::uint8_t>().swap(quality_written_);
       exact_trial_ = false;
       collect_quality_ = true;
       return;
@@ -209,9 +246,14 @@ class StageQualityState {
     if (additional) require_host_capacity(additional);
     records_.dense_.assign(held_trial_blocks_, compression::BlockQuality{});
     quality_written_.assign(held_trial_blocks_, std::uint8_t{0});
+    reserved_bytes_ = host_bytes();
     exact_trial_ = config.exact;
     collect_quality_ = true;
   }
+
+  std::uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
+
+  void set_seal_peak_hook(std::function<void()> hook) { seal_peak_hook_ = std::move(hook); }
 
   bool collecting() const noexcept { return collect_quality_; }
   bool exact() const noexcept { return exact_trial_; }
@@ -308,8 +350,12 @@ class StageQualityState {
           StageQualityRecords::add(records_.prefix_sums_, q.moments);
           page.residuals.emplace_back(q);
         }
+        // Both arrays are live here. Count the residuals before releasing
+        // the old arrays so host_bytes() reports the conversion peak.
+        records_.allocated_ +=
+            page.residuals.capacity() * sizeof(StageQualityRecords::ResidualRecord);
+        if (seal_peak_hook_) seal_peak_hook_();
         records_.allocated_ -= page.values_bytes();
-        records_.allocated_ += page.residuals.capacity() * sizeof(StageQualityRecords::ResidualRecord);
         std::vector<compression::BlockQuality>().swap(page.values);
         std::vector<std::uint8_t>().swap(page.written);
         records_.compacted_ = true;
@@ -392,7 +438,11 @@ class StageQualityState {
     }
     auto result = std::move(records_);
     records_ = {};
-    quality_written_ = {};
+    // Ownership of the whole stage moves to the result. Release the marker
+    // capacity too, so the next stage starts from a known empty state and
+    // its reservation covers every byte it will retain.
+    std::vector<std::uint8_t>().swap(quality_written_);
+    reserved_bytes_ = 0;
     collect_quality_ = false;
     held_trial_blocks_ = 0;
     return result;
@@ -419,6 +469,8 @@ class StageQualityState {
   }
 
   bool compact_ = false;
+  std::function<void()> seal_peak_hook_;
+  std::uint64_t reserved_bytes_ = 0;
   std::uint64_t next_ordinal_ = 0;
   StageSchedule schedule_;
   bool collect_quality_ = false;
